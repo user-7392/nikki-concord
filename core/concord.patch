@@ -1887,7 +1887,7 @@ index d02bbde..0bda7b7 100644
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
 diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
-index c8e4142..05ac191 100644
+index c8e4142..018fe1e 100644
 --- a/crates/engine/tests/server_interop.rs
 +++ b/crates/engine/tests/server_interop.rs
 @@ -23,7 +23,7 @@ use concord_test_support::tap::{Recorded, Seen, carries, tap};
@@ -1899,7 +1899,81 @@ index c8e4142..05ac191 100644
  use tokio::time::timeout;
  
  const PATIENCE: Duration = Duration::from_secs(10);
-@@ -631,7 +631,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
+@@ -330,6 +330,7 @@ fn mux_cases() -> Vec<Case> {
+ struct Mihomo {
+     child: Child,
+     log: PathBuf,
++    ready_port: u16,
+ }
+ 
+ impl Drop for Mihomo {
+@@ -365,6 +366,11 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
+             case.name, case.name
+         );
+     }
++    let ready_port = port_to_bind_later();
++    let _ = writeln!(
++        config,
++        "  - {{name: readiness, type: socks, listen: 127.0.0.1, port: {ready_port}, proxy: DIRECT}}"
++    );
+     config.push_str("rules:\n  - MATCH,DIRECT\n");
+     std::fs::write(dir.join("config.yaml"), config).unwrap();
+     let log = dir.join("mihomo.log");
+@@ -379,11 +385,16 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
+         .stderr(Stdio::from(out))
+         .spawn()
+         .unwrap();
+-    Mihomo { child, log }
++    Mihomo {
++        child,
++        log,
++        ready_port,
++    }
+ }
+ 
+-/// Every port, since mihomo opens its listeners in map order, which Go randomises.
+-async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
++/// Check every listener because Mihomo opens them in map order. A separate DIRECT
++/// echo checks that its tunnel has finished starting after the sockets were bound.
++async fn wait_ready(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
+     for port in ports {
+         let mut listening = false;
+         for _ in 0..300 {
+@@ -405,6 +416,33 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
+             mihomo.log()
+         );
+     }
++
++    let target = tcp_echo().await;
++    let forwarding = timeout(Duration::from_secs(30), async {
++        loop {
++            if let Ok(Some(status)) = mihomo.child.try_wait() {
++                panic!(
++                    "mihomo exited before forwarding ({status}):\n{}",
++                    mihomo.log()
++                );
++            }
++            if let Ok(Ok(_)) = timeout(
++                Duration::from_secs(1),
++                socks_tcp(mihomo.ready_port, target, 1),
++            )
++            .await
++            {
++                return;
++            }
++            tokio::time::sleep(Duration::from_millis(100)).await;
++        }
++    })
++    .await;
++    assert!(
++        forwarding.is_ok(),
++        "mihomo never forwarded the DIRECT readiness probe:\n{}",
++        mihomo.log()
++    );
+ }
+ 
+ /// What the engine logs at warning level and above: a listener that cannot be built or
+@@ -631,7 +669,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
          Ipv4Addr::LOCALHOST,
          u16::from_be_bytes([reply[8], reply[9]]),
      ));
@@ -1910,7 +1984,7 @@ index c8e4142..05ac191 100644
      Ok(Association {
          _control: control,
          socket,
-@@ -716,6 +718,67 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -716,6 +756,67 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
      )))
  }
  
@@ -1941,7 +2015,7 @@ index c8e4142..05ac191 100644
 +    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 +    let dials = [ports[0], (relay.local_addr().unwrap().port(), ports[1].1)];
 +    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials);
-+    wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
++    wait_ready(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
 +
 +    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 +    let target = echo.local_addr().unwrap();
@@ -1978,6 +2052,15 @@ index c8e4142..05ac191 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
  #[ignore = "needs CONCORD_MIHOMO"]
  async fn mihomo_clients_reach_every_concord_server() {
+@@ -753,7 +854,7 @@ async fn mihomo_clients_reach_every_concord_server() {
+         }
+     }
+     let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials);
+-    wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
++    wait_ready(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
+     let (inner, trusted, echoed) = tls13_echo().await;
+ 
+     let tcp = tcp_echo().await;
 diff --git a/crates/engine/tests/state_changes.rs b/crates/engine/tests/state_changes.rs
 index a3ff4c6..dd9cc91 100644
 --- a/crates/engine/tests/state_changes.rs
