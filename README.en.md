@@ -57,7 +57,7 @@ The comparison below records RSS, request completion, and throughput for both de
 
 Full protocol and field list: [Concord compatibility](https://github.com/Vialibrex/concord/blob/bd0feabdd668c0dda64c2b9634684f8b21bdbb2a/docs/compatibility.md).
 
-- **Tailscale outbound**: Pass the matching shared library to `build-root.py --tsnet` when packaging OpenWrt. Build a dynamically linked musl core with `RUSTFLAGS="-C target-feature=-crt-static"` and set `CONCORD_TSNET_SHA256` to the same library’s SHA-256.
+- **Tailscale outbound**: Pass the matching shared library to `build-root.py --tsnet` when packaging OpenWrt. Disable `crt-static` for the musl core and add `-C link-arg=-dynamic` when linking with Zig. Set `CONCORD_TSNET_SHA256` to the same library’s SHA-256.
 - **Dashboard & Fast Reload**: Non-loopback controllers require an API secret; with Fast Reload enabled, click **Restart Service** after changing controller address, secret, TLS, or dashboard URL.
 
 ---

@@ -57,7 +57,7 @@
 
 完整协议与字段差异见 [Concord 上游兼容性说明](https://github.com/Vialibrex/concord/blob/bd0feabdd668c0dda64c2b9634684f8b21bdbb2a/docs/compatibility.md)。
 
-- **Tailscale 出站**：构建 OpenWrt 包时可用 `build-root.py --tsnet` 加入与 CPU 匹配的运行库。该包需要动态链接的 musl 核心（构建时设置 `RUSTFLAGS="-C target-feature=-crt-static"`），并把同一运行库的 SHA-256 设为 `CONCORD_TSNET_SHA256`。
+- **Tailscale 出站**：构建 OpenWrt 包时可用 `build-root.py --tsnet` 加入与 CPU 匹配的运行库。该包需要动态链接的 musl 核心（构建时禁用 `crt-static`，使用 Zig 链接时再加 `-C link-arg=-dynamic`），并把同一运行库的 SHA-256 设为 `CONCORD_TSNET_SHA256`。
 - **面板与快速重载**：对外监听控制器须配置 API 密钥；开启快速重载时，变更控制器地址、密钥、TLS 或面板链接后需点击「重启服务」。
 
 ---
