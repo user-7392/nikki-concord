@@ -1,8 +1,22 @@
+diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
+index feace69..1ccf38f 100644
+--- a/.agents/reference-choices.md
++++ b/.agents/reference-choices.md
+@@ -541,6 +541,9 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
+ 
+ | Item | Value | Basis | Citation or derivation |
+ |---|---|---|---|
++| `controller::openwrt::DOWNLOAD_LIMIT` | 41943040 | O | OpenWrt dashboard updates download a ZIP to a temporary file. Preserve the r32 cap of 40 MiB on the downloaded archive before extraction (`crates/controller/src/openwrt.rs:617`). |
++| `controller::openwrt::EXTRACT_LIMIT` | 100663296 | O | OpenWrt dashboard updates stage extracted files before publishing a directory. Preserve the r32 cap of 96 MiB on extracted bytes, independently of the ZIP download size (`crates/controller/src/openwrt.rs:628`). |
++| `engine::fake_ip_store::SAVE_DELAY` | 30 s | O | OpenWrt persists Fake-IP allocations across service restarts. Keep the r32 delay that batches ongoing changes into one flash write, with the explicit shutdown flush for the final changes (`crates/engine/src/fake_ip_store.rs:132`). |
+ | `android::abi::PACKAGE_CAPACITY` | 223 | C | Android installs a package only if its manifest name passes validateName, which allows ASCII letters, digits, `_` and `.` up to MAX_FILE_NAME_SIZE = 223 characters (Android 36 sources `android/content/pm/parsing/FrameworkParsingPackageUtils.java:58`, `:98-99`, called from `ApkLiteParseUtils.java:916-917`), so 223 bytes hold any name the host returns; the grow-and-retry path stays for anything else. |
+ | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
+ | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
 diff --git a/Cargo.lock b/Cargo.lock
-index e7fffc0..5bee9c9 100644
+index 0eb5968..76928cd 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -260,6 +260,15 @@ dependencies = [
+@@ -235,6 +235,15 @@ dependencies = [
   "tokio",
  ]
  
@@ -18,7 +32,7 @@ index e7fffc0..5bee9c9 100644
  [[package]]
  name = "arc-swap"
  version = "1.9.3"
-@@ -1068,16 +1077,22 @@ dependencies = [
+@@ -1024,16 +1033,22 @@ dependencies = [
   "http-body-util",
   "hyper",
   "hyper-util",
@@ -41,7 +55,7 @@ index e7fffc0..5bee9c9 100644
  ]
  
  [[package]]
-@@ -1097,6 +1112,7 @@ dependencies = [
+@@ -1053,6 +1068,7 @@ dependencies = [
   "log",
   "serde_json",
   "tempfile",
@@ -49,7 +63,7 @@ index e7fffc0..5bee9c9 100644
   "tokio",
   "tokio-util",
   "tracing",
-@@ -1919,6 +1935,17 @@ dependencies = [
+@@ -1892,6 +1908,17 @@ dependencies = [
   "serde_core",
  ]
  
@@ -67,7 +81,7 @@ index e7fffc0..5bee9c9 100644
  [[package]]
  name = "des"
  version = "0.9.0"
-@@ -2207,6 +2234,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+@@ -2180,6 +2207,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -75,7 +89,7 @@ index e7fffc0..5bee9c9 100644
  ]
  
  [[package]]
-@@ -5500,6 +5528,26 @@ dependencies = [
+@@ -5398,6 +5426,26 @@ dependencies = [
   "cfg-if",
  ]
  
@@ -102,7 +116,7 @@ index e7fffc0..5bee9c9 100644
  [[package]]
  name = "time"
  version = "0.3.55"
-@@ -6576,6 +6624,25 @@ dependencies = [
+@@ -6474,6 +6522,25 @@ dependencies = [
   "syn 3.0.9",
  ]
  
@@ -144,14 +158,13 @@ index 5c6988e..0cc9951 100644
  libc = { workspace = true }
  
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
-index 183f25f..b5372b2 100644
+index 183f25f..b34cbca 100644
 --- a/bins/desktop/src/main.rs
 +++ b/bins/desktop/src/main.rs
-@@ -20,6 +20,11 @@ use tokio::runtime::Builder;
+@@ -20,6 +20,10 @@ use tokio::runtime::Builder;
  use tokio_util::sync::CancellationToken;
  use tracing_subscriber::layer::SubscriberExt;
  
-+
 +#[cfg(all(target_os = "linux", target_env = "musl"))]
 +#[global_allocator]
 +static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -159,7 +172,7 @@ index 183f25f..b5372b2 100644
  const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
  /// The token and its line end, which the host writes with `writeln`.
  const TOKEN_LINE_LIMIT: u64 = concord_ipc::TOKEN_LEN as u64 + 2;
-@@ -30,10 +35,26 @@ fn main() -> ExitCode {
+@@ -30,10 +34,26 @@ fn main() -> ExitCode {
          eprintln!("Arguments error");
          return ExitCode::FAILURE;
      };
@@ -188,10 +201,10 @@ index 183f25f..b5372b2 100644
          return match check::parse(args) {
              Ok(options) => block_on(|| check::run(options)),
 diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
-index 94ae04e..d49674f 100644
+index 94ae04e..9f906d5 100644
 --- a/bins/desktop/src/standalone.rs
 +++ b/bins/desktop/src/standalone.rs
-@@ -74,27 +74,47 @@ fn default_home() -> Option<PathBuf> {
+@@ -74,27 +74,52 @@ fn default_home() -> Option<PathBuf> {
  }
  
  pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
@@ -232,12 +245,17 @@ index 94ae04e..d49674f 100644
 +fn start_controller(
 +    control: &Arc<Control>,
 +    stop: CancellationToken,
-+) -> Result<tokio::task::JoinHandle<()>, String> {
++) -> std::io::Result<tokio::task::JoinHandle<()>> {
 +    #[cfg(unix)]
 +    if let Some(path) = std::env::var_os("NIKKIC_CONTROLLER_CONFIG") {
 +        let status_socket = std::env::var_os("NIKKIC_STATUS_SOCKET").map(PathBuf::from);
-+        return Ok(concord_controller::OpenWrt::load(Path::new(&path))?
-+            .spawn(Arc::clone(control), status_socket, stop));
++        return Ok(tokio::spawn(
++            concord_controller::OpenWrt::load(Path::new(&path))?.run(
++                Arc::clone(control),
++                status_socket,
++                stop,
++            ),
++        ));
 +    }
 +    Ok(tokio::spawn(concord_controller::serve(
 +        Arc::clone(control),
@@ -249,7 +267,7 @@ index 94ae04e..d49674f 100644
      let home = std::path::absolute(&options.home)
          .map_err(|err| format!("{}: {err}", options.home.display()))?;
 diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
-index 3be04b0..0047520 100644
+index e3057b3..1d66d36 100644
 --- a/crates/config/src/raw.rs
 +++ b/crates/config/src/raw.rs
 @@ -271,7 +271,6 @@ impl RawConfig {
@@ -267,12 +285,12 @@ index 3be04b0..0047520 100644
 -    fn unknown_and_t2_keys_are_kept_and_reported() {
 +    fn unsupported_keys_are_reported_and_unknown_top_level_keys_are_kept_silently() {
          let raw = parse_raw(
-             b"tuic-server:\n  enable: true\nfoo: bar\ntun:\n  enable: true\n  icmp-timeout: 4\n",
+             b"iptables:\n  enable: true\nfoo: bar\ntun:\n  enable: true\n  icmp-timeout: 4\n",
          )
 @@ -637,7 +636,7 @@ mod tests {
              .map(|w| w.path.as_str())
              .collect();
-         assert!(paths.contains(&"tuic-server"));
+         assert!(paths.contains(&"iptables"));
 -        assert!(paths.contains(&"foo"));
 +        assert!(!paths.contains(&"foo"));
          assert!(paths.contains(&"tun.icmp-timeout"));
@@ -312,10 +330,10 @@ index 2f02a87..b4e98de 100644
      }
  }
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index 7d586b7..c85955a 100644
+index cd6b156..dd16cc6 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
-@@ -365,9 +365,16 @@ fn every_unsupported_key_is_warned() {
+@@ -369,9 +369,16 @@ fn every_unsupported_key_is_warned() {
              }
          }
          let path = path(section, "no-such-key");
@@ -335,9 +353,18 @@ index 7d586b7..c85955a 100644
      }
      assert!(failures.is_empty(), "{failures:#?}");
 diff --git a/crates/controller/Cargo.toml b/crates/controller/Cargo.toml
-index 2e0676e..e7c0e13 100644
+index 2e0676e..01c0849 100644
 --- a/crates/controller/Cargo.toml
 +++ b/crates/controller/Cargo.toml
+@@ -13,7 +13,7 @@ doctest = false
+ 
+ [dependencies]
+ concord-api = { workspace = true }
+-concord-common = { workspace = true, features = ["io"] }
++concord-common = { workspace = true, features = ["hyper", "io"] }
+ concord-platform = { workspace = true }
+ concord-proto = { workspace = true }
+ bytes = { workspace = true }
 @@ -21,20 +21,26 @@ futures-util = { workspace = true }
  http = { workspace = true }
  http-body-util = { workspace = true }
@@ -386,10 +413,10 @@ index cc4810c..212253f 100644
  mod stream;
 diff --git a/crates/controller/src/openwrt.rs b/crates/controller/src/openwrt.rs
 new file mode 100644
-index 0000000..8764c9b
+index 0000000..f474170
 --- /dev/null
 +++ b/crates/controller/src/openwrt.rs
-@@ -0,0 +1,669 @@
+@@ -0,0 +1,688 @@
 +//! Dashboard and selection storage for Concord's OpenWrt standalone controller.
 +
 +use std::collections::BTreeMap;
@@ -446,40 +473,51 @@ index 0000000..8764c9b
 +}
 +
 +impl OpenWrt {
-+    pub fn load(file: &Path) -> Result<Self, String> {
-+        let data = std::fs::read(file).map_err(|err| err.to_string())?;
-+        let mut config: Settings = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
++    pub fn load(file: &Path) -> io::Result<Self> {
++        let data = std::fs::read(file)?;
++        let mut config: Settings = serde_json::from_slice(&data)?;
 +        if !config.home.is_absolute()
 +            || !config.dashboard_root.is_absolute()
 +            || config.dashboard_name == "."
 +            || config.dashboard_name == ".."
 +            || config.dashboard_name.contains(['/', '\\', '?', '#', '%'])
 +        {
-+            return Err("invalid dashboard configuration".into());
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "invalid dashboard configuration",
++            ));
 +        }
 +        for address in [&mut config.listen, &mut config.tls_listen] {
 +            if address.is_empty() {
 +                continue;
 +            }
 +            *address = crate::listen_address(address);
-+            let authority: http::uri::Authority = address
-+                .parse()
-+                .map_err(|_| format!("invalid dashboard listen address {address:?}"))?;
++            let authority: http::uri::Authority = address.parse().map_err(|_| {
++                io::Error::other(format!("invalid dashboard listen address {address:?}"))
++            })?;
 +            let port = authority
 +                .port_u16()
 +                .filter(|port| *port != 0)
-+                .ok_or_else(|| format!("invalid dashboard listen address {address:?}"))?;
++                .ok_or_else(|| {
++                    io::Error::other(format!("invalid dashboard listen address {address:?}"))
++                })?;
 +            let host = authority.host().trim_matches(['[', ']']);
 +            if host.eq_ignore_ascii_case("localhost") {
 +                *address = format!("127.0.0.1:{port}");
 +            } else if config.secret.is_empty()
 +                && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 +            {
-+                return Err("a dashboard on a non-loopback address requires an API secret".into());
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    "a dashboard on a non-loopback address requires an API secret",
++                ));
 +            }
 +        }
 +        if !config.listen.is_empty() && config.listen == config.tls_listen {
-+            return Err("HTTP and HTTPS dashboard addresses overlap".into());
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "HTTP and HTTPS dashboard addresses overlap",
++            ));
 +        }
 +        let tls = if config.tls_listen.is_empty() {
 +            None
@@ -488,17 +526,17 @@ index 0000000..8764c9b
 +            let key = pem(&config.home, &config.key)?;
 +            let cert = CertificateDer::pem_slice_iter(&cert)
 +                .collect::<Result<Vec<_>, _>>()
-+                .map_err(|err| format!("dashboard certificate: {err}"))?;
++                .map_err(|err| io::Error::other(format!("dashboard certificate: {err}")))?;
 +            let key = PrivateKeyDer::from_pem_slice(&key)
-+                .map_err(|err| format!("dashboard key: {err}"))?;
++                .map_err(|err| io::Error::other(format!("dashboard key: {err}")))?;
 +            let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
 +                rustls::crypto::aws_lc_rs::default_provider(),
 +            ))
 +            .with_safe_default_protocol_versions()
-+            .map_err(|err| err.to_string())?
++            .map_err(io::Error::other)?
 +            .with_no_client_auth()
 +            .with_single_cert(cert, key)
-+            .map_err(|err| err.to_string())?;
++            .map_err(io::Error::other)?;
 +            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 +            Some(TlsAcceptor::from(Arc::new(tls)))
 +        };
@@ -510,7 +548,9 @@ index 0000000..8764c9b
 +                    Err(err) => tracing::warn!("ignoring invalid saved policy selections: {err}"),
 +                },
 +                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-+                Err(err) => return Err(format!("saved policy selections: {err}")),
++                Err(err) => {
++                    return Err(io::Error::other(format!("saved policy selections: {err}")));
++                }
 +            }
 +        }
 +        Ok(Self {
@@ -521,43 +561,41 @@ index 0000000..8764c9b
 +        })
 +    }
 +
-+    pub fn spawn(
++    pub async fn run(
 +        self,
 +        control: Arc<Control>,
 +        status_socket: Option<PathBuf>,
 +        stop: CancellationToken,
-+    ) -> tokio::task::JoinHandle<()> {
++    ) {
 +        let cors = control.external_controller().borrow().cors.clone();
 +        let state = Arc::new(self);
-+        tokio::spawn(async move {
-+            let tracker = TaskTracker::new();
-+            let ended = stop.child_token();
-+            let _guard = ended.clone().drop_guard();
-+            let sessions = Tasks::current(tracker.clone(), ended.clone());
-+            let routes = Arc::new(Routes { control, sessions });
-+            let restore = routes.sessions.spawn(state.clone().restore(routes.clone()));
-+            tokio::select! {
-+                _ = async {
-+                    let _ = tokio::join!(
-+                        state
-+                            .clone()
-+                            .serve(&state.config.listen, None, routes.clone(), cors.clone()),
-+                        state.clone().serve(
-+                            &state.config.tls_listen,
-+                            state.tls.clone(),
-+                            routes.clone(),
-+                            cors
-+                        ),
-+                        serve_status(status_socket, routes.clone()),
-+                    );
-+                } => {},
-+                () = stop.cancelled() => {},
-+            }
-+            ended.cancel();
-+            restore.abort();
-+            tracker.close();
-+            tracker.wait().await;
-+        })
++        let tracker = TaskTracker::new();
++        let ended = stop.child_token();
++        let _guard = ended.clone().drop_guard();
++        let sessions = Tasks::current(tracker.clone(), ended.clone());
++        let routes = Arc::new(Routes { control, sessions });
++        let restore = routes.sessions.spawn(state.clone().restore(routes.clone()));
++        tokio::select! {
++            _ = async {
++                let _ = tokio::join!(
++                    state
++                        .clone()
++                        .serve(&state.config.listen, None, routes.clone(), cors.clone()),
++                    state.clone().serve(
++                        &state.config.tls_listen,
++                        state.tls.clone(),
++                        routes.clone(),
++                        cors
++                    ),
++                    serve_status(status_socket, routes.clone()),
++                );
++            } => {},
++            () = stop.cancelled() => {},
++        }
++        ended.cancel();
++        restore.abort();
++        tracker.close();
++        tracker.wait().await;
 +    }
 +
 +    async fn serve(
@@ -616,7 +654,8 @@ index 0000000..8764c9b
 +    ) where
 +        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 +    {
-+        use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
++        use hyper_util::rt::{TokioIo, TokioTimer};
++        let mut server = hyper_util::server::conn::auto::Builder::new(routes.sessions.clone());
 +        let service = hyper::service::service_fn(move |request| {
 +            let (state, routes, cors) = (self.clone(), routes.clone(), cors.clone());
 +            async move {
@@ -628,7 +667,6 @@ index 0000000..8764c9b
 +                Ok::<_, std::convert::Infallible>(response)
 +            }
 +        });
-+        let mut server = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
 +        server
 +            .http1()
 +            .timer(TokioTimer::new())
@@ -659,7 +697,7 @@ index 0000000..8764c9b
 +                    return reply::error(StatusCode::FORBIDDEN, "use the LuCI update button");
 +                }
 +                let _guard = self.update.lock().await;
-+                return match self.update_dashboard().await {
++                return match self.update_dashboard(&routes.sessions).await {
 +                    Ok(()) => reply::json(&serde_json::json!({ "status": "success" })),
 +                    Err(err) => {
 +                        tracing::warn!("dashboard update: {err}");
@@ -822,18 +860,21 @@ index 0000000..8764c9b
 +            .unwrap_or_else(|_| reply::not_found())
 +    }
 +
-+    async fn update_dashboard(&self) -> Result<(), String> {
-+        let source = url::Url::parse(&self.config.dashboard_url).map_err(|err| err.to_string())?;
++    async fn update_dashboard(&self, tasks: &Tasks) -> io::Result<()> {
++        let source = url::Url::parse(&self.config.dashboard_url).map_err(io::Error::other)?;
 +        if source.scheme() != "https"
 +            || source.host().is_none()
 +            || !source.username().is_empty()
 +            || source.password().is_some()
 +        {
-+            return Err("dashboard source must be an HTTPS URL without credentials".into());
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "dashboard source must be an HTTPS URL without credentials",
++            ));
 +        }
 +        let root = self.config.home.join("dashboard");
-+        std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
-+        let archive = tempfile::NamedTempFile::new_in(&root).map_err(|err| err.to_string())?;
++        std::fs::create_dir_all(&root)?;
++        let archive = tempfile::NamedTempFile::new_in(&root)?;
 +        let result = tokio::process::Command::new("curl")
 +            .kill_on_drop(true)
 +            .args([
@@ -861,15 +902,16 @@ index 0000000..8764c9b
 +            .arg(archive.path())
 +            .arg(source.as_str())
 +            .output()
-+            .await
-+            .map_err(|err| err.to_string())?;
++            .await?;
 +        if !result.status.success() || result.stdout != b"200" {
-+            return Err("dashboard download failed".into());
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "dashboard download failed",
++            ));
 +        }
-+        tokio::task::spawn_blocking(move || install(archive, &root))
-+            .await
-+            .map_err(|err| err.to_string())?
-+            .map_err(|err| err.to_string())
++        tasks
++            .spawn_blocking(move || install(archive, &root))
++            .await?
 +    }
 +}
 +
@@ -968,13 +1010,17 @@ index 0000000..8764c9b
 +    }
 +}
 +
-+fn pem(home: &Path, value: &str) -> Result<Vec<u8>, String> {
++fn pem(home: &Path, value: &str) -> io::Result<Vec<u8>> {
 +    if value.starts_with("-----BEGIN ") {
 +        Ok(value.as_bytes().to_vec())
 +    } else if value.is_empty() {
-+        Err("dashboard TLS needs a certificate and private key".into())
++        Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "dashboard TLS needs a certificate and private key",
++        ))
 +    } else {
-+        std::fs::read(home.join(value)).map_err(|err| format!("dashboard TLS file: {err}"))
++        std::fs::read(home.join(value))
++            .map_err(|err| io::Error::other(format!("dashboard TLS file: {err}")))
 +    }
 +}
 +
@@ -1093,7 +1139,7 @@ index 14f72b1..55746d0 100644
      {
          unsafe extern "C" {
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 35ee2a0..c516a55 100644
+index 2fd0f50..543a887 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -22,10 +22,10 @@ stable `code` and are returned by

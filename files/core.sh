@@ -7,6 +7,9 @@ if [ "${1:-}" = -v ]; then
     printf 'Concord %s\n' "$(cat "$core_dir/core-version")"
     exit
 fi
+if [ -r "$core_dir/libconcord_tsnet.so" ]; then
+    export CONCORD_TSNET_LIB="$core_dir/libconcord_tsnet.so"
+fi
 revision=$(cat "$core_dir/core-revision")
 matches_revision() {
     printf '%s  %s\n' "$revision" "$1" | sha256sum -c - >/dev/null 2>&1

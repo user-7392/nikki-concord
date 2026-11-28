@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -16,6 +17,7 @@ parser.add_argument("root", type=Path)
 parser.add_argument("--direct-core", action="store_true", help="Install an executable core for persistent storage")
 parser.add_argument("--cpu", choices=("aarch64", "x86_64"), default="aarch64", help="CPU for the package's executables")
 parser.add_argument("--core", type=Path, default=project / "build/concord.gz", help="Gzip-compressed Concord executable")
+parser.add_argument("--tsnet", type=Path, help="Tailscale shared library built for the package CPU")
 args = parser.parse_args()
 root = args.root.resolve()
 if root.exists():
@@ -67,9 +69,11 @@ init = replace_once(
 profile_ports() {
     yq -M -r '
         [.port, ."socks-port", ."mixed-port", ."redir-port", ."tproxy-port", (.listeners[] | .port)] +
-        ([."external-controller", ."external-controller-tls", .dns.listen] |
+        (([."external-controller", ."external-controller-tls", .dns.listen] +
+            [(.["tuic-server"] | select(.enable == true) | .listen |
+                select(tag == "!!str") | split(",") | .[])]) |
             map(select(tag == "!!str") | split(":") | .[-1])) | .[]
-    ' "$1" | awk '/^[1-9][0-9]*$/' | sort -u
+    ' "$1" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if (/^[1-9][0-9]*$/) print}' | sort -u
 }
 
 start_service() {
@@ -356,6 +360,26 @@ if args.direct_core:
 else:
     put(f"{core_dir}/concord.gz", core)
 put(f"{core_dir}/core-revision", hashlib.sha256(binary).hexdigest() + "\n")
+if args.tsnet is not None:
+    library = args.tsnet.read_bytes()
+    machine = {"aarch64": 183, "x86_64": 62}[args.cpu]
+    if (not library.startswith(b"\x7fELF\x02\x01")
+            or int.from_bytes(library[16:18], "little") != 3
+            or int.from_bytes(library[18:20], "little") != machine):
+        raise SystemExit(f"Tailscale library is not a shared ELF for {args.cpu}")
+    # PT_INTERP identifies a dynamically linked executable. Static musl
+    # executables cannot load the sidecar through dlopen.
+    if len(binary) < 64 or not binary.startswith(b"\x7fELF\x02\x01"):
+        raise SystemExit("The Tailscale library requires a dynamic musl Concord executable")
+    phoff, = struct.unpack_from("<Q", binary, 32)
+    phsize, phnum = struct.unpack_from("<HH", binary, 54)
+    if phsize < 56 or phoff + phsize * phnum > len(binary) or not any(
+        struct.unpack_from("<I", binary, phoff + i * phsize)[0] == 3 for i in range(phnum)
+    ):
+        raise SystemExit("The Tailscale library requires a dynamic musl Concord executable")
+    if hashlib.sha256(library).hexdigest().encode("ascii") not in binary:
+        raise SystemExit("Compile Concord with CONCORD_TSNET_SHA256 set to this library's SHA-256")
+    put(f"{core_dir}/libconcord_tsnet.so", library)
 put("usr/libexec/nikkic/core-version", "0.1.0\n")
 zig = shutil.which("zig")
 if zig is None:
