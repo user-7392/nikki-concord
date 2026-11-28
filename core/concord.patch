@@ -580,6 +580,19 @@ index 6c825ea..3bb9d8b 100644
          assert_eq!(fast_order, slow_order);
          assert_eq!(fast_groups, slow_groups);
          assert_eq!(fast_nodes, slow_nodes);
+diff --git a/crates/common/src/meta.rs b/crates/common/src/meta.rs
+index 4f185fb..4d64c76 100644
+--- a/crates/common/src/meta.rs
++++ b/crates/common/src/meta.rs
+@@ -140,6 +140,8 @@ pub struct FlowMeta {
+ pub struct UdpFlow<'a> {
+     pub inbound: &'a InboundInfo,
+     pub src: SocketAddr,
++    /// Whether the source address belongs to a TCP or UDP socket.
++    pub source_network: Network,
+     /// The inbound connection the flow belongs to, which keys the NAT in place of `src`, as
+     /// mihomo keys it by a per-connection id (`listener/sing/sing.go:158`): the streams one
+     /// gun connection multiplexes share its peer address, and an AEAD-2022 session keeps its
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index 134c91c..260631e 100644
 --- a/crates/common/src/outbound.rs
@@ -592,6 +605,27 @@ index 134c91c..260631e 100644
      pub ipv6: bool,
  }
  
+diff --git a/crates/common/src/serve.rs b/crates/common/src/serve.rs
+index 573729e..583b5c2 100644
+--- a/crates/common/src/serve.rs
++++ b/crates/common/src/serve.rs
+@@ -13,7 +13,7 @@ use std::time::Duration;
+ use tokio::net::TcpStream;
+ use tokio::sync::watch;
+ 
+-use crate::addr::Address;
++use crate::addr::{Address, Network};
+ use crate::flow::FlowHandler;
+ use crate::meta::{InboundInfo, InboundKind, Special};
+ use crate::packet::PacketBuf;
+@@ -82,6 +82,7 @@ impl InboundCx {
+ /// Both ends of an accepted connection, IPv4-mapped addresses unmapped.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Peer {
++    pub network: Network,
+     pub src: SocketAddr,
+     pub local: SocketAddr,
+ }
 diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
 index 9e272dd..bc6956a 100644
 --- a/crates/config/src/general.rs
@@ -1852,6 +1886,98 @@ index d02bbde..0bda7b7 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
+diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
+index c8e4142..05ac191 100644
+--- a/crates/engine/tests/server_interop.rs
++++ b/crates/engine/tests/server_interop.rs
+@@ -23,7 +23,7 @@ use concord_test_support::tap::{Recorded, Seen, carries, tap};
+ use concord_test_support::{port_to_bind_later, tcp_echo, udp_echo};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+-use tokio::net::{TcpStream, UdpSocket};
++use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
+ use tokio::time::timeout;
+ 
+ const PATIENCE: Duration = Duration::from_secs(10);
+@@ -631,7 +631,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
+         Ipv4Addr::LOCALHOST,
+         u16::from_be_bytes([reply[8], reply[9]]),
+     ));
+-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
++    // Mihomo may retain the previous UDP association after the control stream
++    // closes. A new client port keeps each case on its own inbound.
++    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port_to_bind_later())).await?;
+     Ok(Association {
+         _control: control,
+         socket,
+@@ -716,6 +718,67 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+     )))
+ }
+ 
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore = "needs CONCORD_MIHOMO"]
++async fn trojan_udp_accepts_a_tcp_peer_using_a_tracked_udp_port() {
++    let binary = concord_test_support::peer("CONCORD_MIHOMO");
++    let cases = [
++        case(
++            "ss-aead",
++            "type: shadowsocks, cipher: aes-128-gcm, password: secret",
++            "type: ss, cipher: aes-128-gcm, password: secret, udp: true",
++            None,
++        ),
++        mux_cases()
++            .into_iter()
++            .find(|case| case.name == "trojan-yamux")
++            .unwrap(),
++    ];
++    let ports = [
++        (port_to_bind_later(), port_to_bind_later()),
++        (port_to_bind_later(), port_to_bind_later()),
++    ];
++    let home = tempfile::tempdir().unwrap();
++    let client_dir = tempfile::tempdir().unwrap();
++    write_certificate(home.path());
++    let engine = start_concord(home.path(), &cases, &ports).await;
++    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let dials = [ports[0], (relay.local_addr().unwrap().port(), ports[1].1)];
++    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials);
++    wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
++
++    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let target = echo.local_addr().unwrap();
++    let (result, source) = timeout(PATIENCE, async {
++        tokio::join!(socks_udp(ports[0].1, target), async {
++            let mut payload = [0; 32];
++            let (len, source) = echo.recv_from(&mut payload).await.unwrap();
++            echo.send_to(&payload[..len], source).await.unwrap();
++            source
++        })
++    })
++    .await
++    .unwrap();
++    result.unwrap();
++
++    // The first flow keeps its DIRECT UDP socket open. The relay gives Trojan's
++    // TCP peer the same numeric port, in the TCP port space.
++    let dial = TcpSocket::new_v4().unwrap();
++    dial.bind(source).unwrap();
++    let relay_task = tokio::spawn(async move {
++        let (mut client, _) = relay.accept().await.unwrap();
++        let mut server = dial
++            .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1].0)))
++            .await
++            .unwrap();
++        tokio::io::copy_bidirectional(&mut client, &mut server).await
++    });
++    let result = socks_udp(ports[1].1, udp_echo().await).await;
++    relay_task.abort();
++    engine.shutdown().await;
++    result.expect("a TCP peer must not match a DIRECT UDP socket");
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ #[ignore = "needs CONCORD_MIHOMO"]
+ async fn mihomo_clients_reach_every_concord_server() {
 diff --git a/crates/engine/tests/state_changes.rs b/crates/engine/tests/state_changes.rs
 index a3ff4c6..dd9cc91 100644
 --- a/crates/engine/tests/state_changes.rs
@@ -1877,6 +2003,42 @@ index 4644074..b80b39d 100644
                  ipv6: true,
              }),
              fetcher: fetcher.clone(),
+diff --git a/crates/inbound/src/listeners.rs b/crates/inbound/src/listeners.rs
+index a5956c7..c45453d 100644
+--- a/crates/inbound/src/listeners.rs
++++ b/crates/inbound/src/listeners.rs
+@@ -472,6 +472,7 @@ async fn serve_conn(
+         return;
+     };
+     let peer = Peer {
++        network: concord_common::Network::Tcp,
+         src: unmap_addr(from),
+         local: unmap_addr(local),
+     };
+diff --git a/crates/inbound/src/tproxy_udp.rs b/crates/inbound/src/tproxy_udp.rs
+index 671ee15..c9e9959 100644
+--- a/crates/inbound/src/tproxy_udp.rs
++++ b/crates/inbound/src/tproxy_udp.rs
+@@ -85,6 +85,7 @@ impl Table {
+         let flow = UdpFlow {
+             inbound: &inbound,
+             src: reply.client,
++            source_network: concord_common::Network::Udp,
+             conn: 0,
+             dst: Address::from(reply.dst),
+             dscp,
+diff --git a/crates/inbound/src/udp.rs b/crates/inbound/src/udp.rs
+index bf976eb..54729e1 100644
+--- a/crates/inbound/src/udp.rs
++++ b/crates/inbound/src/udp.rs
+@@ -348,6 +348,7 @@ fn deliver(
+     let flow = UdpFlow {
+         inbound,
+         src: unmap_addr(from),
++        source_network: concord_common::Network::Udp,
+         conn,
+         dst,
+         dscp: 0,
 diff --git a/crates/mitm/src/body.rs b/crates/mitm/src/body.rs
 index 8df1495..0844356 100644
 --- a/crates/mitm/src/body.rs
@@ -1925,6 +2087,112 @@ index 8df1495..0844356 100644
      }
  
      #[tokio::test]
+diff --git a/crates/net/src/loopback.rs b/crates/net/src/loopback.rs
+index e60c42c..fe3b2be 100644
+--- a/crates/net/src/loopback.rs
++++ b/crates/net/src/loopback.rs
+@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
+ 
+ use concord_common::addr::unmap;
+ use concord_common::{BoxRead, BoxStream, BoxWrite, CoreError, OwnedTcp, Stream};
+-use dashmap::{DashMap, DashSet};
++use dashmap::DashMap;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+ use tokio::net::{TcpStream, UdpSocket};
+@@ -18,7 +18,7 @@ use tokio::net::{TcpStream, UdpSocket};
+ pub struct LoopbackGuard {
+     enabled: bool,
+     tcp: DashMap<SocketAddr, Vec<Option<SocketAddr>>>,
+-    udp_ports: DashSet<u16>,
++    udp_ports: DashMap<(u16, bool), usize>,
+ }
+ 
+ impl LoopbackGuard {
+@@ -26,7 +26,7 @@ impl LoopbackGuard {
+         Arc::new(LoopbackGuard {
+             enabled,
+             tcp: DashMap::new(),
+-            udp_ports: DashSet::new(),
++            udp_ports: DashMap::new(),
+         })
+     }
+ 
+@@ -63,7 +63,7 @@ impl LoopbackGuard {
+     ) -> io::Result<()> {
+         let ip = unmap(src.ip());
+         let local = ip.is_loopback() || ip.is_unspecified() || is_local_ip(ip);
+-        if self.enabled && local && self.udp_ports.contains(&src.port()) {
++        if self.enabled && local && self.udp_ports.contains_key(&(src.port(), ip.is_ipv6())) {
+             return Err(CoreError::Loopback(src.to_string()).into());
+         }
+         Ok(())
+@@ -89,16 +89,16 @@ impl LoopbackGuard {
+     }
+ 
+     pub fn track_udp(self: &Arc<Self>, socket: &UdpSocket) -> UdpTicket {
+-        let port = socket
++        let key = socket
+             .local_addr()
+             .ok()
+-            .map(|addr| addr.port())
++            .map(|addr| (addr.port(), unmapped(addr).is_ipv6()))
+             .filter(|_| self.enabled);
+-        if let Some(port) = port {
+-            self.udp_ports.insert(port);
++        if let Some(key) = key {
++            *self.udp_ports.entry(key).or_default() += 1;
+         }
+         UdpTicket {
+-            registered: port.map(|port| (Arc::clone(self), port)),
++            registered: key.map(|key| (Arc::clone(self), key)),
+         }
+     }
+ }
+@@ -258,13 +258,16 @@ impl AsyncWrite for TrackedWrite {
+ 
+ /// Keeps a DIRECT UDP socket's port in the table for as long as it is held.
+ pub struct UdpTicket {
+-    registered: Option<(Arc<LoopbackGuard>, u16)>,
++    registered: Option<(Arc<LoopbackGuard>, (u16, bool))>,
+ }
+ 
+ impl Drop for UdpTicket {
+     fn drop(&mut self) {
+-        if let Some((guard, port)) = self.registered.take() {
+-            guard.udp_ports.remove(&port);
++        if let Some((guard, key)) = self.registered.take() {
++            guard.udp_ports.remove_if_mut(&key, |_, count| {
++                *count -= 1;
++                *count == 0
++            });
+         }
+     }
+ }
+@@ -431,6 +434,23 @@ mod tests {
+         assert!(guard.tcp.is_empty());
+     }
+ 
++    #[tokio::test]
++    async fn a_tracked_udp_port_only_matches_its_address_family() {
++        let guard = LoopbackGuard::new(true);
++        let socket = loopback_udp().await;
++        let v4 = socket.local_addr().unwrap();
++        let first = guard.track_udp(&socket);
++        let second = guard.track_udp(&socket);
++        let v6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), v4.port());
++
++        assert!(guard.check_udp_source(v6, |_| false).is_ok());
++        assert!(guard.check_udp_source(v4, |_| false).is_err());
++        drop(first);
++        assert!(guard.check_udp_source(v4, |_| false).is_err());
++        drop(second);
++        assert!(guard.check_udp_source(v4, |_| false).is_ok());
++    }
++
+     #[tokio::test]
+     async fn udp_ports_are_refused_only_for_local_sources() {
+         let guard = LoopbackGuard::new(true);
 diff --git a/crates/net/src/test_support.rs b/crates/net/src/test_support.rs
 index 8ceb68d..d994e48 100644
 --- a/crates/net/src/test_support.rs
@@ -2715,8 +2983,127 @@ index de4d4a9..ecae47f 100644
              obfs: ObfsSpec::None,
              hop: None,
              datagram_frame: None,
+diff --git a/crates/proxy/src/server/flows.rs b/crates/proxy/src/server/flows.rs
+index 8525b48..81d0fed 100644
+--- a/crates/proxy/src/server/flows.rs
++++ b/crates/proxy/src/server/flows.rs
+@@ -49,7 +49,7 @@ pub(super) fn tcp(
+                 AddrFrames(UOT),
+                 dst,
+                 inbound,
+-                peer.src,
++                peer,
+                 cx.clone(),
+             ));
+         }
+@@ -80,16 +80,7 @@ async fn uot(mut stream: BoxStream, inbound: InboundInfo, peer: Peer, cx: Arc<In
+         return;
+     };
+     if connect != 0 {
+-        packets::serve(
+-            stream,
+-            LengthFrames,
+-            LengthFrames,
+-            dst,
+-            inbound,
+-            peer.src,
+-            cx,
+-        )
+-        .await;
++        packets::serve(stream, LengthFrames, LengthFrames, dst, inbound, peer, cx).await;
+     } else {
+         packets::serve(
+             stream,
+@@ -97,7 +88,7 @@ async fn uot(mut stream: BoxStream, inbound: InboundInfo, peer: Peer, cx: Arc<In
+             AddrFrames(UOT),
+             dst,
+             inbound,
+-            peer.src,
++            peer,
+             cx,
+         )
+         .await;
+@@ -122,7 +113,7 @@ pub(super) fn udp(
+             crate::vless::PacketAddrFrames,
+             dst,
+             inbound,
+-            peer.src,
++            peer,
+             cx.clone(),
+         ));
+     } else {
+@@ -132,7 +123,7 @@ pub(super) fn udp(
+             LengthFrames,
+             dst,
+             inbound,
+-            peer.src,
++            peer,
+             cx.clone(),
+         ));
+     }
+diff --git a/crates/proxy/src/server/front.rs b/crates/proxy/src/server/front.rs
+index 9f3da6a..9fac287 100644
+--- a/crates/proxy/src/server/front.rs
++++ b/crates/proxy/src/server/front.rs
+@@ -221,6 +221,7 @@ mod tests {
+         let service = Fronted::service(front, conn);
+         let (client, served) = tcp_pair().await;
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: served.peer_addr().unwrap(),
+             local: served.local_addr().unwrap(),
+         };
+diff --git a/crates/proxy/src/server/hysteria2/mod.rs b/crates/proxy/src/server/hysteria2/mod.rs
+index 80a0f65..36b0772 100644
+--- a/crates/proxy/src/server/hysteria2/mod.rs
++++ b/crates/proxy/src/server/hysteria2/mod.rs
+@@ -415,7 +415,7 @@ impl Conn {
+             self.cx.tasks.spawn(packets::serve_session(
+                 session,
+                 inbound,
+-                self.peer.src,
++                self.peer,
+                 self.cx.clone(),
+             ));
+         }
+diff --git a/crates/proxy/src/server/mux.rs b/crates/proxy/src/server/mux.rs
+index 4b8765a..5da73d5 100644
+--- a/crates/proxy/src/server/mux.rs
++++ b/crates/proxy/src/server/mux.rs
+@@ -140,19 +140,19 @@ impl Served {
+         let Ok(dst) = SOCKS.read(&mut stream).await else {
+             return;
+         };
+-        let (inbound, src, cx) = (self.inbound.clone(), self.peer.src, self.cx.clone());
++        let (inbound, peer, cx) = (self.inbound.clone(), self.peer, self.cx.clone());
+         if flags & FLAG_UDP == 0 {
+             if matches!(&dst, Address::Domain(host, _) if host.as_str() == BRUTAL_EXCHANGE) {
+                 self.brutal_exchange(stream).await;
+             } else {
+                 let mux = Mux::new(&self.serve);
+-                flows::tcp(stream, dst, inbound, self.peer, &cx, &mux);
++                flows::tcp(stream, dst, inbound, peer, &cx, &mux);
+             }
+         } else if flags & FLAG_ADDR == 0 {
+-            packets::serve(stream, LengthFrames, LengthFrames, dst, inbound, src, cx).await;
++            packets::serve(stream, LengthFrames, LengthFrames, dst, inbound, peer, cx).await;
+         } else {
+             let frames = AddrFrames(SOCKS);
+-            packets::serve(stream, frames, frames, dst, inbound, src, cx).await;
++            packets::serve(stream, frames, frames, dst, inbound, peer, cx).await;
+         }
+     }
+ 
+@@ -222,6 +222,7 @@ mod tests {
+         let dial: MuxDialFn = Arc::new(move |_| {
+             let (near, far) = tokio::io::duplex(1 << 16);
+             let peer = Peer {
++                network: concord_common::Network::Tcp,
+                 src: "10.0.0.2:4000".parse().unwrap(),
+                 local: "10.0.0.1:443".parse().unwrap(),
+             };
 diff --git a/crates/proxy/src/server/muxcool.rs b/crates/proxy/src/server/muxcool.rs
-index c40548a..f744e17 100644
+index c40548a..4f2e258 100644
 --- a/crates/proxy/src/server/muxcool.rs
 +++ b/crates/proxy/src/server/muxcool.rs
 @@ -17,6 +17,7 @@ use tokio::io::{
@@ -2811,6 +3198,15 @@ index c40548a..f744e17 100644
              let frames = AddrFrames(VMESS);
              let association = packets::serve(
                  Box::new(near),
+@@ -244,7 +261,7 @@ impl Conn {
+                 frames,
+                 destination.clone(),
+                 inbound,
+-                self.peer.src,
++                self.peer,
+                 cx.clone(),
+             );
+             cx.tasks.spawn(association);
 @@ -353,8 +370,9 @@ struct Pump {
  }
  
@@ -2970,7 +3366,15 @@ index c40548a..f744e17 100644
      }
  }
  
-@@ -766,8 +778,7 @@ mod tests {
+@@ -538,6 +550,7 @@ mod tests {
+             tasks: Tasks::default(),
+         });
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "10.0.0.2:4000".parse().unwrap(),
+             local: "10.0.0.1:443".parse().unwrap(),
+         };
+@@ -766,8 +779,7 @@ mod tests {
          let (mut client, server) = tokio::io::duplex(64);
          let (read, write) = split(Box::new(server) as BoxStream);
          let writer: Writer = Arc::new(AsyncMutex::new(write));
@@ -2980,7 +3384,7 @@ index c40548a..f744e17 100644
          assert!(lock(&sessions).get(&1).is_some_and(|s| s.generation == 2));
          drop((read, writer));
          let mut sent = Vec::new();
-@@ -775,6 +786,48 @@ mod tests {
+@@ -775,6 +787,48 @@ mod tests {
          assert!(sent.is_empty(), "{sent:?}");
      }
  
@@ -3029,6 +3433,113 @@ index c40548a..f744e17 100644
      /// Stands for a frame the receive loop writes while a session's pipe closes: what the
      /// session holds grows as the pipe drops.
      struct LateFrame {
+diff --git a/crates/proxy/src/server/packets.rs b/crates/proxy/src/server/packets.rs
+index f038e89..f58dbae 100644
+--- a/crates/proxy/src/server/packets.rs
++++ b/crates/proxy/src/server/packets.rs
+@@ -1,10 +1,9 @@
+ use std::future::poll_fn;
+ use std::io;
+-use std::net::SocketAddr;
+ use std::sync::Arc;
+ use std::task::{Context, Poll};
+ 
+-use concord_common::serve::InboundCx;
++use concord_common::serve::{InboundCx, Peer};
+ use concord_common::{
+     Address, BoxStream, InboundInfo, PacketBuf, PacketSession, UdpFlow, UdpPayload, UdpReply,
+ };
+@@ -19,20 +18,20 @@ pub(super) async fn serve<E: Encoder, D: Decoder>(
+     decoder: D,
+     remote: Address,
+     inbound: InboundInfo,
+-    src: SocketAddr,
++    peer: Peer,
+     cx: Arc<InboundCx>,
+ ) {
+     let session = Arc::new(StreamSession::new(
+         stream, encoder, decoder, remote, &cx.tasks,
+     ));
+-    serve_session(session, inbound, src, cx).await;
++    serve_session(session, inbound, peer, cx).await;
+ }
+ 
+ /// The same for a protocol whose stream is already a packet session.
+ pub(super) async fn serve_session(
+     session: Arc<dyn PacketSession>,
+     inbound: InboundInfo,
+-    src: SocketAddr,
++    peer: Peer,
+     cx: Arc<InboundCx>,
+ ) {
+     let reply: Arc<dyn UdpReply> = Arc::new(SessionReply {
+@@ -47,7 +46,8 @@ pub(super) async fn serve_session(
+         };
+         let flow = UdpFlow {
+             inbound: &inbound,
+-            src,
++            src: peer.src,
++            source_network: peer.network,
+             conn,
+             dst,
+             dscp: 0,
+diff --git a/crates/proxy/src/server/quic.rs b/crates/proxy/src/server/quic.rs
+index 7c39fe7..f347350 100644
+--- a/crates/proxy/src/server/quic.rs
++++ b/crates/proxy/src/server/quic.rs
+@@ -103,6 +103,7 @@ async fn serve<S: QuicServer>(
+                 let src = incoming.remote_address();
+                 let local = incoming.local_ip().unwrap_or(bound.ip());
+                 let peer = Peer {
++                    network: concord_common::Network::Udp,
+                     src: SocketAddr::new(unmap(src.ip()), src.port()),
+                     local: SocketAddr::new(unmap(local), bound.port()),
+                 };
+diff --git a/crates/proxy/src/server/trojan.rs b/crates/proxy/src/server/trojan.rs
+index 8a8193f..3e219d0 100644
+--- a/crates/proxy/src/server/trojan.rs
++++ b/crates/proxy/src/server/trojan.rs
+@@ -82,7 +82,7 @@ impl Conn for Trojan {
+                         TrojanFrames,
+                         dst,
+                         inbound,
+-                        peer.src,
++                        peer,
+                         cx.clone(),
+                     ));
+                 }
+diff --git a/crates/proxy/src/server/tuic.rs b/crates/proxy/src/server/tuic.rs
+index ac8f50b..56ca02d 100644
+--- a/crates/proxy/src/server/tuic.rs
++++ b/crates/proxy/src/server/tuic.rs
+@@ -402,7 +402,7 @@ impl Conn {
+             self.cx.tasks.spawn(packets::serve_session(
+                 session,
+                 inbound,
+-                self.peer.src,
++                self.peer,
+                 self.cx.clone(),
+             ));
+         }
+diff --git a/crates/proxy/src/server/vmess.rs b/crates/proxy/src/server/vmess.rs
+index 4ccf0d4..9de71c1 100644
+--- a/crates/proxy/src/server/vmess.rs
++++ b/crates/proxy/src/server/vmess.rs
+@@ -267,12 +267,8 @@ impl Conn for Vmess {
+                 (CMD_UDP, Some(dst)) => {
+                     let packet_addr = matches!(&dst, Address::Domain(host, _) if host.as_str() == PACKET_ADDR_MAGIC);
+                     let session = Arc::new(VmessPackets::new(stream, dst, packet_addr));
+-                    cx.tasks.spawn(packets::serve_session(
+-                        session,
+-                        inbound,
+-                        peer.src,
+-                        cx.clone(),
+-                    ));
++                    cx.tasks
++                        .spawn(packets::serve_session(session, inbound, peer, cx.clone()));
+                 }
+                 _ => {
+                     let session =
 diff --git a/crates/proxy/src/shadowquic/mod.rs b/crates/proxy/src/shadowquic/mod.rs
 index e07e682..f7f523e 100644
 --- a/crates/proxy/src/shadowquic/mod.rs
@@ -3310,6 +3821,27 @@ index f7df12d..be77363 100644
          ipv6: true,
      }
  }
+diff --git a/crates/proxy/tests/ss_server_clock.rs b/crates/proxy/tests/ss_server_clock.rs
+index 9cc8845..fc542ac 100644
+--- a/crates/proxy/tests/ss_server_clock.rs
++++ b/crates/proxy/tests/ss_server_clock.rs
+@@ -116,7 +116,15 @@ async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
+     let stream = protocol.stream.clone().unwrap();
+     tokio::time::timeout(
+         Duration::from_secs(10),
+-        stream.serve(accepted, Peer { src, local }, cx),
++        stream.serve(
++            accepted,
++            Peer {
++                network: concord_common::Network::Tcp,
++                src,
++                local,
++            },
++            cx,
++        ),
+     )
+     .await
+     .unwrap();
 diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
 index 078a456..b1b5035 100644
 --- a/crates/quic/src/lib.rs
@@ -5049,6 +5581,18 @@ index f8d1589..969fad9 100644
      }
  
      pub(super) fn drain_handoffs(&mut self) -> bool {
+diff --git a/crates/tun/src/stack/mod.rs b/crates/tun/src/stack/mod.rs
+index 7b71cb8..6e226d2 100644
+--- a/crates/tun/src/stack/mod.rs
++++ b/crates/tun/src/stack/mod.rs
+@@ -99,6 +99,7 @@ impl FlowSink for HandlerSink {
+         let flow = UdpFlow {
+             inbound: &self.inbound,
+             src: flow.src,
++            source_network: concord_common::Network::Udp,
+             conn: 0,
+             dst: Address::Socket(flow.dst),
+             dscp: 0,
 diff --git a/crates/tun/src/stack/udp.rs b/crates/tun/src/stack/udp.rs
 index f81c0f8..bb8a9e3 100644
 --- a/crates/tun/src/stack/udp.rs
@@ -5373,6 +5917,35 @@ index f81c0f8..bb8a9e3 100644
 +        assert!(!Arc::ptr_eq(&uncached, table.reply_for(newcomer).as_ref()));
      }
  }
+diff --git a/crates/tunnel/src/flow.rs b/crates/tunnel/src/flow.rs
+index 5018231..2d90311 100644
+--- a/crates/tunnel/src/flow.rs
++++ b/crates/tunnel/src/flow.rs
+@@ -4,7 +4,7 @@ use std::sync::Arc;
+ use concord_common::addr::unmap;
+ use concord_common::{
+     Address, CORE_NAME, ConnMeta, ConnTiming, DnsMode, FlowKey, FlowMeta, Host, HttpFacts,
+-    InboundKind, ProcessInfo, RouteState,
++    InboundKind, Network, ProcessInfo, RouteState,
+ };
+ use concord_dns::Resolver;
+ use concord_rules::Observed;
+@@ -16,6 +16,7 @@ use crate::sniff::SniffTarget;
+ #[derive(Clone, Debug)]
+ pub(crate) struct FlowState {
+     pub meta: FlowMeta,
++    pub source_network: Network,
+     pub host: Option<Host>,
+     pub dst_ip: Option<IpAddr>,
+     pub port: u16,
+@@ -90,6 +91,7 @@ impl FlowState {
+         let special_proxy = special.and_then(|special| special.proxy.clone());
+         let special_rules = special.and_then(|special| special.rules.clone());
+         FlowState {
++            source_network: meta.network,
+             meta,
+             host,
+             dst_ip,
 diff --git a/crates/tunnel/src/udp/batch.rs b/crates/tunnel/src/udp/batch.rs
 index 423ac4a..5c50f51 100644
 --- a/crates/tunnel/src/udp/batch.rs
@@ -5397,7 +5970,7 @@ index 423ac4a..5c50f51 100644
              let forgotten = batch.forgotten;
              (flow, RoundLease { forgotten })
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index 1001835..6a4e7e0 100644
+index 1001835..a4f5ed4 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
 @@ -15,8 +15,8 @@ use concord_common::addr::unmap;
@@ -5406,8 +5979,8 @@ index 1001835..6a4e7e0 100644
  use concord_common::{
 -    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, Initiator, Outbound, PacketBuf,
 -    UdpFlow, UdpPayload, UdpReply,
-+    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, InboundInfo, InboundKind, Initiator,
-+    Outbound, PacketBuf, UdpFlow, UdpPayload, UdpReply,
++    Address, ConnEnd, ConnStep, DialCx, EndReason, InboundInfo, InboundKind, Initiator, Outbound,
++    PacketBuf, UdpFlow, UdpPayload, UdpReply,
  };
  use concord_group::Touch;
  use dashmap::DashMap;
@@ -5436,7 +6009,17 @@ index 1001835..6a4e7e0 100644
      src: SocketAddr,
      conn: u64,
      outbound: usize,
-@@ -220,6 +229,7 @@ mod tests {
+@@ -197,7 +206,8 @@ mod tests {
+     use std::task::Poll;
+ 
+     use concord_common::{
+-        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Replies, ReplyOut, ReplySource,
++        ConnRecord, FlowMeta, InboundInfo, InboundKind, Network, NullSink, Replies, ReplyOut,
++        ReplySource,
+     };
+     use concord_net::LoopbackGuard;
+     use tokio::time::sleep;
+@@ -220,6 +230,7 @@ mod tests {
          tunnel.set_status(crate::runtime::TunnelStatus::Running);
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -5444,7 +6027,15 @@ index 1001835..6a4e7e0 100644
              src: nat_src(source(), 7),
              conn: 7,
              dst: target(),
-@@ -254,6 +264,42 @@ mod tests {
+@@ -229,6 +240,7 @@ mod tests {
+         let flow = |src, conn| UdpFlow {
+             inbound: &inbound,
+             src,
++            source_network: Network::Udp,
+             conn,
+             dst: target(),
+             dscp: 0,
+@@ -254,6 +266,43 @@ mod tests {
          assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
      }
  
@@ -5474,6 +6065,7 @@ index 1001835..6a4e7e0 100644
 +            UdpFlow {
 +                inbound: &second,
 +                src: source(),
++                source_network: Network::Udp,
 +                conn: 0,
 +                dst: target(),
 +                dscp: 0,
@@ -5487,7 +6079,7 @@ index 1001835..6a4e7e0 100644
      #[derive(Default)]
      struct Wire {
          send_error: Option<io::ErrorKind>,
-@@ -508,6 +554,7 @@ mod tests {
+@@ -508,6 +557,7 @@ mod tests {
              0,
          ));
          let key = SessionKey {
@@ -5495,7 +6087,7 @@ index 1001835..6a4e7e0 100644
              src: source(),
              conn: 0,
              outbound,
-@@ -535,6 +582,7 @@ mod tests {
+@@ -535,6 +585,7 @@ mod tests {
              .slots
              .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
          let id = FlowId {
@@ -5503,7 +6095,7 @@ index 1001835..6a4e7e0 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -562,6 +610,7 @@ mod tests {
+@@ -562,6 +613,7 @@ mod tests {
          let flows: Vec<_> = (1..=3)
              .map(|port| {
                  let id = FlowId {
@@ -5511,7 +6103,7 @@ index 1001835..6a4e7e0 100644
                      src: SocketAddr::from(([10, 0, 0, 2], port)),
                      conn: 0,
                      dst: target(),
-@@ -733,6 +782,7 @@ mod tests {
+@@ -733,6 +785,7 @@ mod tests {
          let session = session(&inner, wire, client.clone(), 1);
          inner.nat.clock.store(42, Ordering::Relaxed);
          let id = FlowId {
@@ -5519,7 +6111,7 @@ index 1001835..6a4e7e0 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1103,44 +1153,45 @@ mod tests {
+@@ -1103,44 +1156,45 @@ mod tests {
          let (_tunnel, inner) = inner();
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -5574,7 +6166,7 @@ index 1001835..6a4e7e0 100644
              "a new round starts empty"
          );
      }
-@@ -1155,17 +1206,18 @@ mod tests {
+@@ -1155,17 +1209,18 @@ mod tests {
          });
          let session = session(&inner, wire, Arc::default(), 1);
          let id = FlowId {
@@ -5596,10 +6188,10 @@ index 1001835..6a4e7e0 100644
  
      fn adopted(payloads: &[Vec<u8>]) -> (Tunnel, Arc<Inner>, Arc<Session>, Arc<dyn ReplySource>) {
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index f155c6e..56fb4a3 100644
+index f155c6e..dab0b8f 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
-@@ -93,29 +93,27 @@ pub(crate) fn handle(
+@@ -93,30 +93,28 @@ pub(crate) fn handle(
      if !inner.handles(flow.inbound.kind) {
          return;
      }
@@ -5630,6 +6222,7 @@ index f155c6e..56fb4a3 100644
          conn: flow.conn,
          dst: flow.dst.clone(),
      };
+-    start_flow(inner, runtime, id, flow.meta(), payload, reply.clone());
 +    if let Some(known) = inner.nat.flows.get(&id).map(|known| known.clone()) {
 +        deliver(inner, &known, payload, reply);
 +        lease.keep(id, known);
@@ -5638,9 +6231,25 @@ index f155c6e..56fb4a3 100644
 +    let Some(runtime) = inner.runtime_for(flow.inbound.kind) else {
 +        return;
 +    };
-     start_flow(inner, runtime, id, flow.meta(), payload, reply.clone());
++    start_flow(inner, runtime, id, flow, payload, reply.clone());
  }
  
+ pub(super) fn deliver(
+@@ -153,11 +151,12 @@ pub(super) fn start_flow(
+     inner: &Arc<Inner>,
+     runtime: Arc<Runtime>,
+     id: FlowId,
+-    meta: FlowMeta,
++    packet_flow: UdpFlow<'_>,
+     payload: UdpPayload<'_>,
+     reply: Arc<dyn UdpReply>,
+ ) {
+-    let mut state = FlowState::new(meta);
++    let mut state = FlowState::new(packet_flow.meta());
++    state.source_network = packet_flow.source_network;
+     if !state.valid() {
+         tracing::warn!(
+             "[Metadata] not valid: {} --> {}",
 diff --git a/crates/tunnel/src/udp/recv.rs b/crates/tunnel/src/udp/recv.rs
 index 45ee637..e6137a9 100644
 --- a/crates/tunnel/src/udp/recv.rs
@@ -5675,7 +6284,7 @@ index 45ee637..e6137a9 100644
  
  /// Hands the session's receiving to its reply writer when the session receives in batches and
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index 6343cc3..38ec8a7 100644
+index 6343cc3..9247355 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
 @@ -18,6 +18,7 @@ pub(super) async fn session_for(
@@ -5774,8 +6383,30 @@ index 6343cc3..38ec8a7 100644
  pub(super) async fn new_session(
      inner: &Arc<Inner>,
      runtime: &Arc<Runtime>,
+@@ -121,12 +163,15 @@ pub(super) async fn associate(
+     let leaf: &Arc<dyn Outbound> = &decision.leaf;
+     let kind = leaf.info().kind;
+     let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+-    if kind.is_direct()
+-        && let Err(err) = inner
+-            .loopback
+-            .check_udp_source(state.meta.src, |ip| runtime.platform.is_local_ip(ip))
+-    {
+-        return Err(err);
++    if kind.is_direct() {
++        match state.source_network {
++            concord_common::Network::Tcp => inner
++                .loopback
++                .check_flow(state.meta.src, state.meta.arrived_at())?,
++            concord_common::Network::Udp => inner
++                .loopback
++                .check_udp_source(state.meta.src, |ip| runtime.platform.is_local_ip(ip))?,
++        }
+     }
+     let env = runtime.env_for(state);
+     let cx = DialCx::new(&env, Initiator::Other, Some(deadline))
 diff --git a/crates/tunnel/src/udp/tests/alloc.rs b/crates/tunnel/src/udp/tests/alloc.rs
-index 2c35aaa..f28ef1b 100644
+index 2c35aaa..9bf6d9d 100644
 --- a/crates/tunnel/src/udp/tests/alloc.rs
 +++ b/crates/tunnel/src/udp/tests/alloc.rs
 @@ -202,6 +202,7 @@ fn established(
@@ -5786,6 +6417,14 @@ index 2c35aaa..f28ef1b 100644
          src: source(),
          conn: 0,
          dst: target(),
+@@ -224,6 +225,7 @@ fn upload(
+             let flow = UdpFlow {
+                 inbound,
+                 src: source(),
++                source_network: concord_common::Network::Udp,
+                 conn: 0,
+                 dst: target(),
+                 dscp: 0,
 diff --git a/docs/compatibility.md b/docs/compatibility.md
 index 9ab0a89..2fd0f50 100644
 --- a/docs/compatibility.md
