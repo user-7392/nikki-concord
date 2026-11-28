@@ -343,10 +343,18 @@ index 06d8530..f3823ea 100644
 +    assert!(status.success(), "{output}");
 +}
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index ddc84d4..5cf2315 100644
+index ddc84d4..dca6f84 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
-@@ -16,7 +16,6 @@ use crate::convert;
+@@ -10,13 +10,13 @@ use concord_engine::{
+ use concord_proto::types::*;
+ use concord_proto::{ApiError, ErrorData};
+ use serde_json::Value;
++use tokio::sync::watch;
+ 
+-use super::{Control, core_error, data_error};
++use super::{Control, ControllerSettings, core_error, data_error};
+ use crate::convert;
  
  /// The working profile an apply without a `profile` reads.
  const CONFIG_FILE: &str = "config.yaml";
@@ -354,7 +362,7 @@ index ddc84d4..5cf2315 100644
  
  /// What `reload_profile_as` reads.
  pub enum Reload {
-@@ -57,6 +56,16 @@ impl Control {
+@@ -57,6 +57,16 @@ impl Control {
          &self,
          origin: Origin,
          reload: Reload,
@@ -371,7 +379,7 @@ index ddc84d4..5cf2315 100644
      ) -> Result<ConfigApplyResult, ApiError> {
          self.require_initialized()?;
          if self.host_owned() {
-@@ -72,9 +81,8 @@ impl Control {
+@@ -72,9 +82,8 @@ impl Control {
              .ok_or_else(|| ApiError::internal("not initialized"))?;
          let started = lock(&self.profile_source).clone();
          let working = home.join(CONFIG_FILE);
@@ -382,7 +390,7 @@ index ddc84d4..5cf2315 100644
              let bytes = match reload {
                  Reload::Text(text) => text.into_bytes(),
                  Reload::Path(path) => {
-@@ -91,31 +99,21 @@ impl Control {
+@@ -91,31 +100,21 @@ impl Control {
                  Reload::Started => std::fs::read(started.as_deref().unwrap_or(&working))
                      .map_err(|err| ApiError::internal(err.to_string()))?,
              };
@@ -425,7 +433,7 @@ index ddc84d4..5cf2315 100644
      }
  
      pub async fn config_apply_as(
-@@ -155,26 +153,14 @@ impl Control {
+@@ -155,26 +154,14 @@ impl Control {
                  },
              )
              .await;
@@ -456,7 +464,7 @@ index ddc84d4..5cf2315 100644
                      self.configured.store(true, Ordering::SeqCst);
                      self.clear_failure();
                      self.refresh();
-@@ -188,15 +174,29 @@ impl Control {
+@@ -188,15 +175,35 @@ impl Control {
          applied
      }
  
@@ -486,21 +494,121 @@ index ddc84d4..5cf2315 100644
 -        if let Some(level) = params.log_level {
 -            self.bus.gate().set_level(convert::engine_level(level));
 -        }
++        let host = (origin == Origin::Host && self.host_owned()).then(|| HostSettings {
++            external_controller: params.external_controller,
++            secret: params.secret,
++            external_controller_cors: params.external_controller_cors,
++            ..HostSettings::default()
++        });
          let request = UpdateRequest {
              tun: params.tun.map(|tun| EngineTunPatch {
                  enable: tun.enable,
-@@ -228,6 +228,11 @@ impl Control {
-             .update_as(origin, request)
+@@ -223,13 +230,28 @@ impl Control {
+             geox_url: params.geox_url,
+             options: params.options.map(core_options),
+         };
+-        let updated = self
+-            .engine
+-            .update_as(origin, request)
++        let bus = self.bus.clone();
++        let controller = self.controller.clone();
++        let engine = self.engine.clone();
++        let status = self.status.clone();
++        self.engine
++            .update_as_with(origin, request, move |level| {
++                bus.gate().set_level(level);
++                if let Some(host) = host {
++                    apply_host_controller(&controller, host);
++                }
++                let faults: Vec<_> = engine.faults().into_iter().map(convert::fault).collect();
++                status.send_if_modified(|current| {
++                    if current.faults == faults {
++                        return false;
++                    }
++                    current.faults = faults;
++                    true
++                });
++            })
              .await
-             .map_err(core_error);
-+        if updated.is_ok()
-+            && let Some(level) = self.engine.log_level().await
-+        {
-+            self.bus.gate().set_level(level);
-+        }
-         self.refresh();
-         updated.map(|seq| ChangeSeq { seq })
+-            .map_err(core_error);
+-        self.refresh();
+-        updated.map(|seq| ChangeSeq { seq })
++            .map(|seq| ChangeSeq { seq })
++            .map_err(core_error)
      }
+ 
+     pub(super) async fn config_apply(
+@@ -243,43 +265,13 @@ impl Control {
+         &self,
+         params: ConfigPatchParams,
+     ) -> Result<ChangeSeq, ApiError> {
+-        let host = HostSettings {
+-            external_controller: params.external_controller.clone(),
+-            secret: params.secret.clone(),
+-            external_controller_cors: params.external_controller_cors.clone(),
+-            ..HostSettings::default()
+-        };
+-        let patched = self.config_patch_as(Origin::Host, params).await?;
+-        self.adopt_host_controller(host);
+-        Ok(patched)
++        self.config_patch_as(Origin::Host, params).await
+     }
+ 
+     fn adopt_host_controller(&self, host: HostSettings) {
+-        let HostSettings {
+-            external_controller,
+-            secret,
+-            external_controller_cors,
+-            ..
+-        } = host;
+-        if !self.host_owned()
+-            || !self.configured.load(Ordering::SeqCst)
+-            || (external_controller.is_none()
+-                && secret.is_none()
+-                && external_controller_cors.is_none())
+-        {
+-            return;
+-        }
+-        let mut next = self.controller.borrow().clone();
+-        if let Some(address) = external_controller {
+-            next.address = address;
+-        }
+-        if let Some(secret) = secret {
+-            next.secret = secret;
++        if self.host_owned() && self.configured.load(Ordering::SeqCst) {
++            apply_host_controller(&self.controller, host);
+         }
+-        if let Some(cors) = external_controller_cors {
+-            next.cors = ControllerCors::or_defaults(cors.allow_origins, cors.allow_private_network);
+-        }
+-        self.set_external_controller(next);
+     }
+ 
+     pub(super) async fn config_general(&self, _params: Empty) -> Result<GeneralState, ApiError> {
+@@ -344,3 +336,23 @@ impl Control {
+         }
+     }
+ }
++
++fn apply_host_controller(controller: &watch::Sender<ControllerSettings>, host: HostSettings) {
++    controller.send_if_modified(|current| {
++        let mut next = current.clone();
++        if let Some(address) = host.external_controller {
++            next.address = address;
++        }
++        if let Some(secret) = host.secret {
++            next.secret = secret;
++        }
++        if let Some(cors) = host.external_controller_cors {
++            next.cors = ControllerCors::or_defaults(cors.allow_origins, cors.allow_private_network);
++        }
++        if *current == next {
++            return false;
++        }
++        *current = next;
++        true
++    });
++}
 diff --git a/crates/api/src/control/provider.rs b/crates/api/src/control/provider.rs
 index 3d7c0bf..59a321e 100644
 --- a/crates/api/src/control/provider.rs
@@ -627,6 +735,60 @@ index 6f05f9c..1ba1c0e 100644
      pub src: SocketAddr,
      pub local: SocketAddr,
  }
+diff --git a/crates/config/src/dns.rs b/crates/config/src/dns.rs
+index 44a82fa..ccac51b 100644
+--- a/crates/config/src/dns.rs
++++ b/crates/config/src/dns.rs
+@@ -571,9 +571,9 @@ impl DnsConfig {
+         Ok(DnsConfig::read(map, ipv6)?.0)
+     }
+ 
+-    /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
+-    /// out of range takes its default, returned as a note. `append-system`, a key a host sets
+-    /// for its user, puts `system://` last in `nameserver`, as the modules left it.
++    /// A disabled startup tolerates an invalid `fake-ip-range6` as mihomo does. Keep a valid
++    /// range when DNS IPv6 is enabled so the host can switch global IPv6 on without a reload.
++    /// `append-system` puts `system://` last in `nameserver`.
+     pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
+         let defaults = dns_defaults();
+         let mut notes = Vec::new();
+@@ -657,13 +657,17 @@ impl DnsConfig {
+         let range6 = f.string("fake-ip-range6")?;
+         if ipv6 {
+             dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
++        } else if dns.ipv6 {
++            dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)
++                .ok()
++                .flatten();
+         }
+         dns.fake_ip_filter = f.strings("fake-ip-filter")?;
+         if dns.enhanced_mode == EnhancedMode::FakeIp {
+             if dns.fake_ip_filter_mode == FakeIpFilterMode::Rule {
+                 dns.fake_ip_filter_rules = fake_ip_rules(&dns.fake_ip_filter)?;
+             }
+-            if dns.fake_ip_range.is_none() && dns.fake_ip_range6.is_none() {
++            if dns.fake_ip_range.is_none() && (!ipv6 || dns.fake_ip_range6.is_none()) {
+                 return Err(ConfigError::new(
+                     "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode",
+                 ));
+@@ -754,6 +758,17 @@ mod tests {
+         assert!(DnsConfig::from_map(&map, true).is_err());
+     }
+ 
++    #[test]
++    fn a_valid_ipv6_pool_is_available_for_a_live_enable() {
++        let mut map = dns_defaults();
++        map.insert("ipv6".into(), true.into());
++        map.insert("fake-ip-range6".into(), "fc00::/18".into());
++        assert_eq!(
++            DnsConfig::from_map(&map, false).unwrap().fake_ip_range6,
++            IpCidr::parse("fc00::/18")
++        );
++    }
++
+     #[test]
+     fn defaults_parse() {
+         let dns = DnsConfig::from_map(&dns_defaults(), true).unwrap();
 diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
 index 9e272dd..bc6956a 100644
 --- a/crates/config/src/general.rs
@@ -967,6 +1129,84 @@ index 21f8344..1abe100 100644
  
      let connections = rig.call("GET", "/connections", None).await.json();
      for key in ["downloadTotal", "uploadTotal", "connections", "memory"] {
+diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
+index f7e857c..53c7fe3 100644
+--- a/crates/dns/src/build.rs
++++ b/crates/dns/src/build.rs
+@@ -335,11 +335,10 @@ impl Resolver {
+             Group::new(parts, Arc::clone(events))
+         };
+ 
+-        let ipv6 = config.ipv6 && deps.ipv6;
+         let enhancer = if config.enable {
+-            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
++            enhancer(config, config.ipv6, deps.store_fake_ip, deps.rules.as_ref())?
+         } else {
+-            Enhancer::plain(config.use_hosts, ipv6)
++            Enhancer::plain(config.use_hosts, config.ipv6)
+         };
+         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
+ 
+diff --git a/crates/dns/src/enhance.rs b/crates/dns/src/enhance.rs
+index 56a493a..c46c01b 100644
+--- a/crates/dns/src/enhance.rs
++++ b/crates/dns/src/enhance.rs
+@@ -3,6 +3,7 @@ use std::io;
+ use std::net::IpAddr;
+ use std::pin::Pin;
+ use std::sync::Mutex;
++use std::sync::atomic::Ordering;
+ 
+ use concord_common::query_trail::traced;
+ use concord_common::scripts::DnsScriptAnswer;
+@@ -106,6 +107,10 @@ fn query_host(req: &Message) -> String {
+ }
+ 
+ impl Resolver {
++    fn answers_ipv6(&self) -> bool {
++        self.enhancer.ipv6 && self.ipv6.load(Ordering::Relaxed)
++    }
++
+     fn stage_after(&self, from: Option<Stage>) -> Stage {
+         let en = &self.enhancer;
+         let order = [
+@@ -268,14 +273,16 @@ impl Resolver {
+                 };
+                 msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
+             }
+-            RecordType::AAAA => {
++            RecordType::AAAA if self.answers_ipv6() => {
+                 let Some(IpAddr::V6(ip)) = en.pool6.as_ref().and_then(|pool| pool.lookup(&host))
+                 else {
+                     return Ok(msg::empty_answer(&req));
+                 };
+                 msg::aaaa_record(&query.name, FAKE_RECORD_TTL, ip)
+             }
+-            RecordType::SVCB | RecordType::HTTPS => return Ok(msg::empty_answer(&req)),
++            RecordType::AAAA | RecordType::SVCB | RecordType::HTTPS => {
++                return Ok(msg::empty_answer(&req));
++            }
+             _ => return self.next_stage(Stage::FakeIp, req, initiator).await,
+         };
+         let mut resp = msg::empty_answer(&req);
+@@ -302,7 +309,7 @@ impl Resolver {
+ 
+     async fn resolver_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
+         let qtype = msg::first_query(&req).map(|q| q.query_type);
+-        if !self.enhancer.ipv6 && qtype == Some(RecordType::AAAA) {
++        if !self.answers_ipv6() && qtype == Some(RecordType::AAAA) {
+             return Ok(msg::empty_answer(&req));
+         }
+         let group: &Arc<Group> = &self.main;
+@@ -310,7 +317,7 @@ impl Resolver {
+         let rcode = resp.metadata.response_code;
+         msg::set_reply(&mut resp, &req, rcode);
+         resp.metadata.authoritative = true;
+-        if !self.enhancer.ipv6 && matches!(qtype, Some(RecordType::HTTPS | RecordType::SVCB)) {
++        if !self.answers_ipv6() && matches!(qtype, Some(RecordType::HTTPS | RecordType::SVCB)) {
+             msg::strip_ipv6_hints(&mut resp);
+         }
+         Ok(resp)
 diff --git a/crates/dns/src/scripted.rs b/crates/dns/src/scripted.rs
 index 3728761..ea5d932 100644
 --- a/crates/dns/src/scripted.rs
@@ -987,6 +1227,56 @@ index 3728761..ea5d932 100644
                  }
                  Some(Slot::Running(cell)) => cell.clone(),
                  _ => {
+diff --git a/crates/dns/src/tests/mod.rs b/crates/dns/src/tests/mod.rs
+index bbcdba6..e2a6cd4 100644
+--- a/crates/dns/src/tests/mod.rs
++++ b/crates/dns/src/tests/mod.rs
+@@ -665,6 +665,45 @@ fn first_a(message: &Message) -> Option<IpAddr> {
+     crate::msg::answer_ips(message).first().copied()
+ }
+ 
++#[tokio::test]
++async fn live_ipv6_changes_dns_answers_in_both_enhanced_modes() {
++    let server = serve_udp(
++        Arc::new(|req| {
++            let query = req.queries.first().unwrap();
++            let mut reply = crate::msg::empty_answer(req);
++            reply.answers.push(crate::msg::aaaa_record(
++                &query.name,
++                60,
++                "2001:db8::1".parse().unwrap(),
++            ));
++            Some(reply)
++        }),
++        Duration::ZERO,
++    )
++    .await;
++    for mode in [EnhancedMode::FakeIp, EnhancedMode::RedirHost] {
++        let mut cfg = fake_ip_config(server.udp_url());
++        cfg.enhanced_mode = mode;
++        cfg.fake_ip_range6 = IpCidr::parse("fc00::/64");
++        let sink = Arc::new(Sink::default());
++        let mut deps = deps(&sink);
++        deps.ipv6 = false;
++        let resolver = crate::Resolver::new(&cfg, &Default::default(), deps).unwrap();
++        for (enabled, host) in [
++            (false, "initial.test"),
++            (true, "enabled.test"),
++            (false, "disabled.test"),
++        ] {
++            resolver.set_ipv6(enabled);
++            let reply = resolver
++                .handle_query(&query_bytes(host, RecordType::AAAA), Initiator::App)
++                .await
++                .unwrap();
++            assert_eq!(parse(&reply).answers.len(), usize::from(enabled));
++        }
++    }
++}
++
+ #[test]
+ fn a_disabled_dns_hands_out_no_fake_ips() {
+     let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
 diff --git a/crates/dns/src/tests/scripts.rs b/crates/dns/src/tests/scripts.rs
 index 3f90277..b4b5d24 100644
 --- a/crates/dns/src/tests/scripts.rs
@@ -1584,10 +1874,67 @@ index f9f31cd..0fbadcc 100644
                  &self.shared.tunnel,
                  &self.shared.sockets,
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 953888e..e0fe391 100644
+index 953888e..a831ef7 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -78,7 +78,9 @@ impl Engine {
+@@ -14,17 +14,51 @@ use crate::lan::LanPatch;
+ use crate::resources::GeoUrls;
+ 
+ impl Engine {
+-    pub async fn update(&self, request: UpdateRequest) -> Result<(), Failure> {
++    pub async fn update(self: &Arc<Self>, request: UpdateRequest) -> Result<(), Failure> {
+         self.update_as(Origin::Host, request).await.map(|_| ())
+     }
+ 
+     /// Returns the change it made, or the last change when it made none.
+-    pub async fn update_as(&self, origin: Origin, request: UpdateRequest) -> Result<u64, Failure> {
+-        let mut state = self.state.lock().await;
+-        let Some(applied) = state.as_mut() else {
++    pub async fn update_as(
++        self: &Arc<Self>,
++        origin: Origin,
++        request: UpdateRequest,
++    ) -> Result<u64, Failure> {
++        self.update_as_with(origin, request, |_| {}).await
++    }
++
++    /// Synchronizes host views after publishing the patch, even if the caller stops waiting.
++    pub async fn update_as_with(
++        self: &Arc<Self>,
++        origin: Origin,
++        request: UpdateRequest,
++        committed: impl FnOnce(LogLevel) + Send + 'static,
++    ) -> Result<u64, Failure> {
++        let mut state = self.state.clone().lock_owned().await;
++        if state.is_none() {
+             return Err(Failure::core("config is not applied"));
+-        };
++        }
+         let lan = LanPatch::of(&request)?;
++        let engine = self.clone();
++        let (finished, result) = tokio::sync::oneshot::channel();
++        self.own.spawn_to_end(async move {
++            let applied = state.as_mut().expect("the applied state is locked");
++            let seq = engine.commit_update(origin, request, lan, applied).await;
++            committed(applied.general.log_level);
++            let _ = finished.send(seq);
++        });
++        result
++            .await
++            .map_err(|_| Failure::core("configuration patch stopped"))
++    }
++
++    async fn commit_update(
++        &self,
++        origin: Origin,
++        request: UpdateRequest,
++        lan: LanPatch,
++        applied: &mut Applied,
++    ) -> u64 {
+         let before = Settled::of(applied, &self.shared.geo.urls.load());
+         let general = &mut applied.general;
+         if let Some(port) = request.mixed_port {
+@@ -78,7 +112,9 @@ impl Engine {
                  .set_dial_flags(general.tcp_concurrent, general.ipv6);
          }
          if let Some(patch) = request.tun {
@@ -1598,6 +1945,15 @@ index 953888e..e0fe391 100644
              if let Some(auto_route) = patch.auto_route {
                  applied.tun.auto_route = auto_route;
              }
+@@ -128,7 +164,7 @@ impl Engine {
+         if !change.is_empty() {
+             self.publish_change(&mut seq, origin, Change::General(change));
+         }
+-        Ok(*seq)
++        *seq
+     }
+ 
+     fn patch_credentials(
 diff --git a/crates/engine/src/engine/views.rs b/crates/engine/src/engine/views.rs
 index 4de5520..622ecd0 100644
 --- a/crates/engine/src/engine/views.rs
@@ -1825,11 +2181,33 @@ index 5e69820..3ffef4b 100644
                      return Ok(provider.since_update() > interval);
                  }
 diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
-index f0525a7..c4e098d 100644
+index f0525a7..0809220 100644
 --- a/crates/engine/src/tun.rs
 +++ b/crates/engine/src/tun.rs
-@@ -330,7 +330,7 @@ impl Engine {
-     pub async fn start_named_tun(&self, device: Option<String>) -> Result<(), TunStartError> {
+@@ -327,10 +327,28 @@ impl Engine {
+     }
+ 
+     /// Turns TUN on with this device, and off again if it did not come up.
+-    pub async fn start_named_tun(&self, device: Option<String>) -> Result<(), TunStartError> {
++    pub async fn start_named_tun(
++        self: &Arc<Self>,
++        device: Option<String>,
++    ) -> Result<(), TunStartError> {
++        let engine = self.clone();
++        let (finished, result) = tokio::sync::oneshot::channel();
++        self.tasks().spawn_to_end(async move {
++            let result = engine.enable_named_tun(device).await;
++            let _ = finished.send(result);
++        });
++        result
++            .await
++            .map_err(|_| Failure::core("named TUN start stopped"))?
++    }
++
++    async fn enable_named_tun(
++        self: &Arc<Self>,
++        device: Option<String>,
++    ) -> Result<(), TunStartError> {
          self.update(UpdateRequest {
              tun: Some(TunPatch {
 -                enable: true,
@@ -1837,8 +2215,12 @@ index f0525a7..c4e098d 100644
                  device,
                  auto_route: None,
              }),
-@@ -348,7 +348,7 @@ impl Engine {
-     pub async fn disable_tun(&self) -> Result<(), Failure> {
+@@ -345,10 +363,10 @@ impl Engine {
+     }
+ 
+     /// Turns off the TUN device the core opened by name.
+-    pub async fn disable_tun(&self) -> Result<(), Failure> {
++    pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
          self.update(UpdateRequest {
              tun: Some(TunPatch {
 -                enable: false,
@@ -1887,6 +2269,91 @@ index 86d72a9..80ccff9 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
+diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
+index 0073e0b..2ef8d05 100644
+--- a/crates/engine/tests/e2e/inbounds.rs
++++ b/crates/engine/tests/e2e/inbounds.rs
+@@ -6,6 +6,34 @@ async fn closed(port: u16) -> bool {
+         .is_err()
+ }
+ 
++#[tokio::test]
++async fn a_started_patch_finishes_replacing_the_listener_after_the_waiter_leaves() {
++    use std::future::{Future, poll_fn};
++    use std::task::Poll;
++
++    let rig = Rig::new();
++    rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
++    rig.engine.start_listeners().await;
++    assert!(!closed(rig.mixed).await);
++    let replacement = port_to_bind_later();
++    {
++        let request = UpdateRequest {
++            mixed_port: Some(replacement),
++            ..UpdateRequest::default()
++        };
++        let mut patch = std::pin::pin!(rig.engine.update(request));
++        poll_fn(|cx| {
++            assert!(patch.as_mut().poll(cx).is_pending());
++            Poll::Ready(())
++        })
++        .await;
++    }
++    assert_eq!(rig.engine.general().await.unwrap().mixed_port, replacement);
++    assert!(closed(rig.mixed).await);
++    assert!(!closed(replacement).await);
++    rig.engine.shutdown().await;
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn profile_listeners_and_tunnels_open_and_close_with_the_listeners() {
+     let echo = tcp_echo().await;
+@@ -460,3 +488,45 @@ async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
+     );
+     rig.engine.shutdown().await;
+ }
++
++#[cfg(feature = "mitm")]
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn fake_dns_aliases_keep_their_udp_return_address() {
++    let first_echo = udp_echo().await;
++    let second_echo = udp_echo().await;
++    let nameserver = super::mitm::nameserver_answering([127, 0, 0, 1]).await;
++    let dns = port_to_bind_later();
++    let rig = Rig::new();
++    rig.apply(&format!(
++        "dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - {nameserver}\n\
++         rules:\n  - MATCH,DIRECT\n"
++    ))
++    .await
++    .unwrap();
++    rig.engine.start_listeners().await;
++    let first = fake_ip_of(dns, "first.test").await;
++    let second = fake_ip_of(dns, "second.test").await;
++    assert_ne!(first, second);
++    let client = associate(rig.mixed).await;
++    for (expected, port, payload) in [
++        (first, first_echo.port(), b"first".as_slice()),
++        (second, second_echo.port(), b"second".as_slice()),
++        (second, first_echo.port(), b"same-address".as_slice()),
++        (first, first_echo.port(), b"first-again".as_slice()),
++    ] {
++        let mut packet = vec![0, 0, 0, 1];
++        packet.extend_from_slice(&expected.octets());
++        packet.extend_from_slice(&port.to_be_bytes());
++        packet.extend_from_slice(payload);
++        client.socket.send_to(&packet, client.relay).await.unwrap();
++        let mut response = [0u8; 256];
++        let (len, _) = timeout(PATIENCE, client.socket.recv_from(&mut response))
++            .await
++            .expect("UDP echo timed out")
++            .unwrap();
++        assert_eq!(&response[10..len], payload);
++        assert_eq!(u16::from_be_bytes([response[8], response[9]]), port);
++        assert_eq!(&response[4..8], &expected.octets(), "wrong Fake-IP source");
++    }
++    rig.engine.shutdown().await;
++}
 diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
 index 610df48..0a331d9 100644
 --- a/crates/engine/tests/server_interop.rs
@@ -6335,6 +6802,21 @@ index f81c0f8..bb8a9e3 100644
 +        assert!(!Arc::ptr_eq(&uncached, table.reply_for(newcomer).as_ref()));
      }
  }
+diff --git a/crates/tunnel/src/sniff/dispatcher.rs b/crates/tunnel/src/sniff/dispatcher.rs
+index dd202b6..ff5df49 100644
+--- a/crates/tunnel/src/sniff/dispatcher.rs
++++ b/crates/tunnel/src/sniff/dispatcher.rs
+@@ -359,6 +359,10 @@ impl Dispatcher {
+         UdpSniff::Quic(Box::new(sniffer))
+     }
+ 
++    pub(crate) fn force_dns_mapping(&self) -> bool {
++        self.policy.force_dns_mapping
++    }
++
+     fn skip_list(&self) -> std::sync::MutexGuard<'_, SkipList> {
+         lock(&self.skip_list)
+     }
 diff --git a/crates/tunnel/src/udp/batch.rs b/crates/tunnel/src/udp/batch.rs
 index 423ac4a..5c50f51 100644
 --- a/crates/tunnel/src/udp/batch.rs
@@ -6359,7 +6841,7 @@ index 423ac4a..5c50f51 100644
              let forgotten = batch.forgotten;
              (flow, RoundLease { forgotten })
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index c361046..418361d 100644
+index c361046..f39cac4 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
 @@ -15,8 +15,8 @@ use concord_common::addr::unmap;
@@ -6390,7 +6872,7 @@ index c361046..418361d 100644
      src: SocketAddr,
      conn: u64,
      dst: Address,
-@@ -73,6 +81,7 @@ struct FlowId {
+@@ -73,11 +81,14 @@ struct FlowId {
  
  #[derive(Clone, Debug, PartialEq, Eq, Hash)]
  struct SessionKey {
@@ -6398,7 +6880,14 @@ index c361046..418361d 100644
      src: SocketAddr,
      conn: u64,
      outbound: usize,
-@@ -220,6 +229,7 @@ mod tests {
+     /// Set only for DIRECT, whose socket has one address family.
+     v6: Option<bool>,
++    /// UDP replies carry the real endpoint, which cannot distinguish Fake-IP aliases.
++    fake_ip: Option<IpAddr>,
+     /// Set only for a protocol whose session is bound to one destination.
+     dst: Option<Address>,
+ }
+@@ -220,6 +231,7 @@ mod tests {
          tunnel.set_status(crate::runtime::TunnelStatus::Running);
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -6406,7 +6895,7 @@ index c361046..418361d 100644
              src: nat_src(source(), 7),
              conn: 7,
              dst: target(),
-@@ -254,6 +264,42 @@ mod tests {
+@@ -254,6 +266,42 @@ mod tests {
          assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
      }
  
@@ -6449,7 +6938,7 @@ index c361046..418361d 100644
      #[derive(Default)]
      struct Wire {
          send_error: Option<io::ErrorKind>,
-@@ -508,6 +554,7 @@ mod tests {
+@@ -508,10 +556,12 @@ mod tests {
              0,
          ));
          let key = SessionKey {
@@ -6457,7 +6946,12 @@ index c361046..418361d 100644
              src: source(),
              conn: 0,
              outbound,
-@@ -535,6 +582,7 @@ mod tests {
+             v6: None,
++            fake_ip: None,
+             dst: None,
+         };
+         let session = Arc::new(Session {
+@@ -535,6 +585,7 @@ mod tests {
              .slots
              .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
          let id = FlowId {
@@ -6465,7 +6959,7 @@ index c361046..418361d 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -562,6 +610,7 @@ mod tests {
+@@ -562,6 +613,7 @@ mod tests {
          let flows: Vec<_> = (1..=3)
              .map(|port| {
                  let id = FlowId {
@@ -6473,7 +6967,7 @@ index c361046..418361d 100644
                      src: SocketAddr::from(([10, 0, 0, 2], port)),
                      conn: 0,
                      dst: target(),
-@@ -733,6 +782,7 @@ mod tests {
+@@ -733,6 +785,7 @@ mod tests {
          let session = session(&inner, wire, client.clone(), 1);
          inner.nat.clock.store(42, Ordering::Relaxed);
          let id = FlowId {
@@ -6481,7 +6975,7 @@ index c361046..418361d 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1103,44 +1153,45 @@ mod tests {
+@@ -1103,44 +1156,45 @@ mod tests {
          let (_tunnel, inner) = inner();
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -6536,7 +7030,7 @@ index c361046..418361d 100644
              "a new round starts empty"
          );
      }
-@@ -1155,17 +1206,18 @@ mod tests {
+@@ -1155,17 +1209,18 @@ mod tests {
          });
          let session = session(&inner, wire, Arc::default(), 1);
          let id = FlowId {
@@ -6558,7 +7052,7 @@ index c361046..418361d 100644
  
      fn adopted(payloads: &[Vec<u8>]) -> (Tunnel, Arc<Inner>, Arc<Session>, Arc<dyn ReplySource>) {
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index f155c6e..56fb4a3 100644
+index f155c6e..04fe5b8 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
 @@ -93,29 +93,27 @@ pub(crate) fn handle(
@@ -6603,6 +7097,43 @@ index f155c6e..56fb4a3 100644
      start_flow(inner, runtime, id, flow.meta(), payload, reply.clone());
  }
  
+@@ -177,6 +175,11 @@ pub(super) fn start_flow(
+         return;
+     }
+ 
++    let mapped = runtime.sniffer.force_dns_mapping()
++        && handled.dns_mode == Some(concord_common::DnsMode::RedirHost);
++    if mapped {
++        state = handled;
++    }
+     let sniffer = if runtime.sniffer.enabled() {
+         let mut target = state.sniff_target();
+         match runtime.sniffer.sniff_udp(payload.as_slice(), &mut target) {
+@@ -202,7 +205,7 @@ pub(super) fn start_flow(
+     inner.nat.insert(id.clone(), flow.clone());
+     start_scanner(inner);
+ 
+-    let task = establish(inner.clone(), runtime, flow, id, state, reply);
++    let task = establish(inner.clone(), runtime, flow, id, state, reply, mapped);
+     inner.tasks.spawn_to_end(task);
+ }
+ 
+@@ -213,11 +216,14 @@ pub(super) async fn establish(
+     id: FlowId,
+     mut state: FlowState,
+     reply: Arc<dyn UdpReply>,
++    mapped: bool,
+ ) {
+     let closing = inner.table.closing();
+     let set_up = async {
+         finish_sniffing(&flow, &mut state).await;
+-        let _ = pre_handle(&mut state, &runtime.dns);
++        if !mapped {
++            let _ = pre_handle(&mut state, &runtime.dns);
++        }
+         connect(&inner, &runtime, &flow, &id, &mut state, reply).await
+     };
+     match closing.run_until_cancelled(set_up).await {
 diff --git a/crates/tunnel/src/udp/recv.rs b/crates/tunnel/src/udp/recv.rs
 index 45ee637..e6137a9 100644
 --- a/crates/tunnel/src/udp/recv.rs
@@ -6637,10 +7168,10 @@ index 45ee637..e6137a9 100644
  
  /// Hands the session's receiving to its reply writer when the session receives in batches and
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index 241979c..1dd0c75 100644
+index 241979c..487f8db 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
-@@ -20,6 +20,7 @@ pub(super) async fn session_for(
+@@ -20,10 +20,17 @@ pub(super) async fn session_for(
          None
      };
      let key = SessionKey {
@@ -6648,7 +7179,17 @@ index 241979c..1dd0c75 100644
          src: nat_src(state.meta.src, conn),
          conn,
          outbound: Arc::as_ptr(&decision.leaf).cast::<()>() as usize,
-@@ -32,16 +33,20 @@ pub(super) async fn session_for(
+         v6,
++        fake_ip: state
++            .meta
++            .dst
++            .ip()
++            .map(unmap)
++            .filter(|ip| runtime.dns.is_fake_ip(*ip)),
+         dst: (!multi).then(|| state.meta.dst.clone()),
+     };
+     let slot = inner
+@@ -32,16 +39,20 @@ pub(super) async fn session_for(
          .entry(key.clone())
          .or_insert_with(|| Arc::new(OnceCell::new()))
          .clone();
@@ -6676,7 +7217,7 @@ index 241979c..1dd0c75 100644
  }
  
  /// Takes the slot back out when its session failed or its setup was dropped, so a later flow
-@@ -49,18 +54,55 @@ pub(super) async fn session_for(
+@@ -49,18 +60,56 @@ pub(super) async fn session_for(
  struct Unfilled<'a> {
      slots: &'a DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
      key: &'a SessionKey,
@@ -6713,6 +7254,7 @@ index 241979c..1dd0c75 100644
 +        conn: 0,
 +        outbound: 0,
 +        v6: None,
++        fake_ip: None,
 +        dst: None,
 +    };
 +    let slot = Arc::new(OnceCell::new());
@@ -7091,10 +7633,10 @@ index d083353..10dd471 100644
              }
              None => {
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 7a74e49..f05ed8f 100644
+index 7a74e49..7cc3995 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
-@@ -2,7 +2,8 @@
+@@ -2,14 +2,15 @@
  # A number may go up only with `raised from <old>: <reason>`; see `.agents/rules.md`.
  file-lines crates/config/src/proxy/parse.rs 938 raised from 933: registering the naive outbound takes its module, its T1 type entry and its parse arm; tailscale moves from the quarantined types to the supported ones and takes its parse arm
  file-lines crates/config/src/share_link/decode.rs 917
@@ -7104,6 +7646,14 @@ index 7a74e49..f05ed8f 100644
  fn-lines crates/config/src/profile.rs::load_raw 174
  fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
  fn-lines crates/config/src/rule.rs::build_cond 125
+ fn-lines crates/config/src/share_link/decode.rs::decode_line 269
+ fn-lines crates/config/src/share_link/decode.rs::decode_vmess 172
+ fn-lines crates/config/src/share_link/decode.rs::v_share_link 148
+-fn-lines crates/dns/src/build.rs::Resolver::new 149
++fn-lines crates/dns/src/build.rs::Resolver::new 148
+ fn-lines crates/proxy/src/link.rs::build_link 150
+ fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
+ fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
 @@ -21,7 +22,7 @@ fn-lines crates/tun/src/route/linux.rs::rules_for 177
  fn-lines crates/tunnel/src/sniff/http.rs::sniff_http2 122
  fn-lines tools/bench/src/cases.rs::build 287 raised from 284: the tailscale case comes from tailscale::case, as the OpenVPN cases come from openvpn::case

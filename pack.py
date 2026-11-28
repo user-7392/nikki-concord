@@ -115,6 +115,7 @@ if destination.suffix == ".apk":
     disable_boot_hook = b"""#!/bin/sh
 [ -z "${IPKG_INSTROOT:-}" ] && [ "${IPKG_NO_SCRIPT:-0}" != 1 ] || exit 0
 /etc/init.d/nikkic disable
+/etc/init.d/nikkic stop
 """
     unregister = firewall.replace(b"#!/bin/sh\n", b"""#!/bin/sh
 NIKKIC_REMOVE_FIREWALL=1
@@ -190,6 +191,7 @@ fi
 [ -z "${IPKG_INSTROOT:-}" ] && [ "${IPKG_NO_SCRIPT:-0}" != 1 ] || exit 0
 [ "${1:-}" = "remove" ] || exit 0
 /etc/init.d/nikkic disable
+/etc/init.d/nikkic stop
 """
     postrm = firewall.replace(
         b"#!/bin/sh\n",

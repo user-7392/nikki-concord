@@ -67,13 +67,82 @@ init = replace_once(
 }
 
 profile_ports() {
-    yq -M -r '
-        [.port, ."socks-port", ."mixed-port", ."redir-port", ."tproxy-port", (.listeners[] | .port)] +
-        (([."external-controller", ."external-controller-tls", .dns.listen] +
-            [(.["tuic-server"] | select(.enable == true) | .listen |
-                select(tag == "!!str") | split(",") | .[])]) |
-            map(select(tag == "!!str") | split(":") | .[-1])) | .[]
-    ' "$1" | awk '{gsub(/^[[:space:]]+|[[:space:]]+$/, ""); if (/^[1-9][0-9]*$/) print}' | sort -u
+    local specs
+    specs=$(yq -M -r '
+        .port, ."socks-port", ."mixed-port", ."redir-port", ."tproxy-port",
+        (.listeners[] | .port),
+        ."external-controller", ."external-controller-tls",
+        (.dns | select(.enable == true) | .listen),
+        (."tuic-server" | select(.enable == true) | .listen),
+        (.tunnels[] | select(tag == "!!str") | split(",") | .[1]),
+        (.tunnels[] | select(tag == "!!map") | .address),
+        ([."ss-config", ."vmess-config"] | .[] | select(tag == "!!str") |
+            split("@") | .[-1])
+    ' "$1") || return 1
+    printf "%s\\n" "$specs" | awk -F "[,/]" '
+        {
+            for (field = 1; field <= NF; field++) {
+                spec = $field
+                sub(/^.*:/, "", spec)
+                count = split(spec, ports, "-")
+                for (i = 1; i <= count; i++)
+                    gsub(/^[][[:space:]]+|[][[:space:]]+$/, "", ports[i])
+                if (count > 2 || ports[1] !~ /^[0-9]+$/ ||
+                    (count == 2 && ports[2] !~ /^[0-9]+$/)) continue
+                start = ports[1] + 0
+                end = count == 1 ? start : ports[2] + 0
+                if (start > 65535 || end > 65535) continue
+                if (start > end) { swap = start; start = end; end = swap }
+                if (start == 0) start = 1
+                for (port = start; port <= end; port++)
+                    if (!seen[port]++) print port
+            }
+        }
+    '
+}
+
+add_hijack_route() {
+    if ip "$1" route add "$2" default dev "$3" table "$4"; then
+        printf "route\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"
+    fi
+}
+
+add_hijack_rule() {
+    if ip "$1" rule add pref "$2" fwmark "$3" table "$4"; then
+        printf "rule\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"
+    fi
+}
+
+remove_hijack_entries() {
+    local phase="$1" shared="$2" failed=0
+    local kind family first second table remaining
+    while IFS="$(printf '\\t')" read -r kind family first second table; do
+        case "$phase:$kind" in
+            rules:rule)
+                if ! ip "$family" rule del pref "$first" fwmark "$second" table "$table"; then
+                    remaining=$(ip "$family" rule show pref "$first" fwmark "$second" table "$table") || failed=1
+                    [ -z "$remaining" ] || failed=1
+                fi
+                ;;
+            routes:route)
+                if [ "$shared" = 1 ] && [ "$first" = local ]; then
+                    # A later Nikki may rely on this identical TProxy route.
+                    remaining=$(ip "$family" rule show table "$table") || { failed=1; continue; }
+                    [ -z "$remaining" ] || continue
+                fi
+                if ! ip "$family" route del "$first" default dev "$second" table "$table"; then
+                    remaining=$(ip "$family" route show table "$table" exact default dev "$second" type "$first") || failed=1
+                    [ -z "$remaining" ] || failed=1
+                fi
+                ;;
+            routes:dummy)
+                if ! ip link del dev "$family" && ip link show dev "$family"; then
+                    failed=1
+                fi
+                ;;
+        esac
+    done < "$TEMP_DIR/hijack-entries" >/dev/null 2>&1
+    return "$failed"
 }
 
 start_service() {
@@ -245,13 +314,38 @@ init = replace_once(
     NIKKIC_PROFILE_PREPARED=1 start
 }""",
 )
-# Preserve the resource identifiers actually installed across an Apply that changes UCI.
+# Only successful additions belong to this instance. Route tables can be shared with Nikki.
 init = replace_once(
     init,
     '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
-    '\t\tprintf "%s\\n" "$tproxy_route_table" "$tun_route_table" "$dummy_device" '
-    '> "$TEMP_DIR/hijack-routing" || return 1\n'
+    '\t\t: >> "$TEMP_DIR/hijack-entries" || return 1\n'
     '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
+)
+for family in ("-4", "-6"):
+    for mode, kind, device in (("tproxy", "local", "lo"), ("tun", "unicast", '"$tun_device"')):
+        table = f'"${mode}_route_table"'
+        pref = f'"${mode}_rule_pref"'
+        mark = f'"${mode}_fw_mark/${mode}_fw_mask"'
+        init = replace_once(
+            init,
+            f"ip {family} route add {kind} default dev {device} table {table}",
+            f"add_hijack_route {family} {kind} {device} {table}",
+        )
+        init = replace_once(
+            init,
+            f"ip {family} rule add pref {pref} fwmark {mark} table {table}",
+            f"add_hijack_rule {family} {pref} {mark} {table}",
+        )
+init = replace_once(
+    init,
+    '\t\t\tip link add "$dummy_device" type dummy\n'
+    '\t\t\tip link set dev "$dummy_device" up\n'
+    '\t\t\tip -6 route add "$fake_ip6_range" dev "$dummy_device"\n',
+    '\t\t\tif ip link add "$dummy_device" type dummy; then\n'
+    '\t\t\t\tprintf "dummy\\t%s\\n" "$dummy_device" >> "$TEMP_DIR/hijack-entries"\n'
+    '\t\t\t\tip link set dev "$dummy_device" up\n'
+    '\t\t\t\tip -6 route add "$fake_ip6_range" dev "$dummy_device"\n'
+    '\t\t\tfi\n',
 )
 # Record the TUN device once it is up so reloading fw4 and cleanup use the active interface.
 init = replace_once(
@@ -264,26 +358,34 @@ init = replace_once(
     init,
     '\t\t# delete routing policy\n',
     """\t\tlocal device previous_proxy previous_tun previous_dummy
-\t\tif [ -r "$TEMP_DIR/hijack-routing" ] && {
-\t\t\tIFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
-\t\t} < "$TEMP_DIR/hijack-routing"; then
-\t\t\ttproxy_route_table=$previous_proxy
-\t\t\ttun_route_table=$previous_tun
-\t\t\tdummy_device=$previous_dummy
-\t\tfi
-\t\trm -f "$TEMP_DIR/hijack-routing"
 \t\tdevice=$(cat "$TEMP_DIR/tun-device" 2>/dev/null || :)
-\t\trm -f "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
-\t\tif ! host_has_nikki; then
-\t\t\tif [ -n "$device" ]; then
-\t\t\t\tip -6 rule del pref 9000 oif "$device" lookup 2022 >/dev/null 2>&1 || :
+\t\tif [ -n "$device" ]; then
+\t\t\tip -6 rule del pref 9000 oif "$device" lookup 2022 >/dev/null 2>&1 || :
+\t\tfi
+\t\tif [ -f "$TEMP_DIR/hijack-entries" ]; then
+\t\t\tlocal shared=0
+\t\t\thost_has_nikki && shared=1
+\t\t\tif remove_hijack_entries rules "$shared" && remove_hijack_entries routes "$shared"; then
+\t\t\t\trm -f "$TEMP_DIR/hijack-entries" "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
+\t\t\telse
+\t\t\t\tlog "Proxy" "Could not remove all owned routes. Keeping their cleanup records."
 \t\t\tfi
+\t\telif ! host_has_nikki; then
+\t\t\tif [ -r "$TEMP_DIR/hijack-routing" ] && {
+\t\t\t\tIFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
+\t\t\t} < "$TEMP_DIR/hijack-routing"; then
+\t\t\t\ttproxy_route_table=$previous_proxy
+\t\t\t\ttun_route_table=$previous_tun
+\t\t\t\tdummy_device=$previous_dummy
+\t\t\tfi
+\t\t\trm -f "$TEMP_DIR/hijack-routing" "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
 \t\t# delete routing policy
 """,
 )
 begin = init.index('\t\t# delete routing policy\n')
 end = init.index('\t\t# delete hijack\n', begin)
 init = init[:begin] + ''.join('\t' + line for line in init[begin:end].splitlines(keepends=True)) + '\t\tfi\n' + init[end:]
+init = replace_once(init, '\t\trm -f "$TEMP_DIR/hijack-owned"\n\tfi\n', '\tfi\n')
 for flag in ("BRIDGE_NF_CALL_IPTABLES_FLAG_PATH", "BRIDGE_NF_CALL_IP6TABLES_FLAG_PATH"):
     init = replace_once(
         init,
@@ -383,15 +485,20 @@ if args.tsnet is not None:
             or int.from_bytes(library[16:18], "little") != 3
             or int.from_bytes(library[18:20], "little") != machine):
         raise SystemExit(f"Tailscale library is not a shared ELF for {args.cpu}")
-    # PT_INTERP identifies a dynamically linked executable. Static musl
-    # executables cannot load the sidecar through dlopen.
-    if len(binary) < 64 or not binary.startswith(b"\x7fELF\x02\x01"):
+    if (len(binary) < 64 or not binary.startswith(b"\x7fELF\x02\x01")
+            or int.from_bytes(binary[18:20], "little") != machine):
         raise SystemExit("The Tailscale library requires a dynamic musl Concord executable")
     phoff, = struct.unpack_from("<Q", binary, 32)
     phsize, phnum = struct.unpack_from("<HH", binary, 54)
-    if phsize < 56 or phoff + phsize * phnum > len(binary) or not any(
-        struct.unpack_from("<I", binary, phoff + i * phsize)[0] == 3 for i in range(phnum)
-    ):
+    if phsize < 56 or phoff + phsize * phnum > len(binary):
+        raise SystemExit("The Tailscale library requires a dynamic musl Concord executable")
+    interpreters = []
+    for i in range(phnum):
+        kind, _, offset, _, _, size = struct.unpack_from("<IIQQQQ", binary, phoff + i * phsize)
+        if kind == 3:
+            interpreters.append(binary[offset:offset + size])
+    expected_interpreter = f"/lib/ld-musl-{args.cpu}.so.1\0".encode("ascii")
+    if interpreters != [expected_interpreter]:
         raise SystemExit("The Tailscale library requires a dynamic musl Concord executable")
     if hashlib.sha256(library).hexdigest().encode("ascii") not in binary:
         raise SystemExit("Compile Concord with CONCORD_TSNET_SHA256 set to this library's SHA-256")

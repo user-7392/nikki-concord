@@ -471,6 +471,85 @@ for (const section of ['app', 'profile', 'mixin', 'proxy', 'editor', 'log']) {
         assert.equal(clsView.handleReset, undefined, section + ' classic mode must inherit native handleReset');
     }
 }
+const editorSource = await readFile(resources + '/view/nikkic/editor.js', 'utf8');
+const reads = new Map();
+const writes = [];
+let completeWrite;
+let editorActions;
+let editorDirty = 0;
+let editorText;
+const editorTabs = [];
+const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', editorSource)(
+    { extend: (view) => view }, { sections: () => [] },
+    { read_direct: (path) => new Promise((resolve) => { reads.set(path, resolve); }) },
+    {
+        mixinFilePath: '/mixin',
+        runProfilePath: '/running',
+        writefile: (path, text) => new Promise((resolve) => {
+            writes.push([path, text]);
+            completeWrite = resolve;
+        }),
+    },
+    {
+        isClassicMode: () => false,
+        createShell: (options) => {
+            editorActions = options;
+            return {
+                content: { appendChild() {} }, applyStatus() {}, applyWarnings() {},
+                setDirtyCount: (count) => { editorDirty = count; },
+            };
+        },
+        attachStatusPoll() {},
+        saveWithSmartReload: (_, save) => save(),
+    },
+    (text) => text, { resolveDefault: (promise) => promise },
+    (tag, attrs) => {
+        const events = {};
+        const element = {
+            appendChild() {},
+            addEventListener: (name, handler) => { events[name] = handler; },
+            querySelectorAll: () => [],
+            events,
+        };
+        if (tag === 'textarea') editorText = element;
+        if (tag === 'button') editorTabs.push(attrs.click);
+        return element;
+    },
+);
+editor.render([]);
+editorTabs[1]();
+assert.equal(editorActions.onSave(), undefined, 'Save is inactive during a file read');
+reads.get('/running')('running config');
+await Promise.resolve();
+reads.get('/mixin')('older read');
+await Promise.resolve();
+assert.equal(editorText.value, 'running config', 'older loads cannot replace the active file');
+editorText.value = 'saved running config';
+const saving = editorActions.onSave();
+editorTabs[0]();
+reads.get('/mixin')('mixin config');
+await Promise.resolve();
+editorText.value = 'new mixin edits';
+editorText.events.input();
+completeWrite();
+await saving;
+assert.deepEqual(writes, [['/running', 'saved running config']]);
+assert.equal(editorText.value, 'new mixin edits');
+assert.equal(editorDirty, 1, 'a save finishing on another tab cannot clear its pending edits');
+const savingMixin = editorActions.onSave();
+assert.equal(editorActions.onSave(), undefined, 'a second save waits for the first');
+editorTabs[1]();
+reads.delete('/mixin');
+editorTabs[0]();
+assert.equal(reads.has('/mixin'), false, 'revisiting the file waits for its pending write');
+completeWrite();
+await savingMixin;
+reads.get('/mixin')('new mixin edits');
+await Promise.resolve();
+assert.equal(editorText.value, 'new mixin edits');
+assert.equal(editorDirty, 0);
+console.log('PASS editor keeps reads and saves bound to the selected file');
+
 // Verify classic mixin view populates Unmodified placeholders from active YAML and Concord defaults
 const classicMixinOpts = new Map();
 const makeOpt = (name) => {

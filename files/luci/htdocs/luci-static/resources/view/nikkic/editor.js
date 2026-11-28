@@ -66,20 +66,36 @@ const editorSpec = {
 
         let activeFile = files[0];
         let originalContent = '';
+        let loadVersion = 0;
+        let pendingSave = null;
 
         const shell = ui.createShell({
             activeTab: 'editor',
             showSave: true,
             onReset: function () {
+                if (textarea.disabled) return;
                 textarea.value = originalContent;
                 updateMeta();
                 shell.setDirtyCount(0);
             },
             onSave: function () {
+                if (textarea.disabled || pendingSave) return;
+                const version = loadVersion;
+                const path = activeFile.path;
+                const content = textarea.value;
+                const save = { path: path, write: null };
+                pendingSave = save;
                 return ui.saveWithSmartReload(shell, async function () {
-                    await nikkic.writefile(activeFile.path, textarea.value);
-                    originalContent = textarea.value;
-                    shell.setDirtyCount(0);
+                    save.write = nikkic.writefile(path, content);
+                    await save.write;
+                    if (version === loadVersion) {
+                        originalContent = content;
+                    }
+                }).finally(function () {
+                    pendingSave = null;
+                    if (!textarea.disabled) {
+                        shell.setDirtyCount(textarea.value !== originalContent ? 1 : 0);
+                    }
                 });
             }
         });
@@ -101,6 +117,7 @@ const editorSpec = {
         }
 
         async function loadFile(entry) {
+            const version = ++loadVersion;
             activeFile = entry;
             tabsEl.querySelectorAll('.nk-subtab').forEach(function (b) {
                 b.classList.toggle('is-active', b.dataset.key === entry.key);
@@ -108,7 +125,13 @@ const editorSpec = {
             pathEl.textContent = entry.path;
             textarea.disabled = true;
             textarea.value = _('Loading...');
+            shell.setDirtyCount(0);
+            if (pendingSave && pendingSave.path === entry.path && pendingSave.write) {
+                await pendingSave.write.catch(function () {});
+                if (version !== loadVersion) return;
+            }
             const content = await L.resolveDefault(fs.read_direct(entry.path), '');
+            if (version !== loadVersion) return;
             originalContent = content || '';
             textarea.value = originalContent;
             textarea.disabled = false;
