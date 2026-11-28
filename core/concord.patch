@@ -736,7 +736,7 @@ index 6f05f9c..1ba1c0e 100644
      pub local: SocketAddr,
  }
 diff --git a/crates/config/src/dns.rs b/crates/config/src/dns.rs
-index 44a82fa..ccac51b 100644
+index 44a82fa..c5d38ca 100644
 --- a/crates/config/src/dns.rs
 +++ b/crates/config/src/dns.rs
 @@ -571,9 +571,9 @@ impl DnsConfig {
@@ -752,15 +752,20 @@ index 44a82fa..ccac51b 100644
      pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
          let defaults = dns_defaults();
          let mut notes = Vec::new();
-@@ -657,13 +657,17 @@ impl DnsConfig {
-         let range6 = f.string("fake-ip-range6")?;
-         if ipv6 {
-             dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
-+        } else if dns.ipv6 {
-+            dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)
-+                .ok()
-+                .flatten();
+@@ -654,16 +654,18 @@ impl DnsConfig {
+             }
          }
+         dns.fake_ip_range = fake_ip_range(&f.string("fake-ip-range")?, "fake-ip-range", true)?;
+-        let range6 = f.string("fake-ip-range6")?;
+-        if ipv6 {
+-            dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
+-        }
++        let range6 = fake_ip_range(&f.string("fake-ip-range6")?, "fake-ip-range6", false);
++        dns.fake_ip_range6 = match (ipv6, dns.ipv6) {
++            (true, _) => range6?,
++            (false, true) => range6.unwrap_or_default(),
++            _ => None,
++        };
          dns.fake_ip_filter = f.strings("fake-ip-filter")?;
          if dns.enhanced_mode == EnhancedMode::FakeIp {
              if dns.fake_ip_filter_mode == FakeIpFilterMode::Rule {
@@ -771,7 +776,7 @@ index 44a82fa..ccac51b 100644
                  return Err(ConfigError::new(
                      "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode",
                  ));
-@@ -754,6 +758,17 @@ mod tests {
+@@ -754,6 +756,17 @@ mod tests {
          assert!(DnsConfig::from_map(&map, true).is_err());
      }
  
