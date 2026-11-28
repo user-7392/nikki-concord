@@ -6488,9 +6488,18 @@ index d083353..10dd471 100644
              }
              None => {
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 7d010cb..773ab7c 100644
+index 7d010cb..12a8b60 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
+@@ -3,7 +3,7 @@
+ file-lines crates/config/src/proxy/parse.rs 938 raised from 933: registering the naive outbound takes its module, its T1 type entry and its parse arm; tailscale moves from the quarantined types to the supported ones and takes its parse arm
+ file-lines crates/config/src/share_link/decode.rs 917
+ file-lines tools/bench/src/load.rs 979
+-file-lines tools/bench/src/runner.rs 877 raised from 870: the sing-box client arm is handed the bench server certificate, which its naive outbound needs in place of skipping verification; the rig carries the Tailscale tools and the embedded core's log level, and starts the Tailscale peers
++file-lines tools/bench/src/runner.rs 882 raised from 870: the rig carries the sing-box certificate, Tailscale tools and core log level. It also holds both sockets while reserving a mixed port and reports binding errors.
+ fn-lines crates/config/src/profile.rs::load_raw 174
+ fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
+ fn-lines crates/config/src/rule.rs::build_cond 125
 @@ -22,7 +22,7 @@ fn-lines crates/tun/src/route/linux.rs::rules_for 177
  fn-lines crates/tunnel/src/sniff/http.rs::sniff_http2 122
  fn-lines tools/bench/src/cases.rs::build 287 raised from 284: the tailscale case comes from tailscale::case, as the OpenVPN cases come from openvpn::case
