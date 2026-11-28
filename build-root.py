@@ -245,6 +245,14 @@ init = replace_once(
     NIKKIC_PROFILE_PREPARED=1 start
 }""",
 )
+# Preserve the resource identifiers actually installed across an Apply that changes UCI.
+init = replace_once(
+    init,
+    '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
+    '\t\tprintf "%s\\n" "$tproxy_route_table" "$tun_route_table" "$dummy_device" '
+    '> "$TEMP_DIR/hijack-routing" || return 1\n'
+    '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
+)
 # Record the TUN device once it is up so reloading fw4 and cleanup use the active interface.
 init = replace_once(
     init,
@@ -255,7 +263,15 @@ init = replace_once(
 init = replace_once(
     init,
     '\t\t# delete routing policy\n',
-    """\t\tlocal device
+    """\t\tlocal device previous_proxy previous_tun previous_dummy
+\t\tif [ -r "$TEMP_DIR/hijack-routing" ] && {
+\t\t\tIFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
+\t\t} < "$TEMP_DIR/hijack-routing"; then
+\t\t\ttproxy_route_table=$previous_proxy
+\t\t\ttun_route_table=$previous_tun
+\t\t\tdummy_device=$previous_dummy
+\t\tfi
+\t\trm -f "$TEMP_DIR/hijack-routing"
 \t\tdevice=$(cat "$TEMP_DIR/tun-device" 2>/dev/null || :)
 \t\trm -f "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
 \t\tif ! host_has_nikki; then

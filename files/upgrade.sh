@@ -8,9 +8,11 @@ DOWNLOAD_PREFIX="${NIKKIC_UPDATE_DOWNLOAD_PREFIX:-https://github.com/${REPO}/rel
 ARCH_FILE="${NIKKIC_ARCH_FILE:-}"
 STATE_FILE="${NIKKIC_UPGRADE_STATE:-/tmp/nikkic-upgrade-state.json}"
 LOCK_DIR="${NIKKIC_UPGRADE_LOCK:-/tmp/nikkic-upgrade.lock}"
+LOCK_FILE="${LOCK_DIR}.flock"
 TMP_PARENT="${NIKKIC_UPGRADE_TMP:-/tmp}"
 OVERLAY_DIR="${NIKKIC_OVERLAY_DIR:-/overlay}"
 APK_WORLD="${NIKKIC_APK_WORLD:-/etc/apk/world}"
+TSNET_LIB="${NIKKIC_TSNET_LIB:-/usr/libexec/nikkic/libconcord_tsnet.so}"
 
 detect_pkg_mgr() {
     if [ -n "${NIKKIC_PKG_MGR:-}" ]; then
@@ -137,7 +139,9 @@ fetch_release_info() {
     fi
 
     rc=0
-    U_FILE="$api_json" U_ARCH="$arch" U_CUR="$current" U_TAG="$target_tag" U_PREFIX="$DOWNLOAD_PREFIX" U_EXT="$pkg_ext" U_MGR="$pkg_mgr" ucode -e '
+    flavor=regular
+    [ ! -f "$TSNET_LIB" ] || flavor=tailscale
+    U_FLAVOR="$flavor" U_FILE="$api_json" U_ARCH="$arch" U_CUR="$current" U_TAG="$target_tag" U_PREFIX="$DOWNLOAD_PREFIX" U_EXT="$pkg_ext" U_MGR="$pkg_mgr" ucode -e '
         import { readfile } from "fs";
 
         function parse_ver(v) {
@@ -157,6 +161,8 @@ fetch_release_info() {
         }
 
         function expected_assets(ver, arch, ext) {
+            if (getenv("U_FLAVOR") == "tailscale")
+                return [sprintf("luci-app-nikki-concord-%s_%s_tailscale.%s", ver, arch, ext)];
             if (arch == "aarch64_cortex-a53") {
                 if (ext == "ipk")
                     return [
@@ -233,7 +239,7 @@ fetch_release_info() {
             break;
         }
         if (!picked) {
-            printf("%J\n", { ok: false, error: "No matching " + ext + " release asset found for " + arch, arch, current: cur });
+            printf("%J\n", { ok: false, error: "No matching " + getenv("U_FLAVOR") + " " + ext + " release asset found for " + arch, arch, current: cur });
             exit(1);
         }
         printf("%J\n", picked);
@@ -257,9 +263,10 @@ run_worker() {
     target_tag="${1:-}"
     work_dir=$(mktemp -d "${TMP_PARENT}/nikkic-upgrade.XXXXXX")
     cleanup() {
-        rm -rf "$work_dir" "$LOCK_DIR"
+        rm -rf "$work_dir"
     }
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM
 
     cur=$(installed_version)
     write_state "running" "checking" "Checking release metadata..." "$cur" "" "$target_tag" "" "$$"
@@ -367,17 +374,10 @@ run_worker() {
 }
 
 acquire_lock() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        return 0
-    fi
-    if [ -r "${LOCK_DIR}/pid" ]; then
-        old_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-            return 1
-        fi
-    fi
-    rm -rf "$LOCK_DIR"
-    mkdir "$LOCK_DIR" 2>/dev/null
+    exec 9>>"$LOCK_FILE"
+    flock -n 9 || return 1
+    [ ! -r "${LOCK_DIR}/pid" ] ||
+        ! kill -0 "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" 2>/dev/null
 }
 
 read_status() {
@@ -386,7 +386,11 @@ read_status() {
             ucode -e 'printf("%J\n", { state: "idle", current: getenv("U_CUR") || "" });'
         return 0
     fi
-    U_STATE="$STATE_FILE" U_LOCK="$LOCK_DIR" ucode -e '
+    locked=false
+    if ! (exec 8>>"$LOCK_FILE"; flock -n 8); then
+        locked=true
+    fi
+    U_STATE="$STATE_FILE" U_LOCKED="$locked" ucode -e '
         import { readfile, stat } from "fs";
         let data;
         try {
@@ -398,7 +402,7 @@ read_status() {
         if (data?.state == "running") {
             const pid = int(data.pid || 0);
             const alive = pid > 0 && stat(sprintf("/proc/%d", pid)) != null;
-            if (!alive && stat(getenv("U_LOCK")) == null) {
+            if (!alive && getenv("U_LOCKED") != "true") {
                 data.state = "error";
                 data.message = data.message || "Upgrade process exited unexpectedly";
             }
@@ -434,7 +438,7 @@ case "$cmd" in
         write_state "running" "starting" "Starting upgrade..." "$cur" "" "$target_tag" "" "0"
         "$0" _worker "$target_tag" </dev/null >/dev/null 2>&1 &
         worker_pid=$!
-        printf '%s\n' "$worker_pid" > "${LOCK_DIR}/pid"
+        exec 9>&-
         S_CUR="$cur" S_TAG="$target_tag" S_PID="$worker_pid" ucode -e '
             printf("%J\n", {
                 state: "running",
@@ -447,7 +451,7 @@ case "$cmd" in
         '
         ;;
     _worker)
-        printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+        flock -n 9 || exit 1
         run_worker "${2:-}"
         ;;
     *)

@@ -1,5 +1,5 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index feace69..1ccf38f 100644
+index f8d2521..e534500 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
 @@ -541,6 +541,9 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
@@ -13,26 +13,19 @@ index feace69..1ccf38f 100644
  | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
  | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
 diff --git a/Cargo.lock b/Cargo.lock
-index 0eb5968..76928cd 100644
+index 0eb5968..012499b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -235,6 +235,15 @@ dependencies = [
-  "tokio",
+@@ -553,7 +553,7 @@ dependencies = [
+  "arrayvec",
+  "cc",
+  "cfg-if",
+- "constant_time_eq",
++ "constant_time_eq 0.4.2",
+  "cpufeatures 0.3.1",
  ]
  
-+[[package]]
-+name = "arbitrary"
-+version = "1.5.0"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-+dependencies = [
-+ "derive_arbitrary",
-+]
-+
- [[package]]
- name = "arc-swap"
- version = "1.9.3"
-@@ -1024,16 +1033,22 @@ dependencies = [
+@@ -1024,16 +1024,22 @@ dependencies = [
   "http-body-util",
   "hyper",
   "hyper-util",
@@ -55,7 +48,7 @@ index 0eb5968..76928cd 100644
  ]
  
  [[package]]
-@@ -1053,6 +1068,7 @@ dependencies = [
+@@ -1053,6 +1059,7 @@ dependencies = [
   "log",
   "serde_json",
   "tempfile",
@@ -63,25 +56,23 @@ index 0eb5968..76928cd 100644
   "tokio",
   "tokio-util",
   "tracing",
-@@ -1892,6 +1908,17 @@ dependencies = [
-  "serde_core",
- ]
+@@ -1610,6 +1617,15 @@ version = "0.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
  
 +[[package]]
-+name = "derive_arbitrary"
-+version = "1.5.0"
++name = "constant_time_eq"
++version = "0.6.2"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
++checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 +dependencies = [
-+ "proc-macro2",
-+ "quote",
-+ "syn 3.0.9",
++ "rustversion",
 +]
 +
  [[package]]
- name = "des"
- version = "0.9.0"
-@@ -2180,6 +2207,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+ name = "convert_case"
+ version = "0.12.0"
+@@ -2180,6 +2196,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -89,7 +80,16 @@ index 0eb5968..76928cd 100644
  ]
  
  [[package]]
-@@ -5398,6 +5426,26 @@ dependencies = [
+@@ -2503,7 +2520,7 @@ dependencies = [
+  "blake2 0.10.6",
+  "bytes",
+  "chacha20poly1305 0.10.1",
+- "constant_time_eq",
++ "constant_time_eq 0.4.2",
+  "duplicate",
+  "either",
+  "eyre",
+@@ -5398,6 +5415,26 @@ dependencies = [
   "cfg-if",
  ]
  
@@ -116,21 +116,40 @@ index 0eb5968..76928cd 100644
  [[package]]
  name = "time"
  version = "0.3.55"
-@@ -6474,6 +6522,25 @@ dependencies = [
+@@ -5713,6 +5750,12 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "typed-path"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
++
+ [[package]]
+ name = "typenum"
+ version = "1.20.1"
+@@ -6474,6 +6517,31 @@ dependencies = [
   "syn 3.0.9",
  ]
  
 +[[package]]
 +name = "zip"
-+version = "6.0.0"
++version = "9.9.0"
 +source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "eb2a05c7c36fde6c09b08576c9f7fb4cda705990f73b58fe011abf7dfb24168b"
++checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 +dependencies = [
-+ "arbitrary",
++ "constant_time_eq 0.6.2",
 + "crc32fast",
 + "flate2",
++ "getrandom 0.4.3",
 + "indexmap",
++ "libc",
 + "memchr",
++ "nix",
++ "typed-path",
++ "windows-sys 0.61.2",
++ "zeroize",
 +]
 +
 +[[package]]
@@ -201,10 +220,25 @@ index 183f25f..b34cbca 100644
          return match check::parse(args) {
              Ok(options) => block_on(|| check::run(options)),
 diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
-index 94ae04e..9f906d5 100644
+index 94ae04e..131287f 100644
 --- a/bins/desktop/src/standalone.rs
 +++ b/bins/desktop/src/standalone.rs
-@@ -74,27 +74,52 @@ fn default_home() -> Option<PathBuf> {
+@@ -5,12 +5,9 @@ use std::path::{Path, PathBuf};
+ use std::process::ExitCode;
+ use std::sync::Arc;
+ 
+-use concord_api::{Control, ControlService, Delivery, EventStream};
++use concord_api::{Control, ControlService, Delivery, EventStream, Origin, Reload};
+ use concord_proto::ApiError;
+-use concord_proto::types::{
+-    ConfigApplyParams, ConfigValidateParams, CoreInitParams, Empty, LogEntry, LogLevel,
+-    LogWatchParams, ProfileRef,
+-};
++use concord_proto::types::{CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams};
+ use futures_util::StreamExt;
+ use tokio_util::sync::CancellationToken;
+ 
+@@ -74,27 +71,52 @@ fn default_home() -> Option<PathBuf> {
  }
  
  pub async fn run(control: Arc<Control>, options: Options) -> ExitCode {
@@ -266,6 +300,55 @@ index 94ae04e..9f906d5 100644
  async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, String> {
      let home = std::path::absolute(&options.home)
          .map_err(|err| format!("{}: {err}", options.home.display()))?;
+@@ -142,32 +164,11 @@ async fn load(
+         }
+         None => working.clone(),
+     };
+-    let validated = control
+-        .config_validate(ConfigValidateParams {
+-            profile: ProfileRef {
+-                path: source.to_string_lossy().into_owned(),
+-            },
+-        })
+-        .await
+-        .map_err(|err| format!("{}: {err}", source.display()))?;
+-    if let Some(issue) = validated.issues.first() {
+-        return Err(format!("{}: {}", source.display(), issue.message));
+-    }
+     control.set_profile_source(source.clone());
+-    if !same_file(&source, &working) {
+-        std::fs::copy(&source, &working)
+-            .map_err(|err| format!("copy to {}: {err}", working.display()))?;
+-    }
+     let applied = control
+-        .config_apply(ConfigApplyParams {
+-            profile: None,
+-            overlay: None,
+-            selection,
+-            options: Default::default(),
+-            host: None,
+-        })
++        .reload_profile_with_selection(Origin::Host, Reload::Started, selection)
+         .await
+-        .map_err(|err| err.to_string())?;
++        .map_err(|err| format!("{}: {err}", source.display()))?;
+     for warning in applied.warnings {
+         eprintln!("[WARNING] {}: {}", warning.path, warning.message);
+     }
+@@ -175,13 +176,6 @@ async fn load(
+     Ok(())
+ }
+ 
+-fn same_file(a: &Path, b: &Path) -> bool {
+-    match (a.canonicalize(), b.canonicalize()) {
+-        (Ok(a), Ok(b)) => a == b,
+-        _ => false,
+-    }
+-}
+-
+ async fn serve(control: &Control, config: Option<&Path>, home: &Path) {
+     let terminated = super::termination();
+     tokio::pin!(terminated);
 diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
 index e3057b3..1d66d36 100644
 --- a/crates/config/src/raw.rs
@@ -353,7 +436,7 @@ index cd6b156..dd16cc6 100644
      }
      assert!(failures.is_empty(), "{failures:#?}");
 diff --git a/crates/controller/Cargo.toml b/crates/controller/Cargo.toml
-index 2e0676e..01c0849 100644
+index 2e0676e..73902ff 100644
 --- a/crates/controller/Cargo.toml
 +++ b/crates/controller/Cargo.toml
 @@ -13,7 +13,7 @@ doctest = false
@@ -387,7 +470,7 @@ index 2e0676e..01c0849 100644
 +tempfile = { workspace = true }
 +mime_guess = "2"
 +url = { workspace = true }
-+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
++zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
  
  [dev-dependencies]
  concord-engine = { workspace = true }
@@ -413,10 +496,10 @@ index cc4810c..212253f 100644
  mod stream;
 diff --git a/crates/controller/src/openwrt.rs b/crates/controller/src/openwrt.rs
 new file mode 100644
-index 0000000..f474170
+index 0000000..a3b8b08
 --- /dev/null
 +++ b/crates/controller/src/openwrt.rs
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,711 @@
 +//! Dashboard and selection storage for Concord's OpenWrt standalone controller.
 +
 +use std::collections::BTreeMap;
@@ -1047,13 +1130,14 @@ index 0000000..f474170
 +    let mut remaining = EXTRACT_LIMIT;
 +    for id in 0..zip.len() {
 +        let mut entry = zip.by_index(id)?;
++        if entry.name()?.contains('\\') {
++            return Err(io::Error::other("unsafe dashboard archive path"));
++        }
 +        let path = entry
 +            .enclosed_name()
 +            .filter(|path| {
-+                !entry.name().contains('\\')
-+                    && path
-+                        .components()
-+                        .all(|part| matches!(part, Component::Normal(_)))
++                path.components()
++                    .all(|part| matches!(part, Component::Normal(_)))
 +            })
 +            .ok_or_else(|| io::Error::other("unsafe dashboard archive path"))?;
 +        let target = release.path().join(&path);
@@ -1104,6 +1188,28 @@ index 0000000..f474170
 +        let _ = std::fs::remove_dir_all(root.join(old));
 +    }
 +    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_dashboard_zip_publishes_its_index() {
++        let root = tempfile::tempdir().unwrap();
++        let mut archive = tempfile::NamedTempFile::new().unwrap();
++        let mut zip = zip::ZipWriter::new(archive.as_file_mut());
++        let options = zip::write::SimpleFileOptions::default()
++            .compression_method(zip::CompressionMethod::Deflated);
++        zip.start_file("dashboard/index.html", options).unwrap();
++        zip.write_all(b"dashboard fixture").unwrap();
++        zip.finish().unwrap();
++        install(archive, root.path()).unwrap();
++        assert_eq!(
++            std::fs::read(root.path().join("current/index.html")).unwrap(),
++            b"dashboard fixture",
++        );
++    }
 +}
 diff --git a/crates/platform/src/mem.rs b/crates/platform/src/mem.rs
 index 14f72b1..55746d0 100644

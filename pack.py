@@ -16,6 +16,9 @@ prefix = package + "-"
 if not destination.name.startswith(prefix) or destination.suffix not in (".apk", ".ipk"):
     raise SystemExit(f"Expected {prefix}<version>[_<arch>].apk or .ipk")
 version, _, arch = destination.stem.removeprefix(prefix).partition("_")
+tailscale = arch.endswith("_tailscale")
+if tailscale:
+    arch = arch.removesuffix("_tailscale")
 arch = arch or "aarch64_cortex-a53"
 machines = {
     "aarch64_cortex-a53": 183,
@@ -25,6 +28,10 @@ machines = {
 }
 if not version or arch not in machines:
     raise SystemExit(f"Unsupported package version or architecture in {destination.name}")
+
+sidecar = root / "usr/libexec/nikkic/libconcord_tsnet.so"
+if sidecar.is_file() != tailscale:
+    raise SystemExit("Add _tailscale to the architecture in the filename for a package containing the Tailscale library")
 
 core = root / "usr/libexec/nikkic/concord"
 core_stream = core.open("rb") if core.exists() else gzip.open(core.with_suffix(".gz"), "rb")

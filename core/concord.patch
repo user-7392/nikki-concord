@@ -1,3 +1,15 @@
+diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
+index feace69..f8d2521 100644
+--- a/.agents/reference-choices.md
++++ b/.agents/reference-choices.md
+@@ -758,6 +758,7 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
+ | `proxy::anytls::session::CHUNK_QUEUE` | 1 | B | sing-anytls holds one pending read buffer per stream and blocks the session reader until the stream takes it (`stream.go:24`, `:59-83`); mihomo uses an unbuffered pipe (`transport/anytls/pipe/io_pipe.go:209-210`). Same depth, same blocking. |
+ | `proxy::anytls::session::OUT_QUEUE` | 1 | B | sing-anytls writes a frame synchronously under the session's one-slot write lock (`session.go:78`, `:446`, `:477`), as mihomo writes under connLock (`transport/anytls/session/session.go:445-447`): a writer waits for the frame before it. One queued frame, with the writer waiting for a slot, is the same back-pressure. |
+ | `proxy::anytls::session::SYNACK_DEADLINE` | 3 s | B | SYNACK wait 3 s for peer version >= 2: mihomo `transport/anytls/session/session.go:148` (`util.NewDeadlineWatcher(time.Second*3, ...)`), same value and condition. |
++| `proxy::dgram::stream::CLOSE_DRAIN` | 2 s | C | A closed UDP-over-stream session gives its already queued frames time to reach the carrier before dropping that carrier, with a finite drain like the existing sing-mux session shutdown (`crates/transport/src/singmux/single.rs:1`). |
+ | `proxy::dgram::stream::INITIAL_READ_BUFFER` | 16384 | B | sing reads one UDP packet into UDPBufferSize = 16 KiB (`common/buf/buffer_standard.go:7`), as mihomo does (`common/pool/buffer_standard.go:13`, sized for TUN's 9000-byte MTU); same value. |
+ | `proxy::dgram::stream::MAX_QUEUED` | 65536 | C | sing writes each frame synchronously (`common/uot/conn.go::WritePacket`), a backlog of one frame; one frame is at most its 2-byte length, 65535 bytes (`common/uot/conn.go:138`), so a send waits once a frame's worth is queued. |
+ | `proxy::dgram::stream::MAX_READ_BUFFER` | 131072 | C | A frame carries a 2-byte length (sing `common/uot/conn.go:138`), so it is at most 65535 bytes plus its header; the read buffer doubles from INITIAL_READ_BUFFER until one fits, and the first power of two above that is 2 x 65536. |
 diff --git a/bins/desktop/src/check.rs b/bins/desktop/src/check.rs
 index 11cfe3d..cfeabc2 100644
 --- a/bins/desktop/src/check.rs
@@ -316,6 +328,165 @@ index 06d8530..f3823ea 100644
 +    );
 +    assert!(status.success(), "{output}");
 +}
+diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
+index ddc84d4..5cf2315 100644
+--- a/crates/api/src/control/config.rs
++++ b/crates/api/src/control/config.rs
+@@ -16,7 +16,6 @@ use crate::convert;
+ 
+ /// The working profile an apply without a `profile` reads.
+ const CONFIG_FILE: &str = "config.yaml";
+-const STAGED_FILE: &str = "config.reload.yaml";
+ 
+ /// What `reload_profile_as` reads.
+ pub enum Reload {
+@@ -57,6 +56,16 @@ impl Control {
+         &self,
+         origin: Origin,
+         reload: Reload,
++    ) -> Result<ConfigApplyResult, ApiError> {
++        self.reload_profile_with_selection(origin, reload, self.selections())
++            .await
++    }
++
++    pub async fn reload_profile_with_selection(
++        &self,
++        origin: Origin,
++        reload: Reload,
++        selected: std::collections::BTreeMap<String, String>,
+     ) -> Result<ConfigApplyResult, ApiError> {
+         self.require_initialized()?;
+         if self.host_owned() {
+@@ -72,9 +81,8 @@ impl Control {
+             .ok_or_else(|| ApiError::internal("not initialized"))?;
+         let started = lock(&self.profile_source).clone();
+         let working = home.join(CONFIG_FILE);
+-        let staged = home.join(STAGED_FILE);
+-        let (read_home, write_to) = (home.clone(), staged.clone());
+         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
++            let read_home = home;
+             let bytes = match reload {
+                 Reload::Text(text) => text.into_bytes(),
+                 Reload::Path(path) => {
+@@ -91,31 +99,21 @@ impl Control {
+                 Reload::Started => std::fs::read(started.as_deref().unwrap_or(&working))
+                     .map_err(|err| ApiError::internal(err.to_string()))?,
+             };
+-            read_home
+-                .write_atomic(&write_to, &bytes)
+-                .map_err(|err| ApiError::internal(err.to_string()))?;
+             Ok(bytes)
+         })
+         .await
+         .map_err(|err| ApiError::internal(err.to_string()))??;
+-        let validated = self
+-            .config_validate(ConfigValidateParams {
+-                profile: ProfileRef {
+-                    path: staged.to_string_lossy().into_owned(),
+-                },
+-            })
+-            .await;
+-        let _ = tokio::fs::remove_file(&staged).await;
+-        if let Some(issue) = validated?.issues.into_iter().next() {
+-            return Err(ApiError::invalid_field("profile", issue.message));
+-        }
+-        home.write_atomic(home.join(CONFIG_FILE), &bytes)
+-            .map_err(|err| ApiError::internal(err.to_string()))?;
+-        let params = ConfigApplyParams {
+-            selection: self.selections(),
+-            ..ConfigApplyParams::default()
+-        };
+-        self.config_apply_as(origin, params).await
++        let _answering = self.engine.hold_first_loads();
++        self.engine
++            .reload_as(origin, bytes, selected)
++            .await
++            .map_err(|failure| match failure {
++                concord_engine::Failure::InvalidArguments(message) => {
++                    ApiError::invalid_field("profile", message)
++                }
++                failure => core_error(failure),
++            })?;
++        self.finish_successful_apply().await
+     }
+ 
+     pub async fn config_apply_as(
+@@ -155,26 +153,14 @@ impl Control {
+                 },
+             )
+             .await;
+-        if let Some(level) = self.engine.log_level().await {
+-            self.bus.gate().set_level(level);
+-        }
+         let applied = match applied {
+-            Ok(()) => {
+-                self.configured.store(true, Ordering::SeqCst);
+-                self.clear_failure();
+-                self.refresh();
+-                Ok(ConfigApplyResult {
+-                    warnings: self
+-                        .engine
+-                        .warnings()
+-                        .into_iter()
+-                        .map(convert::warning)
+-                        .collect(),
+-                })
+-            }
++            Ok(()) => self.finish_successful_apply().await,
+             Err(failure) => {
+                 let error = core_error(failure);
+                 if matches!(error.data, ErrorData::Rejected { .. }) {
++                    if let Some(level) = self.engine.log_level().await {
++                        self.bus.gate().set_level(level);
++                    }
+                     self.configured.store(true, Ordering::SeqCst);
+                     self.clear_failure();
+                     self.refresh();
+@@ -188,15 +174,29 @@ impl Control {
+         applied
+     }
+ 
++    async fn finish_successful_apply(&self) -> Result<ConfigApplyResult, ApiError> {
++        if let Some(level) = self.engine.log_level().await {
++            self.bus.gate().set_level(level);
++        }
++        self.configured.store(true, Ordering::SeqCst);
++        self.clear_failure();
++        self.refresh();
++        Ok(ConfigApplyResult {
++            warnings: self
++                .engine
++                .warnings()
++                .into_iter()
++                .map(convert::warning)
++                .collect(),
++        })
++    }
++
+     pub async fn config_patch_as(
+         &self,
+         origin: Origin,
+         params: ConfigPatchParams,
+     ) -> Result<ChangeSeq, ApiError> {
+         self.require_configured()?;
+-        if let Some(level) = params.log_level {
+-            self.bus.gate().set_level(convert::engine_level(level));
+-        }
+         let request = UpdateRequest {
+             tun: params.tun.map(|tun| EngineTunPatch {
+                 enable: tun.enable,
+@@ -228,6 +228,11 @@ impl Control {
+             .update_as(origin, request)
+             .await
+             .map_err(core_error);
++        if updated.is_ok()
++            && let Some(level) = self.engine.log_level().await
++        {
++            self.bus.gate().set_level(level);
++        }
+         self.refresh();
+         updated.map(|seq| ChangeSeq { seq })
+     }
 diff --git a/crates/api/src/control/provider.rs b/crates/api/src/control/provider.rs
 index 3d7c0bf..59a321e 100644
 --- a/crates/api/src/control/provider.rs
@@ -348,6 +519,67 @@ index 50f678f..5b41ec5 100644
  pub use control::{Control, ControlOptions, ControllerSettings, Reload, valid_status_ranges};
  #[cfg(unix)]
  pub use fds::AdoptedFds;
+diff --git a/crates/api/src/watch.rs b/crates/api/src/watch.rs
+index 6c825ea..3bb9d8b 100644
+--- a/crates/api/src/watch.rs
++++ b/crates/api/src/watch.rs
+@@ -169,17 +169,15 @@ impl ProxyMemo {
+             .filter(|(name, node)| self.nodes.get(*name) != Some(node))
+             .map(|(_, node)| convert::node_info(node))
+             .collect();
+-        let mut removed: Vec<String> = self
+-            .groups
+-            .keys()
+-            .filter(|name| !next.groups.contains_key(*name))
+-            .chain(
+-                self.nodes
+-                    .keys()
+-                    .filter(|name| !next.nodes.contains_key(*name)),
+-            )
+-            .map(ToString::to_string)
+-            .collect();
++        let mut removed: Vec<String> =
++            self.groups
++                .keys()
++                .filter(|name| !next.groups.contains_key(*name) && !next.nodes.contains_key(*name))
++                .chain(self.nodes.keys().filter(|name| {
++                    !next.nodes.contains_key(*name) && !next.groups.contains_key(*name)
++                }))
++                .map(ToString::to_string)
++                .collect();
+         removed.sort_unstable();
+         let order = (next.order != self.order)
+             .then(|| next.order.iter().map(ToString::to_string).collect());
+@@ -343,9 +341,11 @@ mod tests {
+             nodes.remove(&name);
+         }
+         for group in delta.groups {
++            nodes.remove(&group.name);
+             groups.insert(group.name.clone(), group);
+         }
+         for node in delta.nodes {
++            groups.remove(&node.name);
+             nodes.insert(node.name.clone(), node);
+         }
+     }
+@@ -457,7 +457,7 @@ mod tests {
+             d2_fast.order.as_deref(),
+             Some(&["swap".to_string(), "G1".to_string()][..])
+         );
+-        assert_eq!(d2_fast.removed, ["G2", "n1", "swap"]);
++        assert_eq!(d2_fast.removed, ["n1"]);
+         assert_eq!(d2_fast.nodes.len(), 1);
+         assert_eq!(d2_fast.nodes[0].name, "G2");
+         assert_eq!(d2_fast.nodes[0].provider.as_deref(), Some("p2"));
+@@ -466,6 +466,8 @@ mod tests {
+         let d2_slow = slow.advance(v2);
+         apply_delta(&mut slow_order, &mut slow_groups, &mut slow_nodes, d2_slow);
+ 
++        assert!(!fast_groups.contains_key("G2"));
++        assert!(!fast_nodes.contains_key("swap"));
+         assert_eq!(fast_order, slow_order);
+         assert_eq!(fast_groups, slow_groups);
+         assert_eq!(fast_nodes, slow_nodes);
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index 134c91c..260631e 100644
 --- a/crates/common/src/outbound.rs
@@ -416,7 +648,7 @@ index ed02d4a..cd6b156 100644
      ("interface-name", "interface-name: en9"),
      ("routing-mark", "routing-mark: 6666"),
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 48dc96b..13cc33a 100644
+index 48dc96b..179c494 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
 @@ -38,6 +38,7 @@ impl Routes {
@@ -487,6 +719,28 @@ index 48dc96b..13cc33a 100644
      }
  
      async fn connections(
+@@ -697,7 +713,11 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
+                     .map(|(key, _)| format!("tun.{key}")),
+             );
+             params.tun = Some(TunPatch {
+-                enable: tun.get("enable").and_then(Value::as_bool).unwrap_or(false),
++                enable: match tun.get("enable") {
++                    None | Some(Value::Null) => None,
++                    Some(Value::Bool(enable)) => Some(*enable),
++                    Some(_) => return Err(Refusal::Invalid),
++                },
+                 device: tun
+                     .get("device")
+                     .and_then(Value::as_str)
+@@ -838,7 +858,7 @@ mod tests {
+             Err(Refusal::Unsupported(keys)) if keys == ["tun"]
+         ));
+         let params = patch_params(&body, false).ok().unwrap();
+-        assert_eq!(params.tun.map(|tun| tun.enable), Some(true));
++        assert_eq!(params.tun.and_then(|tun| tun.enable), Some(true));
+     }
+ 
+     #[test]
 diff --git a/crates/controller/src/shapes.rs b/crates/controller/src/shapes.rs
 index 364d6e0..d896858 100644
 --- a/crates/controller/src/shapes.rs
@@ -532,13 +786,70 @@ index 364d6e0..d896858 100644
          })
          .collect();
 diff --git a/crates/controller/tests/routes.rs b/crates/controller/tests/routes.rs
-index 21f8344..401adcf 100644
+index 21f8344..1abe100 100644
 --- a/crates/controller/tests/routes.rs
 +++ b/crates/controller/tests/routes.rs
-@@ -560,6 +560,75 @@ async fn a_tun_stack_is_neither_reported_nor_refused() {
+@@ -330,6 +330,28 @@ async fn a_core_on_its_own_takes_the_allowed_origins_from_its_profile() {
      rig.control.shutdown().await;
  }
  
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_semantically_bad_reload_keeps_routes_and_the_working_file() {
++    let rig = Rig::new(true).await;
++    let working = rig._dir.path().join("config.yaml");
++    let before = std::fs::read(&working).unwrap();
++    let response = rig
++        .call(
++            "PUT",
++            "/configs",
++            Some(json!({ "payload": "mode: direct\nrules: ['NOT-A-RULE,x,DIRECT']\n" })),
++        )
++        .await;
++    assert_eq!(response.status, 400, "{}", response.body);
++    assert_eq!(std::fs::read(&working).unwrap(), before);
++    assert_eq!(
++        rig.call("GET", "/configs", None).await.json()["mode"],
++        "rule"
++    );
++    assert_eq!(rig.call("GET", "/proxies/G", None).await.status, 200);
++    rig.control.shutdown().await;
++}
++
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn an_embedded_core_ignores_the_profiles_allowed_origins_with_a_warning() {
+     let rig = Rig::with_profile(false, &format!("{PROFILE}{LISTED_CORS}")).await;
+@@ -543,20 +565,98 @@ async fn a_core_on_its_own_takes_the_controller_from_its_profile_and_reloads_a_p
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn a_tun_stack_is_neither_reported_nor_refused() {
+-    let rig = Rig::with_profile(true, &format!("{PROFILE}tun: {{stack: system}}\n")).await;
++    let rig = Rig::with_profile(
++        true,
++        &format!("{PROFILE}tun: {{enable: true, stack: system}}\n"),
++    )
++    .await;
+     let reported = |configs: Value| configs["tun"].get("stack").cloned();
+     assert_eq!(
+         reported(rig.call("GET", "/configs", None).await.json()),
+         None
+     );
+     for stack in [json!("gvisor"), json!("bogus"), json!(1)] {
+-        let patch = json!({ "tun": { "enable": false, "stack": stack } });
++        let patch = json!({ "tun": { "stack": stack } });
+         assert_eq!(rig.call("PATCH", "/configs", Some(patch)).await.status, 204);
+     }
+     assert_eq!(
+         reported(rig.call("GET", "/configs", None).await.json()),
+         None
+     );
++    assert_eq!(
++        rig.call("GET", "/configs", None).await.json()["tun"]["enable"],
++        true,
++        "patching a compatibility-only field must leave TUN enabled",
++    );
++    rig.control.shutdown().await;
++}
++
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn dashboard_can_disable_a_rule_and_observe_real_matches() {
 +    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -605,13 +916,10 @@ index 21f8344..401adcf 100644
 +    assert_eq!(rules["rules"][1]["extra"]["hitCount"], 2);
 +    assert_eq!(rules["rules"][2]["extra"]["hitCount"], 1);
 +    serve.await.unwrap();
-+    rig.control.shutdown().await;
-+}
-+
- #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
- async fn rules_connections_and_providers_have_mihomos_shape() {
-     let rig = Rig::new(false).await;
-@@ -569,6 +638,12 @@ async fn rules_connections_and_providers_have_mihomos_shape() {
+     rig.control.shutdown().await;
+ }
+ 
+@@ -569,6 +669,12 @@ async fn rules_connections_and_providers_have_mihomos_shape() {
      assert_eq!(first["payload"], "example.test");
      assert_eq!(first["proxy"], "REJECT");
      assert_eq!(first["size"], -1);
@@ -624,11 +932,74 @@ index 21f8344..401adcf 100644
  
      let connections = rig.call("GET", "/connections", None).await.json();
      for key in ["downloadTotal", "uploadTotal", "connections", "memory"] {
+diff --git a/crates/dns/src/scripted.rs b/crates/dns/src/scripted.rs
+index 3728761..ea5d932 100644
+--- a/crates/dns/src/scripted.rs
++++ b/crates/dns/src/scripted.rs
+@@ -120,9 +120,13 @@ impl ScriptAnswers {
+             let mut kept = lock(&self.kept);
+             kept.follow(self.hooks.generation());
+             let slots = &mut kept.slots;
++            let now = Instant::now();
+             match slots.get(&key) {
+-                Some(Slot::Kept(answer, until)) if *until > Instant::now() => {
+-                    return answer.clone();
++                Some(Slot::Kept(DnsScriptAnswer::Addresses { ips, .. }, until)) if *until > now => {
++                    return DnsScriptAnswer::Addresses {
++                        ips: ips.clone(),
++                        ttl: Some(*until - now),
++                    };
+                 }
+                 Some(Slot::Running(cell)) => cell.clone(),
+                 _ => {
+diff --git a/crates/dns/src/tests/scripts.rs b/crates/dns/src/tests/scripts.rs
+index 3f90277..b4b5d24 100644
+--- a/crates/dns/src/tests/scripts.rs
++++ b/crates/dns/src/tests/scripts.rs
+@@ -90,7 +90,10 @@ async fn a_script_s_addresses_answer_and_are_kept_for_their_ttl_with_one_run_for
+             .unwrap(),
+     );
+     assert_eq!(crate::msg::answer_ips(&reply), vec![ip("192.0.2.7")]);
+-    assert_eq!(reply.answers.first().map(|record| record.ttl), Some(60));
++    assert!(matches!(
++        reply.answers.first().map(|record| record.ttl),
++        Some(1..=59)
++    ));
+     assert_eq!(upstream.hits(), 0);
+ }
+ 
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index ba4f901..598ff57 100644
+index ba4f901..e4edd06 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -740,6 +740,7 @@ async fn build_outbounds(
+@@ -445,13 +445,15 @@ pub(crate) async fn load_profile(
+     shared: &Shared,
+     home: &Arc<HomeDir>,
+     base: Option<(String, String)>,
++    reload: Option<Arc<[u8]>>,
+ ) -> Result<Profile, ApplyError> {
+     let android = shared.android;
+     let home = home.clone();
+     on_parse_stack(move || {
+         let path = home.join("config.yaml");
+-        let raw = match base {
+-            Some((source, overlay)) => {
++        let raw = match (base, reload) {
++            (_, Some(bytes)) => concord_config::parse_raw(&bytes)?,
++            (Some((source, overlay)), None) => {
+                 let source = std::fs::read(&source).map_err(|err| ApplyError::Open {
+                     path: source,
+                     source: err,
+@@ -465,7 +467,7 @@ pub(crate) async fn load_profile(
+                 drop(text);
+                 raw
+             }
+-            None => {
++            (None, None) => {
+                 let bytes = std::fs::read(&path).map_err(|err| ApplyError::Open {
+                     path: path.display().to_string(),
+                     source: err,
+@@ -740,6 +742,7 @@ async fn build_outbounds(
          let events = shared.events.clone();
          let opts = opts.clone();
          let (tcp_concurrent, ipv6) = (profile.general.tcp_concurrent, profile.general.ipv6);
@@ -636,7 +1007,7 @@ index ba4f901..598ff57 100644
          Arc::new(move |nodes: Arc<dyn NodeDialer>| DialEnv {
              sockets: sockets.clone(),
              resolver: resolver.clone(),
-@@ -747,6 +748,7 @@ async fn build_outbounds(
+@@ -747,6 +750,7 @@ async fn build_outbounds(
              events: events.clone(),
              sock_opts: opts.clone(),
              tcp_concurrent,
@@ -644,6 +1015,554 @@ index ba4f901..598ff57 100644
              ipv6,
          })
      };
+diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
+index fa506df..b3e20f3 100644
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -22,7 +22,7 @@ use concord_platform::{HomeDir, Platform, mmap};
+ use concord_rules::geo::GeoStore;
+ use concord_tls::TrustStore;
+ use concord_tun::{Prefix, TunRunner};
+-use concord_tunnel::{ConnTable, LiveOptions, Tunnel, TunnelStatus};
++use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
+ use tokio::sync::Mutex as AsyncMutex;
+ use tokio_util::sync::{CancellationToken, DropGuard};
+ use tokio_util::task::TaskTracker;
+@@ -30,7 +30,6 @@ use tokio_util::task::TaskTracker;
+ use crate::apply::{self, Applied, Options, Shared, TunnelUpstream};
+ use crate::dns_server::DnsServer;
+ use crate::error::Failure;
+-use crate::fake_ip_store;
+ use crate::faults::Faults;
+ use crate::ntp::{self, NtpSettings};
+ use crate::ops;
+@@ -53,6 +52,7 @@ mod providers;
+ mod proxies;
+ mod reconcile;
+ mod resource_ops;
++mod setup;
+ #[cfg(test)]
+ mod tests;
+ mod tun;
+@@ -79,7 +79,7 @@ pub struct SetupRequest {
+ }
+ 
+ pub struct TunPatch {
+-    pub enable: bool,
++    pub enable: Option<bool>,
+     pub device: Option<String>,
+     pub auto_route: Option<bool>,
+ }
+@@ -117,7 +117,7 @@ pub struct Engine {
+     table: Arc<ConnTable>,
+     listeners: Listeners,
+     /// `configMu`: one apply or update at a time, with what is in force.
+-    state: AsyncMutex<Option<Applied>>,
++    state: Arc<AsyncMutex<Option<Applied>>>,
+     /// Taken after `state`, never the other way round.
+     tun: AsyncMutex<Option<TunRunner>>,
+     tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
+@@ -218,7 +218,7 @@ impl Engine {
+             shared,
+             table: table.clone(),
+             listeners: Listeners::native(),
+-            state: AsyncMutex::new(None),
++            state: Arc::new(AsyncMutex::new(None)),
+             tun: AsyncMutex::new(None),
+             tun_config: StdMutex::new(None),
+             dns_server: AsyncMutex::new(None),
+@@ -350,143 +350,6 @@ impl Engine {
+         Ok(())
+     }
+ 
+-    pub async fn setup(self: &Arc<Self>, request: SetupRequest) -> Result<(), Failure> {
+-        self.setup_as(Origin::Host, request).await
+-    }
+-
+-    pub async fn setup_as(
+-        self: &Arc<Self>,
+-        origin: Origin,
+-        request: SetupRequest,
+-    ) -> Result<(), Failure> {
+-        if !self.is_initialized() {
+-            return Err(Failure::core(NOT_INITIALIZED));
+-        }
+-        let mut state = self.state.lock().await;
+-        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
+-        self.apply_options(&request.options);
+-        self.ensure_bootstrap(&home).await?;
+-
+-        let selections = Arc::new(SelectionStore::new());
+-        selections.replace_all(request.selected);
+-        let built = match apply::load_profile(&self.shared, &home, request.base).await {
+-            Ok(profile) => apply::build(&self.shared, &home, profile, selections.clone()).await,
+-            Err(err) => Err(err),
+-        };
+-        let (built, rejected) = self.built_or_default(&home, built, &selections).await?;
+-        let apply::Built {
+-            runtime,
+-            mut applied,
+-            outbounds,
+-            rule_providers,
+-            deferred_geo,
+-            mut warnings,
+-            mitm,
+-            modules,
+-            trust,
+-            globals,
+-        } = built;
+-        applied.fell_back = rejected.is_some();
+-        if !self.profile_controller.load(Ordering::Relaxed) {
+-            host_owns_controller(&mut applied.general, &mut warnings);
+-        }
+-
+-        if let Some(old) = state.take() {
+-            old.stop.cancel();
+-        }
+-        globals.put_in_force(&self.shared);
+-        self.warnings.store(Arc::new(warnings));
+-        self.shared.tunnel.set_live(LiveOptions {
+-            mode: applied.general.mode,
+-            find_process_mode: applied.general.find_process_mode,
+-            ..LiveOptions::default()
+-        });
+-        let resolver = runtime.dns.clone();
+-        let system_dns = lock(&self.system_dns).clone();
+-        if let Some(servers) = system_dns {
+-            resolver.set_system_servers(servers);
+-        }
+-        {
+-            let mut seq = self.intent.lock().await;
+-            self.shared.tunnel.install(runtime);
+-            self.publish_change(&mut seq, origin, Change::Applied);
+-        }
+-        self.shared.tunnel.set_status(TunnelStatus::Running);
+-        self.mitm
+-            .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
+-        if applied.store_fake_ip {
+-            fake_ip_store::start(
+-                self.shared.fake_ip_store.clone(),
+-                &self.own,
+-                home.clone(),
+-                resolver,
+-                applied.stop.clone(),
+-            );
+-        }
+-        self.sync_dns_server(&applied).await;
+-        self.start_ntp(&applied, &outbounds);
+-        let answered = lock(&self.answered).clone();
+-        outbounds.start_background(applied.stop.clone(), answered.clone());
+-        self.own.spawn_to_end(report_revoked(
+-            selections,
+-            self.intent.clone(),
+-            self.shared.events.clone(),
+-            applied.stop.clone(),
+-        ));
+-        self.shared.geo.fetch_deferred(
+-            &deferred_geo,
+-            self.shared.fetcher.clone(),
+-            &applied.stop,
+-            &answered,
+-            &self.tasks,
+-        );
+-        rule_providers.start(applied.stop.clone(), answered, &self.tasks);
+-        self.shared.rule_providers.store(Some(rule_providers));
+-        self.reconcile_listeners(&applied).await;
+-        self.route.reset(self.is_running());
+-        self.shared.geo.sync_auto(
+-            applied.general.geo_auto_update,
+-            applied.general.geo_update_interval,
+-            self.shared.fetcher.clone(),
+-            &self.tasks,
+-        );
+-        *state = Some(applied);
+-        drop(state);
+-        self.own
+-            .spawn_blocking(concord_platform::release_free_memory);
+-        match rejected {
+-            Some(message) => Err(Failure::ConfigRejected(message)),
+-            None => Ok(()),
+-        }
+-    }
+-
+-    async fn built_or_default(
+-        &self,
+-        home: &Arc<HomeDir>,
+-        built: Result<apply::Built, apply::ApplyError>,
+-        selections: &Arc<SelectionStore>,
+-    ) -> Result<(apply::Built, Option<String>), Failure> {
+-        match built {
+-            Ok(built) => Ok((built, None)),
+-            Err(err) => {
+-                tracing::error!(
+-                    "config apply failed, falling back to the built-in default - no proxies will be available: {err}"
+-                );
+-                match apply::build(
+-                    &self.shared,
+-                    home,
+-                    Profile::rejected_empty(),
+-                    selections.clone(),
+-                )
+-                .await
+-                {
+-                    Ok(built) => Ok((built, Some(err.to_string()))),
+-                    Err(_) => Err(Failure::core(err.to_string())),
+-                }
+-            }
+-        }
+-    }
+-
+     fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
+         let ntp = &applied.ntp;
+         if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
+@@ -528,9 +391,6 @@ impl Engine {
+         let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
+         let engine = self.clone();
+         let update = async move {
+-            if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
+-                return;
+-            }
+             tracing::info!("[DNS] updateDns {value}");
+             let servers: Vec<SocketAddr> = value
+                 .split(',')
+@@ -543,12 +403,12 @@ impl Engine {
+                     parsed
+                 })
+                 .collect();
+-            {
+-                let mut held = lock(&engine.system_dns);
+-                *held = Some(servers.clone());
+-            }
+-            if let Some(runtime) = engine.runtime() {
+-                runtime.dns.set_system_servers(servers);
++            let mut held = lock(&engine.system_dns);
++            if engine.dns_update_seq.load(Ordering::SeqCst) == seq {
++                if let Some(runtime) = engine.runtime() {
++                    runtime.dns.set_system_servers(servers.clone());
++                }
++                *held = Some(servers);
+             }
+         };
+         self.own.spawn_to_end(update);
+diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
+new file mode 100644
+index 0000000..4ef528a
+--- /dev/null
++++ b/crates/engine/src/engine/setup.rs
+@@ -0,0 +1,220 @@
++use std::collections::BTreeMap;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++
++use concord_common::sync::lock;
++use concord_common::{Change, CoreOptions, Origin};
++use concord_config::Profile;
++use concord_group::SelectionStore;
++use concord_platform::HomeDir;
++use concord_tunnel::{LiveOptions, TunnelStatus};
++
++use super::{Engine, NOT_INITIALIZED, SetupRequest, host_owns_controller, report_revoked};
++use crate::apply::{self, Applied};
++use crate::error::Failure;
++use crate::fake_ip_store;
++
++impl Engine {
++    pub async fn setup(self: &Arc<Self>, request: SetupRequest) -> Result<(), Failure> {
++        self.setup_as(Origin::Host, request).await
++    }
++
++    pub async fn setup_as(
++        self: &Arc<Self>,
++        origin: Origin,
++        request: SetupRequest,
++    ) -> Result<(), Failure> {
++        self.prepare_setup(origin, request, None).await
++    }
++
++    pub async fn reload_as(
++        self: &Arc<Self>,
++        origin: Origin,
++        bytes: Vec<u8>,
++        selected: BTreeMap<String, String>,
++    ) -> Result<(), Failure> {
++        self.prepare_setup(
++            origin,
++            SetupRequest {
++                base: None,
++                selected,
++                options: CoreOptions::default(),
++            },
++            Some(bytes.into()),
++        )
++        .await
++    }
++
++    async fn prepare_setup(
++        self: &Arc<Self>,
++        origin: Origin,
++        request: SetupRequest,
++        reload: Option<Arc<[u8]>>,
++    ) -> Result<(), Failure> {
++        if !self.is_initialized() {
++            return Err(Failure::core(NOT_INITIALIZED));
++        }
++        let state = self.state.clone().lock_owned().await;
++        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
++        if reload.is_none() {
++            self.apply_options(&request.options);
++        }
++        self.ensure_bootstrap(&home).await?;
++        let selections = Arc::new(SelectionStore::new());
++        selections.replace_all(request.selected);
++        let built =
++            match apply::load_profile(&self.shared, &home, request.base, reload.clone()).await {
++                Ok(profile) => apply::build(&self.shared, &home, profile, selections.clone()).await,
++                Err(err) => Err(err),
++            };
++        let outcome = if reload.is_some() {
++            (
++                built.map_err(|err| Failure::InvalidArguments(err.to_string()))?,
++                None,
++            )
++        } else {
++            self.built_or_default(&home, built, &selections).await?
++        };
++        // Once committing, a cancelled RPC may stop waiting but must not strand a partly
++        // installed runtime or listener set.
++        let engine = self.clone();
++        let (finished, result) = tokio::sync::oneshot::channel();
++        self.own.spawn_to_end(async move {
++            let result = async {
++                if let Some(bytes) = reload {
++                    home.write_atomic(home.join("config.yaml"), &bytes)?;
++                }
++                engine
++                    .finish_setup(origin, state, home, selections, outcome)
++                    .await
++            }
++            .await;
++            let _ = finished.send(result);
++        });
++        result
++            .await
++            .map_err(|_| Failure::core("configuration commit stopped"))?
++    }
++
++    async fn finish_setup(
++        &self,
++        origin: Origin,
++        mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
++        home: Arc<HomeDir>,
++        selections: Arc<SelectionStore>,
++        (built, rejected): (apply::Built, Option<String>),
++    ) -> Result<(), Failure> {
++        let apply::Built {
++            runtime,
++            mut applied,
++            outbounds,
++            rule_providers,
++            deferred_geo,
++            mut warnings,
++            mitm,
++            modules,
++            trust,
++            globals,
++        } = built;
++        applied.fell_back = rejected.is_some();
++        if !self.profile_controller.load(Ordering::Relaxed) {
++            host_owns_controller(&mut applied.general, &mut warnings);
++        }
++
++        if let Some(old) = state.take() {
++            old.stop.cancel();
++        }
++        globals.put_in_force(&self.shared);
++        self.warnings.store(Arc::new(warnings));
++        self.shared.tunnel.set_live(LiveOptions {
++            mode: applied.general.mode,
++            find_process_mode: applied.general.find_process_mode,
++            ..LiveOptions::default()
++        });
++        let resolver = runtime.dns.clone();
++        {
++            let mut seq = self.intent.lock().await;
++            let system_dns = lock(&self.system_dns);
++            if let Some(servers) = system_dns.as_ref() {
++                resolver.set_system_servers(servers.clone());
++            }
++            self.shared.tunnel.install(runtime);
++            drop(system_dns);
++            self.publish_change(&mut seq, origin, Change::Applied);
++        }
++        self.shared.tunnel.set_status(TunnelStatus::Running);
++        self.mitm
++            .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
++        if applied.store_fake_ip {
++            fake_ip_store::start(
++                self.shared.fake_ip_store.clone(),
++                &self.own,
++                home.clone(),
++                resolver,
++                applied.stop.clone(),
++            );
++        }
++        self.sync_dns_server(&applied).await;
++        self.start_ntp(&applied, &outbounds);
++        let answered = lock(&self.answered).clone();
++        outbounds.start_background(applied.stop.clone(), answered.clone());
++        self.own.spawn_to_end(report_revoked(
++            selections,
++            self.intent.clone(),
++            self.shared.events.clone(),
++            applied.stop.clone(),
++        ));
++        self.shared.geo.fetch_deferred(
++            &deferred_geo,
++            self.shared.fetcher.clone(),
++            &applied.stop,
++            &answered,
++            &self.tasks,
++        );
++        rule_providers.start(applied.stop.clone(), answered, &self.tasks);
++        self.shared.rule_providers.store(Some(rule_providers));
++        self.reconcile_listeners(&applied).await;
++        self.route.reset(self.is_running());
++        self.shared.geo.sync_auto(
++            applied.general.geo_auto_update,
++            applied.general.geo_update_interval,
++            self.shared.fetcher.clone(),
++            &self.tasks,
++        );
++        *state = Some(applied);
++        drop(state);
++        self.own
++            .spawn_blocking(concord_platform::release_free_memory);
++        match rejected {
++            Some(message) => Err(Failure::ConfigRejected(message)),
++            None => Ok(()),
++        }
++    }
++
++    async fn built_or_default(
++        &self,
++        home: &Arc<HomeDir>,
++        built: Result<apply::Built, apply::ApplyError>,
++        selections: &Arc<SelectionStore>,
++    ) -> Result<(apply::Built, Option<String>), Failure> {
++        match built {
++            Ok(built) => Ok((built, None)),
++            Err(err) => {
++                tracing::error!(
++                    "config apply failed, falling back to the built-in default - no proxies will be available: {err}"
++                );
++                match apply::build(
++                    &self.shared,
++                    home,
++                    Profile::rejected_empty(),
++                    selections.clone(),
++                )
++                .await
++                {
++                    Ok(built) => Ok((built, Some(err.to_string()))),
++                    Err(_) => Err(Failure::core(err.to_string())),
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
+index fc724db..adc1fce 100644
+--- a/crates/engine/src/engine/tests.rs
++++ b/crates/engine/src/engine/tests.rs
+@@ -61,6 +61,47 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
+     engine.shutdown().await;
+ }
+ 
++#[tokio::test]
++async fn dropping_an_apply_caller_does_not_interrupt_runtime_commit() {
++    let home = tempfile::tempdir().unwrap();
++    let engine = Engine::new(EngineConfig {
++        sink: Arc::new(NoEvents),
++        android: false,
++        platform: Arc::new(NativePlatform::new()),
++    });
++    engine.init(home.path().to_str().unwrap(), 0).unwrap();
++    engine
++        .reload_as(Origin::Host, b"mode: rule\n".to_vec(), BTreeMap::new())
++        .await
++        .unwrap();
++    let previous = engine.runtime().unwrap();
++    let paused = engine.dns_server.lock().await;
++    let caller = tokio::spawn({
++        let engine = engine.clone();
++        async move {
++            engine
++                .reload_as(Origin::Host, b"mode: direct\n".to_vec(), BTreeMap::new())
++                .await
++        }
++    });
++    tokio::time::timeout(Duration::from_secs(5), async {
++        while Arc::ptr_eq(&previous, &engine.runtime().unwrap()) {
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await
++    .expect("ready runtime was never installed");
++    caller.abort();
++    assert!(caller.await.unwrap_err().is_cancelled());
++    drop(paused);
++    let configured = tokio::time::timeout(Duration::from_secs(5), engine.general())
++        .await
++        .unwrap()
++        .expect("applied metadata was stranded");
++    assert_eq!(configured.mode.as_str(), "direct");
++    engine.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn a_panicked_holder_of_the_answer_token_still_lets_first_loads_wait() {
+     let engine = Engine::new(EngineConfig {
+@@ -371,7 +412,7 @@ async fn a_profile_that_fails_to_build_leaves_geo_urls_user_agent_and_trust_in_f
+     )
+     .unwrap();
+     let home_dir = engine.home().unwrap();
+-    let profile = apply::load_profile(&engine.shared, &home_dir, None)
++    let profile = apply::load_profile(&engine.shared, &home_dir, None, None)
+         .await
+         .unwrap();
+     let built = apply::build(
+diff --git a/crates/engine/src/engine/tun.rs b/crates/engine/src/engine/tun.rs
+index f9f31cd..0fbadcc 100644
+--- a/crates/engine/src/engine/tun.rs
++++ b/crates/engine/src/engine/tun.rs
+@@ -79,11 +79,11 @@ impl Engine {
+         fd: OwnedFd,
+         tun: InheritedTun,
+     ) -> Result<(), TunStartError> {
++        let (options, congestion) = vpn_options(&tun)?;
+         self.shared.sockets.protect_held().await;
+         {
+             let mut slot = self.tun.lock().await;
+             self.close_tun(&mut slot).await;
+-            let (options, congestion) = vpn_options(&tun)?;
+             let runner = start_runner(
+                 &self.shared.tunnel,
+                 &self.shared.sockets,
+diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
+index 953888e..e0fe391 100644
+--- a/crates/engine/src/engine/update.rs
++++ b/crates/engine/src/engine/update.rs
+@@ -78,7 +78,9 @@ impl Engine {
+                 .set_dial_flags(general.tcp_concurrent, general.ipv6);
+         }
+         if let Some(patch) = request.tun {
+-            applied.tun.enable = patch.enable;
++            if let Some(enable) = patch.enable {
++                applied.tun.enable = enable;
++            }
+             if let Some(auto_route) = patch.auto_route {
+                 applied.tun.auto_route = auto_route;
+             }
 diff --git a/crates/engine/src/engine/views.rs b/crates/engine/src/engine/views.rs
 index 4de5520..622ecd0 100644
 --- a/crates/engine/src/engine/views.rs
@@ -870,6 +1789,28 @@ index 5e69820..3ffef4b 100644
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
                  }
+diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
+index 87da8be..8d76ee7 100644
+--- a/crates/engine/src/tun.rs
++++ b/crates/engine/src/tun.rs
+@@ -321,7 +321,7 @@ impl Engine {
+     pub async fn start_named_tun(&self, device: Option<String>) -> Result<(), TunStartError> {
+         self.update(UpdateRequest {
+             tun: Some(TunPatch {
+-                enable: true,
++                enable: Some(true),
+                 device,
+                 auto_route: None,
+             }),
+@@ -339,7 +339,7 @@ impl Engine {
+     pub async fn disable_tun(&self) -> Result<(), Failure> {
+         self.update(UpdateRequest {
+             tun: Some(TunPatch {
+-                enable: false,
++                enable: Some(false),
+                 device: None,
+                 auto_route: None,
+             }),
 diff --git a/crates/engine/src/views.rs b/crates/engine/src/views.rs
 index 0f29ac2..0023de5 100644
 --- a/crates/engine/src/views.rs
@@ -911,6 +1852,19 @@ index d02bbde..0bda7b7 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
+diff --git a/crates/engine/tests/state_changes.rs b/crates/engine/tests/state_changes.rs
+index a3ff4c6..dd9cc91 100644
+--- a/crates/engine/tests/state_changes.rs
++++ b/crates/engine/tests/state_changes.rs
+@@ -326,7 +326,7 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
+     rig.taken();
+     let mut request = mode("rule");
+     request.tun = Some(TunPatch {
+-        enable: false,
++        enable: Some(false),
+         device: Some("utun-k".into()),
+         auto_route: Some(false),
+     });
 diff --git a/crates/group/src/tests/mod.rs b/crates/group/src/tests/mod.rs
 index 4644074..b80b39d 100644
 --- a/crates/group/src/tests/mod.rs
@@ -983,6 +1937,154 @@ index 8ceb68d..d994e48 100644
          ipv6,
      }
  }
+diff --git a/crates/proto/src/types/config.rs b/crates/proto/src/types/config.rs
+index 9e7e4f7..02ca66d 100644
+--- a/crates/proto/src/types/config.rs
++++ b/crates/proto/src/types/config.rs
+@@ -154,7 +154,8 @@ dto! {
+     }
+ 
+     pub struct TunPatch {
+-        pub enable: bool,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub enable: Option<bool>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         pub device: Option<String>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+diff --git a/crates/proxy/src/dgram/stream.rs b/crates/proxy/src/dgram/stream.rs
+index 3c89f6a..54afae0 100644
+--- a/crates/proxy/src/dgram/stream.rs
++++ b/crates/proxy/src/dgram/stream.rs
+@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker, ready};
+ 
+ use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks};
+ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
++use tokio_util::sync::CancellationToken;
+ 
+ use super::{Decoded, Decoder, Encoder};
+ use crate::util::lock;
+@@ -47,10 +48,12 @@ pub(crate) struct StreamSession<E, D> {
+     remote: Address,
+     headroom: usize,
+     closed: AtomicBool,
++    stop: CancellationToken,
+ }
+ 
+ /// Queued frames past this make a send wait for the writer.
+ const MAX_QUEUED: usize = 64 * 1024;
++const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+ 
+ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
+     pub(crate) fn new(
+@@ -70,7 +73,18 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
+             sender: None,
+             writer: None,
+         }));
+-        tasks.spawn(write_out(outbox.clone(), write));
++        let stop = CancellationToken::new();
++        let closing = stop.clone();
++        let writing = write_out(outbox.clone(), write);
++        tasks.spawn(async move {
++            tokio::pin!(writing);
++            tokio::select! {
++                () = &mut writing => {}
++                () = closing.cancelled() => {
++                    let _ = tokio::time::timeout(CLOSE_DRAIN, writing).await;
++                }
++            }
++        });
+         StreamSession {
+             headroom,
+             outbox,
+@@ -83,20 +97,32 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
+             }),
+             remote,
+             closed: AtomicBool::new(false),
++            stop,
+         }
+     }
+ }
+ 
+-impl<E, D> Drop for StreamSession<E, D> {
+-    fn drop(&mut self) {
+-        let writer = {
++impl<E, D> StreamSession<E, D> {
++    fn end_writes(&self) {
++        self.closed.store(true, Ordering::Relaxed);
++        let (writer, sender) = {
+             let mut outbox = lock(&self.outbox);
+             outbox.closed = true;
+-            outbox.writer.take()
++            (outbox.writer.take(), outbox.sender.take())
+         };
+         if let Some(writer) = writer {
+             writer.wake();
+         }
++        if let Some(sender) = sender {
++            sender.wake();
++        }
++        self.stop.cancel();
++    }
++}
++
++impl<E, D> Drop for StreamSession<E, D> {
++    fn drop(&mut self) {
++        self.end_writes();
+     }
+ }
+ 
+@@ -239,15 +265,7 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
+     }
+ 
+     fn close(&self) {
+-        self.closed.store(true, Ordering::Relaxed);
+-        let writer = {
+-            let mut outbox = lock(&self.outbox);
+-            outbox.closed = true;
+-            outbox.writer.take()
+-        };
+-        if let Some(writer) = writer {
+-            writer.wake();
+-        }
++        self.end_writes();
+     }
+ }
+ 
+@@ -388,6 +406,34 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn a_closed_session_releases_a_carrier_that_never_drains() {
++        let (near, mut far) = duplex(16);
++        let session = StreamSession::new(
++            Box::new(near),
++            LenPrefix,
++            LenPrefix,
++            remote(),
++            &Default::default(),
++        );
++        let mut packet = PacketBuf::with_headroom(2);
++        packet.extend_from_slice(&[0; 64]);
++        send_packet(&session, &mut packet, &remote()).await.unwrap();
++        tokio::task::yield_now().await;
++        session.close();
++        drop(session);
++        tokio::task::yield_now().await;
++        tokio::time::advance(CLOSE_DRAIN).await;
++        tokio::task::yield_now().await;
++        let mut received = Vec::new();
++        far.read_to_end(&mut received).await.unwrap();
++        assert_eq!(
++            received.len(),
++            16,
++            "the blocked writer kept draining after its deadline"
++        );
++    }
++
+     #[tokio::test]
+     async fn a_send_still_leaves_when_its_session_drops_right_after() {
+         let (near, mut far) = duplex(1024);
 diff --git a/crates/proxy/src/hysteria/mod.rs b/crates/proxy/src/hysteria/mod.rs
 index 3430d47..f40ee2c 100644
 --- a/crates/proxy/src/hysteria/mod.rs
@@ -3336,6 +4438,27 @@ index c4953cf..e06460f 100644
 +        None => Outcome::NextAt(end),
 +    }
 +}
+diff --git a/crates/transport/src/gost_plugin.rs b/crates/transport/src/gost_plugin.rs
+index 9acd2eb..767bdc0 100644
+--- a/crates/transport/src/gost_plugin.rs
++++ b/crates/transport/src/gost_plugin.rs
+@@ -55,7 +55,15 @@ mod tests {
+             let head = String::from_utf8(head).unwrap();
+             assert!(head.starts_with("GET /gost?x=1 HTTP/1.1\r\nHost: edge.example\r\n"));
+             assert!(head.contains("X-Test: value\r\n"));
+-            far.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
++            let key = head
++                .lines()
++                .find_map(|line| line.strip_prefix("Sec-Websocket-Key: "))
++                .unwrap();
++            let accept = ws::accept_key(key);
++            let response = format!(
++                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
++            );
++            far.write_all(response.as_bytes()).await.unwrap();
+             let mut far = WsStream::new(far, false);
+             let mut wire = vec![0; if mux { 21 } else { 5 }];
+             far.read_exact(&mut wire).await.unwrap();
 diff --git a/crates/transport/src/h2io.rs b/crates/transport/src/h2io.rs
 index 3869b31..0ec406b 100644
 --- a/crates/transport/src/h2io.rs
@@ -3503,6 +4626,299 @@ index 6bd694a..b9ea671 100644
          Poll::Ready(Ok(data.len()))
      }
  
+diff --git a/crates/transport/src/server.rs b/crates/transport/src/server.rs
+index d97e399..18c5102 100644
+--- a/crates/transport/src/server.rs
++++ b/crates/transport/src/server.rs
+@@ -6,9 +6,8 @@ use std::io;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use aws_lc_rs::digest;
+ use base64::Engine;
+-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+ use bytes::Bytes;
+ use concord_common::{BoxStream, PeekedStream, Tasks};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+@@ -21,7 +20,6 @@ use crate::http1::HeadReader;
+ use crate::ws::WsStream;
+ 
+ const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+-const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+ const SETTINGS_FRAME: u8 = 0x4;
+ 
+ /// Go's `firstSettingsTimeout` (`net/http/internal/http2/server.go:59`): how long the
+@@ -186,7 +184,10 @@ async fn upgrade(mut stream: BoxStream, pattern: &str) -> io::Result<BoxStream>
+         "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n",
+     );
+     if let Some(key) = key {
+-        response.push_str(&format!("Sec-Websocket-Accept: {}\r\n", accept_key(key)));
++        response.push_str(&format!(
++            "Sec-Websocket-Accept: {}\r\n",
++            crate::ws::accept_key(key)
++        ));
+     }
+     response.push_str("\r\n");
+     stream.write_all(response.as_bytes()).await?;
+@@ -213,13 +214,6 @@ async fn upgrade(mut stream: BoxStream, pattern: &str) -> io::Result<BoxStream>
+     })
+ }
+ 
+-fn accept_key(key: &str) -> String {
+-    let mut context = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+-    context.update(key.as_bytes());
+-    context.update(WS_GUID);
+-    STANDARD.encode(context.finish().as_ref())
+-}
+-
+ fn decode_early_data(value: &str) -> Option<Vec<u8>> {
+     let url_safe: String = value
+         .chars()
+@@ -333,7 +327,7 @@ mod tests {
+     #[test]
+     fn the_accept_key_is_rfc_6455s() {
+         assert_eq!(
+-            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
++            crate::ws::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+         );
+     }
+diff --git a/crates/transport/src/ws/mod.rs b/crates/transport/src/ws/mod.rs
+index ba2a3ca..6a3ae4c 100644
+--- a/crates/transport/src/ws/mod.rs
++++ b/crates/transport/src/ws/mod.rs
+@@ -95,6 +95,7 @@ fn parse_query(query: &str) -> Vec<(String, String)> {
+ 
+ pub(crate) struct Request {
+     pub bytes: Vec<u8>,
++    accept: Option<String>,
+ }
+ 
+ fn build_request(opts: &WsOptions, host: &str, early: Option<&[u8]>) -> io::Result<Request> {
+@@ -152,10 +153,20 @@ fn build_request(opts: &WsOptions, host: &str, early: Option<&[u8]>) -> io::Resu
+         ],
+     );
+     bytes.extend_from_slice(b"\r\n");
+-    Ok(Request { bytes })
++    let accept = (!opts.v2ray_http_upgrade)
++        .then(|| headers.get("Sec-WebSocket-Key").map(accept_key))
++        .flatten();
++    Ok(Request { bytes, accept })
+ }
+ 
+-fn check_upgrade(head: &ResponseHead) -> io::Result<()> {
++pub(super) fn accept_key(key: &str) -> String {
++    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
++    context.update(key.as_bytes());
++    context.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
++    STANDARD.encode(context.finish().as_ref())
++}
++
++fn check_upgrade(head: &ResponseHead, accept: Option<&str>) -> io::Result<()> {
+     let token = |name: &str, want: &str| {
+         head.header(name)
+             .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(want)))
+@@ -166,6 +177,11 @@ fn check_upgrade(head: &ResponseHead) -> io::Result<()> {
+             head.status, head.reason
+         )));
+     }
++    if let Some(accept) = accept
++        && head.header("Sec-WebSocket-Accept") != Some(accept)
++    {
++        return Err(io::Error::other("invalid Sec-WebSocket-Accept"));
++    }
+     Ok(())
+ }
+ 
+@@ -188,7 +204,7 @@ pub(crate) async fn connect(
+     }
+     let mut reader = HeadReader::default();
+     let head = reader.read_head(&mut io).await?;
+-    check_upgrade(&ResponseHead::parse(&head)?)?;
++    check_upgrade(&ResponseHead::parse(&head)?, request.accept.as_deref())?;
+     let rest = reader.into_rest();
+     if opts.v2ray_http_upgrade {
+         return Ok(Box::new(concord_common::PeekedStream::new(rest, io)));
+@@ -218,7 +234,7 @@ impl ReadLayer for UpgradeHead {
+                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                 Poll::Pending => return Poll::Pending,
+             };
+-            check_upgrade(&ResponseHead::parse(&head)?)?;
++            check_upgrade(&ResponseHead::parse(&head)?, None)?;
+             self.rest = self
+                 .head
+                 .take()
+diff --git a/crates/transport/src/ws/tests.rs b/crates/transport/src/ws/tests.rs
+index 44237a3..374ba60 100644
+--- a/crates/transport/src/ws/tests.rs
++++ b/crates/transport/src/ws/tests.rs
+@@ -8,8 +8,19 @@ async fn read_request(server: &mut DuplexStream) -> (String, Vec<u8>) {
+     (String::from_utf8(head).unwrap(), reader.into_rest())
+ }
+ 
+-const SWITCH: &[u8] =
+-    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\n";
++fn switch(request: &str) -> Vec<u8> {
++    let mut out = String::from(
++        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
++    );
++    if let Some(key) = request
++        .lines()
++        .find_map(|line| line.strip_prefix("Sec-Websocket-Key: "))
++    {
++        out.push_str(&format!("Sec-WebSocket-Accept: {}\r\n", accept_key(key)));
++    }
++    out.push_str("\r\n");
++    out.into_bytes()
++}
+ 
+ fn opts(path: &str) -> WsOptions {
+     WsOptions {
+@@ -30,7 +41,7 @@ async fn request_bytes_follow_net_http_ordering() {
+         apply(Box::new(client), &o, "example.com", &Default::default()).await
+     });
+     let (head, _) = read_request(&mut server).await;
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     task.await.unwrap().unwrap();
+ 
+     let lines: Vec<&str> = head.split("\r\n").collect();
+@@ -55,7 +66,7 @@ async fn default_user_agent_and_host_override() {
+         apply(Box::new(client), &o, "198.51.100.7", &Default::default()).await
+     });
+     let (head, _) = read_request(&mut server).await;
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     task.await.unwrap().unwrap();
+     assert!(head.starts_with(
+         "GET / HTTP/1.1\r\nHost: front.example.net\r\nUser-Agent: Go-http-client/1.1\r\n"
+@@ -94,6 +105,21 @@ async fn missing_upgrade_headers_are_an_error() {
+     assert!(task.await.unwrap().is_err());
+ }
+ 
++#[tokio::test]
++async fn an_unrelated_accept_does_not_complete_the_websocket_handshake() {
++    let (client, mut server) = duplex(8192);
++    let task =
++        tokio::spawn(
++            async move { apply(Box::new(client), &opts("/"), "h", &Default::default()).await },
++        );
++    read_request(&mut server).await;
++    server
++        .write_all(&switch("Sec-Websocket-Key: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
++        .await
++        .unwrap();
++    assert!(task.await.unwrap().is_err());
++}
++
+ #[tokio::test]
+ async fn frames_round_trip_and_masking_is_set_on_client_frames() {
+     let (client, mut server) = duplex(1 << 20);
+@@ -102,9 +128,9 @@ async fn frames_round_trip_and_masking_is_set_on_client_frames() {
+             .await
+             .unwrap()
+     });
+-    let (_, rest) = read_request(&mut server).await;
++    let (head, rest) = read_request(&mut server).await;
+     assert!(rest.is_empty());
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     let mut client = task.await.unwrap();
+ 
+     client.write_all(b"ping").await.unwrap();
+@@ -159,7 +185,7 @@ async fn early_data_rides_in_the_protocol_header_and_the_rest_follows_as_frames(
+         "{head}"
+     );
+     assert!(head.starts_with("GET /ws HTTP/1.1\r\n"));
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     let mut ws_server = WsStream::new(server, false);
+     let mut got = [0u8; 8];
+     ws_server.read_exact(&mut got).await.unwrap();
+@@ -182,7 +208,7 @@ async fn early_data_without_a_header_name_extends_the_path() {
+     });
+     let (head, _) = read_request(&mut server).await;
+     assert!(head.starts_with("GET /wsYWJjZA HTTP/1.1\r\n"), "{head}");
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     drop(writer.await.unwrap());
+ }
+ 
+@@ -201,7 +227,7 @@ async fn ed_query_turns_on_early_data_and_leaves_the_rest_of_the_query() {
+     let (head, _) = read_request(&mut server).await;
+     assert!(head.starts_with("GET /ws?a=b&z=1 HTTP/1.1\r\n"), "{head}");
+     assert!(head.contains("\r\nSec-Websocket-Protocol: aGVsbG8\r\n"));
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     drop(writer.await.unwrap());
+ }
+ 
+@@ -248,7 +274,7 @@ async fn v2ray_http_upgrade_is_unframed_and_carries_leftover_bytes() {
+     let (head, _) = read_request(&mut server).await;
+     assert!(!head.contains("Sec-Websocket-Key"));
+     assert!(!head.contains("Sec-Websocket-Version"));
+-    let mut reply = SWITCH.to_vec();
++    let mut reply = switch(&head);
+     reply.extend_from_slice(b"raw-in");
+     server.write_all(&reply).await.unwrap();
+     let mut got = [0u8; 7];
+@@ -268,7 +294,7 @@ async fn fast_open_writes_before_the_response_arrives() {
+         .unwrap();
+     c.write_all(b"early").await.unwrap();
+     c.flush().await.unwrap();
+-    let (_, rest) = read_request(&mut server).await;
++    let (head, rest) = read_request(&mut server).await;
+     let mut got = rest;
+     while got.len() < 5 {
+         let mut buf = [0u8; 5];
+@@ -276,7 +302,7 @@ async fn fast_open_writes_before_the_response_arrives() {
+         got.extend_from_slice(&buf[..n]);
+     }
+     assert_eq!(got, b"early");
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     server.write_all(b"late").await.unwrap();
+     let mut buf = [0u8; 4];
+     c.read_exact(&mut buf).await.unwrap();
+@@ -309,8 +335,8 @@ async fn server_close_frame_surfaces_as_eof() {
+             .await
+             .unwrap()
+     });
+-    read_request(&mut server).await;
+-    server.write_all(SWITCH).await.unwrap();
++    let (head, _) = read_request(&mut server).await;
++    server.write_all(&switch(&head)).await.unwrap();
+     let mut client = task.await.unwrap();
+     let mut close = Vec::new();
+     frame::encode_frame(&mut close, 0x8, &1000u16.to_be_bytes(), false);
+@@ -343,7 +369,7 @@ async fn lazy_halves_hand_over_after_the_first_write_and_shutdown_keeps_reading(
+         head.contains("Sec-Websocket-Protocol: aGVsbG8\r\n"),
+         "{head}"
+     );
+-    let mut reply = SWITCH.to_vec();
++    let mut reply = switch(&head);
+     frame::encode_frame(&mut reply, 0x2, b"down", false);
+     server.write_all(&reply).await.unwrap();
+     write.write_all(b" more").await.unwrap();
+@@ -411,7 +437,7 @@ async fn fast_open_halves_move_data_both_ways_and_shutdown_keeps_reading() {
+         read.read_to_end(&mut got).await.unwrap();
+         got
+     });
+-    let (_, mut sent) = read_request(&mut server).await;
++    let (head, mut sent) = read_request(&mut server).await;
+     while sent.len() < 5 {
+         let mut buf = [0u8; 5];
+         let n = server.read(&mut buf).await.unwrap();
+@@ -419,7 +445,7 @@ async fn fast_open_halves_move_data_both_ways_and_shutdown_keeps_reading() {
+     }
+     assert_eq!(sent, b"early");
+     writer.await.unwrap();
+-    server.write_all(SWITCH).await.unwrap();
++    server.write_all(&switch(&head)).await.unwrap();
+     server.write_all(b"late").await.unwrap();
+     server.shutdown().await.unwrap();
+     assert_eq!(reader.await.unwrap(), b"late");
 diff --git a/crates/transport/src/xhttp/mod.rs b/crates/transport/src/xhttp/mod.rs
 index da12dbe..f8f840d 100644
 --- a/crates/transport/src/xhttp/mod.rs
@@ -3957,6 +5373,419 @@ index f81c0f8..bb8a9e3 100644
 +        assert!(!Arc::ptr_eq(&uncached, table.reply_for(newcomer).as_ref()));
      }
  }
+diff --git a/crates/tunnel/src/udp/batch.rs b/crates/tunnel/src/udp/batch.rs
+index 423ac4a..5c50f51 100644
+--- a/crates/tunnel/src/udp/batch.rs
++++ b/crates/tunnel/src/udp/batch.rs
+@@ -113,13 +113,17 @@ impl Drop for BatchRound<'_> {
+ pub(super) fn take_round_flow(
+     src: SocketAddr,
+     conn: u64,
++    inbound: &Option<InboundKey>,
+     dst: &Address,
+ ) -> (Option<(FlowId, Arc<Flow>)>, RoundLease) {
+     BATCH
+         .try_with(|batch| {
+             let mut batch = batch.borrow_mut();
+             let flow = batch.flow.take_if(|(id, _)| {
+-                id.src == nat_src(src, conn) && id.conn == conn && id.dst == *dst
++                id.src == nat_src(src, conn)
++                    && id.conn == conn
++                    && id.inbound == *inbound
++                    && id.dst == *dst
+             });
+             let forgotten = batch.forgotten;
+             (flow, RoundLease { forgotten })
+diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
+index 1001835..6a4e7e0 100644
+--- a/crates/tunnel/src/udp/mod.rs
++++ b/crates/tunnel/src/udp/mod.rs
+@@ -15,8 +15,8 @@ use concord_common::addr::unmap;
+ use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
+ use concord_common::sync::{lock, read, write};
+ use concord_common::{
+-    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, Initiator, Outbound, PacketBuf,
+-    UdpFlow, UdpPayload, UdpReply,
++    Address, ConnEnd, ConnStep, DialCx, EndReason, FlowMeta, InboundInfo, InboundKind, Initiator,
++    Outbound, PacketBuf, UdpFlow, UdpPayload, UdpReply,
+ };
+ use concord_group::Touch;
+ use dashmap::DashMap;
+@@ -64,8 +64,16 @@ fn nat_src(src: SocketAddr, conn: u64) -> SocketAddr {
+     }
+ }
+ 
++type InboundKey = (InboundKind, Arc<str>, Option<SocketAddr>);
++
++fn inbound_key(inbound: &InboundInfo, conn: u64) -> Option<InboundKey> {
++    (conn == 0 && (!inbound.name.is_empty() || inbound.addr.is_some()))
++        .then(|| (inbound.kind, inbound.name.clone(), inbound.addr))
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ struct FlowId {
++    inbound: Option<InboundKey>,
+     src: SocketAddr,
+     conn: u64,
+     dst: Address,
+@@ -73,6 +81,7 @@ struct FlowId {
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+ struct SessionKey {
++    inbound: Option<InboundKey>,
+     src: SocketAddr,
+     conn: u64,
+     outbound: usize,
+@@ -220,6 +229,7 @@ mod tests {
+         tunnel.set_status(crate::runtime::TunnelStatus::Running);
+         let session = session(&inner, batching(), Arc::default(), 1);
+         let id = FlowId {
++            inbound: None,
+             src: nat_src(source(), 7),
+             conn: 7,
+             dst: target(),
+@@ -254,6 +264,42 @@ mod tests {
+         assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
+     }
+ 
++    #[tokio::test]
++    async fn an_address_keyed_flow_cannot_transfer_between_listeners() {
++        let (tunnel, inner) = inner();
++        tunnel.set_status(crate::runtime::TunnelStatus::Running);
++        let mut first = InboundInfo::new(InboundKind::Socks5);
++        first.name = Arc::from("first");
++        let mut second = first.clone();
++        second.name = Arc::from("second");
++        let original = Arc::new(Client::default());
++        let session = session(&inner, batching(), original.clone(), 1);
++        let original: Arc<dyn UdpReply> = original;
++        inner.nat.flows.insert(
++            FlowId {
++                inbound: inbound_key(&first, 0),
++                src: source(),
++                conn: 0,
++                dst: target(),
++            },
++            ready_flow(&session),
++        );
++        let wrong: Arc<dyn UdpReply> = Arc::new(Client::default());
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &second,
++                src: source(),
++                conn: 0,
++                dst: target(),
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"second"),
++            &wrong,
++        );
++        assert!(Arc::ptr_eq(&**session.reply.load(), &original));
++    }
++
+     #[derive(Default)]
+     struct Wire {
+         send_error: Option<io::ErrorKind>,
+@@ -508,6 +554,7 @@ mod tests {
+             0,
+         ));
+         let key = SessionKey {
++            inbound: None,
+             src: source(),
+             conn: 0,
+             outbound,
+@@ -535,6 +582,7 @@ mod tests {
+             .slots
+             .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
+         let id = FlowId {
++            inbound: None,
+             src: source(),
+             conn: 0,
+             dst: target(),
+@@ -562,6 +610,7 @@ mod tests {
+         let flows: Vec<_> = (1..=3)
+             .map(|port| {
+                 let id = FlowId {
++                    inbound: None,
+                     src: SocketAddr::from(([10, 0, 0, 2], port)),
+                     conn: 0,
+                     dst: target(),
+@@ -733,6 +782,7 @@ mod tests {
+         let session = session(&inner, wire, client.clone(), 1);
+         inner.nat.clock.store(42, Ordering::Relaxed);
+         let id = FlowId {
++            inbound: None,
+             src: source(),
+             conn: 0,
+             dst: target(),
+@@ -1103,44 +1153,45 @@ mod tests {
+         let (_tunnel, inner) = inner();
+         let session = session(&inner, batching(), Arc::default(), 1);
+         let id = FlowId {
++            inbound: None,
+             src: source(),
+             conn: 0,
+             dst: target(),
+         };
+         let other = Address::Socket("9.9.9.9:53".parse().unwrap());
+ 
+-        let (none, lease) = take_round_flow(source(), 0, &target());
++        let (none, lease) = take_round_flow(source(), 0, &None, &target());
+         assert!(none.is_none());
+         lease.keep(id.clone(), ready_flow(&session));
+         assert!(
+-            take_round_flow(source(), 0, &target()).0.is_none(),
++            take_round_flow(source(), 0, &None, &target()).0.is_none(),
+             "outside a round"
+         );
+ 
+         let round = BatchRound::begin(&inner);
+-        let (_, lease) = take_round_flow(source(), 0, &target());
++        let (_, lease) = take_round_flow(source(), 0, &None, &target());
+         lease.keep(id.clone(), ready_flow(&session));
+-        assert!(take_round_flow(source(), 0, &other).0.is_none());
+-        let (kept, lease) = take_round_flow(source(), 0, &target());
++        assert!(take_round_flow(source(), 0, &None, &other).0.is_none());
++        let (kept, lease) = take_round_flow(source(), 0, &None, &target());
+         let (kept_id, flow) = kept.expect("the round's flow");
+         assert_eq!(kept_id, id);
+         lease.keep(kept_id, flow);
+ 
+-        let (taken, stale) = take_round_flow(source(), 0, &target());
++        let (taken, stale) = take_round_flow(source(), 0, &None, &target());
+         let (taken_id, flow) = taken.unwrap();
+         forget_round_flow();
+         stale.keep(taken_id, flow);
+         assert!(
+-            take_round_flow(source(), 0, &target()).0.is_none(),
++            take_round_flow(source(), 0, &None, &target()).0.is_none(),
+             "a flow forgotten while it was out does not come back"
+         );
+ 
+-        let (_, lease) = take_round_flow(source(), 0, &target());
++        let (_, lease) = take_round_flow(source(), 0, &None, &target());
+         lease.keep(id, ready_flow(&session));
+         drop(round);
+         let _round = BatchRound::begin(&inner);
+         assert!(
+-            take_round_flow(source(), 0, &target()).0.is_none(),
++            take_round_flow(source(), 0, &None, &target()).0.is_none(),
+             "a new round starts empty"
+         );
+     }
+@@ -1155,17 +1206,18 @@ mod tests {
+         });
+         let session = session(&inner, wire, Arc::default(), 1);
+         let id = FlowId {
++            inbound: None,
+             src: source(),
+             conn: 0,
+             dst: target(),
+         };
+ 
+         let _round = BatchRound::begin(&inner);
+-        let (_, lease) = take_round_flow(source(), 0, &target());
++        let (_, lease) = take_round_flow(source(), 0, &None, &target());
+         lease.keep(id, ready_flow(&session));
+         retire(&inner, &session);
+ 
+-        assert!(take_round_flow(source(), 0, &target()).0.is_none());
++        assert!(take_round_flow(source(), 0, &None, &target()).0.is_none());
+     }
+ 
+     fn adopted(payloads: &[Vec<u8>]) -> (Tunnel, Arc<Inner>, Arc<Session>, Arc<dyn ReplySource>) {
+diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
+index f155c6e..56fb4a3 100644
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -93,29 +93,27 @@ pub(crate) fn handle(
+     if !inner.handles(flow.inbound.kind) {
+         return;
+     }
+-    let (cached, lease) = take_round_flow(flow.src, flow.conn, &flow.dst);
+-    let known = cached.or_else(|| {
+-        let id = FlowId {
+-            src: nat_src(flow.src, flow.conn),
+-            conn: flow.conn,
+-            dst: flow.dst.clone(),
+-        };
+-        let known = inner.nat.flows.get(&id).map(|known| known.clone());
+-        known.map(|known| (id, known))
+-    });
+-    if let Some((id, known)) = known {
++    let inbound = inbound_key(flow.inbound, flow.conn);
++    let (cached, lease) = take_round_flow(flow.src, flow.conn, &inbound, &flow.dst);
++    if let Some((id, known)) = cached {
+         deliver(inner, &known, payload, reply);
+         lease.keep(id, known);
+         return;
+     }
+-    let Some(runtime) = inner.runtime_for(flow.inbound.kind) else {
+-        return;
+-    };
+     let id = FlowId {
++        inbound,
+         src: nat_src(flow.src, flow.conn),
+         conn: flow.conn,
+         dst: flow.dst.clone(),
+     };
++    if let Some(known) = inner.nat.flows.get(&id).map(|known| known.clone()) {
++        deliver(inner, &known, payload, reply);
++        lease.keep(id, known);
++        return;
++    }
++    let Some(runtime) = inner.runtime_for(flow.inbound.kind) else {
++        return;
++    };
+     start_flow(inner, runtime, id, flow.meta(), payload, reply.clone());
+ }
+ 
+diff --git a/crates/tunnel/src/udp/recv.rs b/crates/tunnel/src/udp/recv.rs
+index 45ee637..e6137a9 100644
+--- a/crates/tunnel/src/udp/recv.rs
++++ b/crates/tunnel/src/udp/recv.rs
+@@ -191,6 +191,7 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
+ /// name, so a session with one flow stands in for it.
+ pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) -> Option<Arc<Flow>> {
+     let id = FlowId {
++        inbound: session.key.inbound.clone(),
+         src: session.key.src,
+         conn: session.key.conn,
+         dst: from.clone(),
+@@ -198,12 +199,14 @@ pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) ->
+     if let Some(flow) = nat.flows.get(&id) {
+         return Some(flow.clone());
+     }
+-    let flows = lock(&session.flows);
+-    let mut only = flows.iter();
+-    match (only.next(), only.next()) {
+-        (Some(id), None) => nat.flows.get(id).map(|flow| flow.clone()),
+-        _ => None,
+-    }
++    let only = {
++        let flows = lock(&session.flows);
++        if flows.len() != 1 {
++            return None;
++        }
++        flows.iter().next().cloned()?
++    };
++    nat.flows.get(&only).map(|flow| flow.clone())
+ }
+ 
+ /// Hands the session's receiving to its reply writer when the session receives in batches and
+diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
+index 6343cc3..38ec8a7 100644
+--- a/crates/tunnel/src/udp/session.rs
++++ b/crates/tunnel/src/udp/session.rs
+@@ -18,6 +18,7 @@ pub(super) async fn session_for(
+         None
+     };
+     let key = SessionKey {
++        inbound: inbound_key(&state.meta.inbound, conn),
+         src: nat_src(state.meta.src, conn),
+         conn,
+         outbound: Arc::as_ptr(&decision.leaf).cast::<()>() as usize,
+@@ -30,16 +31,20 @@ pub(super) async fn session_for(
+         .entry(key.clone())
+         .or_insert_with(|| Arc::new(OnceCell::new()))
+         .clone();
+-    let _unfilled = Unfilled {
++    let unfilled = Unfilled {
+         slots: &inner.nat.slots,
+         key: &key,
+-        slot: &slot,
++        slot: Some(slot),
+     };
+-    slot.get_or_try_init(|| {
+-        new_session(inner, runtime, state, decision, reply, key.clone(), target)
+-    })
+-    .await
+-    .cloned()
++    unfilled
++        .slot
++        .as_ref()
++        .expect("slot in use")
++        .get_or_try_init(|| {
++            new_session(inner, runtime, state, decision, reply, key.clone(), target)
++        })
++        .await
++        .cloned()
+ }
+ 
+ /// Takes the slot back out when its session failed or its setup was dropped, so a later flow
+@@ -47,18 +52,55 @@ pub(super) async fn session_for(
+ struct Unfilled<'a> {
+     slots: &'a DashMap<SessionKey, Arc<OnceCell<Arc<Session>>>>,
+     key: &'a SessionKey,
+-    slot: &'a Arc<OnceCell<Arc<Session>>>,
++    slot: Option<Arc<OnceCell<Arc<Session>>>>,
+ }
+ 
+ impl Drop for Unfilled<'_> {
+     fn drop(&mut self) {
+-        if !self.slot.initialized() {
+-            self.slots
+-                .remove_if(self.key, |_, current| Arc::ptr_eq(current, self.slot));
++        let Some(slot) = self.slot.take() else { return };
++        if slot.initialized() {
++            return;
+         }
++        let registration = Arc::downgrade(&slot);
++        drop(slot);
++        self.slots.remove_if(self.key, |_, current| {
++            Arc::as_ptr(current) == registration.as_ptr()
++                && Arc::strong_count(current) == 1
++                && !current.initialized()
++        });
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn an_empty_slot_is_retained_until_the_last_waiter_leaves() {
++    let slots = DashMap::new();
++    let key = SessionKey {
++        inbound: None,
++        src: SocketAddr::from(([127, 0, 0, 1], 1)),
++        conn: 0,
++        outbound: 0,
++        v6: None,
++        dst: None,
++    };
++    let slot = Arc::new(OnceCell::new());
++    slots.insert(key.clone(), slot.clone());
++    let cancelled = Unfilled {
++        slots: &slots,
++        key: &key,
++        slot: Some(slot.clone()),
++    };
++    let waiting = Unfilled {
++        slots: &slots,
++        key: &key,
++        slot: Some(slot),
++    };
++    drop(cancelled);
++    assert!(slots.contains_key(&key));
++    drop(waiting);
++    assert!(!slots.contains_key(&key));
++}
++
+ pub(super) async fn new_session(
+     inner: &Arc<Inner>,
+     runtime: &Arc<Runtime>,
+diff --git a/crates/tunnel/src/udp/tests/alloc.rs b/crates/tunnel/src/udp/tests/alloc.rs
+index 2c35aaa..f28ef1b 100644
+--- a/crates/tunnel/src/udp/tests/alloc.rs
++++ b/crates/tunnel/src/udp/tests/alloc.rs
+@@ -202,6 +202,7 @@ fn established(
+     tunnel.set_status(TunnelStatus::Running);
+     let session = session_with(&inner, socket, reply, 1);
+     let id = FlowId {
++        inbound: None,
+         src: source(),
+         conn: 0,
+         dst: target(),
 diff --git a/docs/compatibility.md b/docs/compatibility.md
 index 9ab0a89..2fd0f50 100644
 --- a/docs/compatibility.md
@@ -4418,6 +6247,34 @@ index 23a16c8..c2bfeff 100644
  [[package]]
  name = "x25519-dalek"
  version = "2.0.1"
+diff --git a/schema/api.json b/schema/api.json
+index e4cac52..3df0150 100644
+--- a/schema/api.json
++++ b/schema/api.json
+@@ -1648,7 +1648,10 @@
+       "type": "object",
+       "properties": {
+         "enable": {
+-          "type": "boolean"
++          "type": [
++            "boolean",
++            "null"
++          ]
+         },
+         "device": {
+           "type": [
+@@ -1662,10 +1665,7 @@
+             "null"
+           ]
+         }
+-      },
+-      "required": [
+-        "enable"
+-      ]
++      }
+     },
+     "LogLevel": {
+       "type": "string",
 diff --git a/schema/config-schema.json b/schema/config-schema.json
 index 4ac2eae..b561778 100644
 --- a/schema/config-schema.json
