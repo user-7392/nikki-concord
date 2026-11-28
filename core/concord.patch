@@ -3592,7 +3592,7 @@ index 8a8193f..3e219d0 100644
                      ));
                  }
 diff --git a/crates/proxy/src/server/tuic.rs b/crates/proxy/src/server/tuic.rs
-index ac8f50b..56ca02d 100644
+index ac8f50b..60055e0 100644
 --- a/crates/proxy/src/server/tuic.rs
 +++ b/crates/proxy/src/server/tuic.rs
 @@ -402,7 +402,7 @@ impl Conn {
@@ -3604,6 +3604,40 @@ index ac8f50b..56ca02d 100644
                  self.cx.clone(),
              ));
          }
+@@ -551,6 +551,33 @@ mod tests {
+         assert_eq!(running.flows.opened(), []);
+     }
+ 
++    #[tokio::test]
++    async fn quic_udp_reports_a_stopped_writer_to_its_caller() {
++        let running = running();
++        let conn = running.connect(b"h3").await;
++        let tracker = tokio_util::task::TaskTracker::new();
++        let stop = tokio_util::sync::CancellationToken::new();
++        let tasks = concord_common::Tasks::current(tracker.clone(), stop.clone());
++        let sender = Sender::new(
++            7,
++            Relay {
++                version: Version::V5,
++                native: false,
++                max_packet: MAX_FRAG_V5,
++            },
++            &conn,
++            &tasks,
++        );
++        let dst = Address::new("127.0.0.1", 53);
++        sender.send(b"before stop", &dst).unwrap();
++
++        stop.cancel();
++        tracker.close();
++        tracker.wait().await;
++        let error = sender.send(b"after stop", &dst).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++    }
++
+     #[tokio::test]
+     async fn a_stopped_listener_frees_its_port_while_a_udp_reply_is_kept() {
+         let running = running();
 diff --git a/crates/proxy/src/server/vmess.rs b/crates/proxy/src/server/vmess.rs
 index 4ccf0d4..9de71c1 100644
 --- a/crates/proxy/src/server/vmess.rs
@@ -3892,6 +3926,23 @@ index af6a693..a8c9d81 100644
          obfs: ObfsSpec::None,
          hop: None,
          datagram_frame: u64::try_from(frame).ok(),
+diff --git a/crates/proxy/src/tuic/udp.rs b/crates/proxy/src/tuic/udp.rs
+index 17e96ca..c476ea9 100644
+--- a/crates/proxy/src/tuic/udp.rs
++++ b/crates/proxy/src/tuic/udp.rs
+@@ -149,8 +149,10 @@ impl Sender {
+                 data,
+             },
+         )?;
+-        let _ = queue.try_send(frame);
+-        Ok(())
++        match queue.try_send(frame) {
++            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
++            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
++        }
+     }
+ 
+     /// Drops what the writer task still holds.
 diff --git a/crates/proxy/tests/interop.rs b/crates/proxy/tests/interop.rs
 index f7df12d..be77363 100644
 --- a/crates/proxy/tests/interop.rs
