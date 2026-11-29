@@ -8,9 +8,14 @@ DOWNLOAD_PREFIX="${NIKKIC_UPDATE_DOWNLOAD_PREFIX:-https://github.com/${REPO}/rel
 ARCH_FILE="${NIKKIC_ARCH_FILE:-}"
 STATE_FILE="${NIKKIC_UPGRADE_STATE:-/tmp/nikkic-upgrade-state.json}"
 LOCK_DIR="${NIKKIC_UPGRADE_LOCK:-/tmp/nikkic-upgrade.lock}"
+LOCK_FILE="${LOCK_DIR}.flock"
 TMP_PARENT="${NIKKIC_UPGRADE_TMP:-/tmp}"
 OVERLAY_DIR="${NIKKIC_OVERLAY_DIR:-/overlay}"
 APK_WORLD="${NIKKIC_APK_WORLD:-/etc/apk/world}"
+APK_DB_LOCK="${NIKKIC_APK_DB_LOCK:-/lib/apk/db/lock}"
+APK_RECOVERY="${APK_WORLD}.nikkic-recovery"
+APK_FAILED_RECOVERY="${APK_RECOVERY}.failed"
+APK_COMPLETED_RECOVERY="${APK_RECOVERY}.completed"
 
 detect_pkg_mgr() {
     if [ -n "${NIKKIC_PKG_MGR:-}" ]; then
@@ -195,9 +200,9 @@ fetch_release_info() {
             if (rel.draft) continue;
             const tag = rel.tag_name || "";
             if (want_tag != "" && tag != want_tag) continue;
-            const release_ver = match(tag, /^v([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)-lgbm$/);
-            if (!release_ver) continue;
-            const ver = sprintf("%sl-r%s", release_ver[1], release_ver[2]);
+            const version = match(tag, /^v([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)-lgbm$/);
+            if (!version) continue;
+            const ver = sprintf("%sl-r%s", version[1], version[2]);
             const want_names = expected_assets(ver, arch, ext);
             let pkg_asset = null;
             let sum_asset = null;
@@ -211,6 +216,7 @@ fetch_release_info() {
             const pkg_url = pkg_asset.browser_download_url || "";
             const sum_url = sum_asset.browser_download_url || "";
             if (index(pkg_url, prefix) != 0 || index(sum_url, prefix) != 0) continue;
+            if (picked && cmp_ver(ver, picked.latest) <= 0) continue;
             picked = {
                 ok: true,
                 pkg_mgr,
@@ -227,7 +233,7 @@ fetch_release_info() {
                 checksum_url: sum_url,
                 html_url: rel.html_url || "",
             };
-            break;
+            if (want_tag != "") break;
         }
         if (!picked) {
             printf("%J\n", { ok: false, error: "No matching " + ext + " release asset found for " + arch, arch, current: cur });
@@ -249,14 +255,121 @@ check_space_kb() {
     [ "$avail_kb" -ge "$need_kb" ]
 }
 
+apk_world_constraints() {
+    awk '/^luci-app-nikki(c|-concord)([<>=~@]|$)/' "$APK_WORLD"
+}
+
+restore_apk_world_constraints() (
+    previous="$1"
+    exec 8>>"$APK_DB_LOCK" || return 1
+    flock -x 8 || return 1
+    saved="$(sed -n '3,$p' "$previous")" || return 1
+    if [ ! -f "$APK_WORLD" ]; then
+        [ -z "$saved" ]
+        return
+    fi
+    current="$(apk_world_constraints)" || return 1
+    [ "$current" != "$saved" ] || return 0
+    temp=$(mktemp "${APK_WORLD}.nikkic.XXXXXX") || return 1
+    trap 'rm -f "$temp"' EXIT
+    cp -p "$APK_WORLD" "$temp" || return 1
+    awk '!/^luci-app-nikki(c|-concord)([<>=~@]|$)/' "$APK_WORLD" > "$temp" || return 1
+    sed -n '3,$p' "$previous" >> "$temp" || return 1
+    mv -f "$temp" "$APK_WORLD"
+)
+
+save_apk_recovery() (
+    temp=$(mktemp "${APK_RECOVERY}.XXXXXX") || return 1
+    trap 'rm -f "$temp"' EXIT
+    { printf '%s\n%s\n' "$1" "$2" && cat "$3"; } > "$temp" || return 1
+    mv -f "$temp" "$APK_RECOVERY"
+)
+
+# The caller holds the upgrade lock, so an interrupted apk can no longer be writing world.
+recover_apk_upgrade() (
+    record="$APK_RECOVERY"
+    failure="APK installation interrupted"
+    if [ -f "$APK_FAILED_RECOVERY" ]; then
+        record="$APK_FAILED_RECOVERY"
+        failure="APK installation failed"
+    elif [ -f "$APK_COMPLETED_RECOVERY" ]; then
+        record="$APK_COMPLETED_RECOVERY"
+        failure="APK installed version does not match the upgrade target"
+    fi
+    [ -f "$record" ] || return 0
+    IFS= read -r target < "$record" || return 1
+    [ -n "$target" ] || return 1
+    actual=$(installed_version) || return 1
+    if [ "$record" = "$APK_COMPLETED_RECOVERY" ] && [ "$actual" = "$target" ]; then
+        write_state "done" "completed" "Upgrade completed" "$actual" "$target" || return 1
+    else
+        restore_apk_world_constraints "$record" || return 1
+        write_state "error" "installing" "$failure; previous version constraints restored" "$actual" "$target" || return 1
+    fi
+    rm -f "$record"
+)
+
+apk_recovery_error() {
+    ucode -e 'printf("%J\n", { state: "error", phase: "installing", message: "Could not recover the interrupted APK installation" });'
+}
+
+# Only run this with the upgrade lock held. The worker's version recovery is stored separately.
+recover_upgrade() {
+    recover_apk_upgrade || { apk_recovery_error; return 1; }
+    local dir
+    for dir in "$TMP_PARENT"/nikkic-upgrade.??????; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
+        case "${dir##*.}" in *[!A-Za-z0-9]*) continue ;; esac
+        if ! rm -rf -- "$dir"; then
+            ucode -e 'printf("%J\n", { state: "error", phase: "cleanup", message: "Could not remove the interrupted upgrade staging directory" });'
+            return 1
+        fi
+    done
+}
+
 run_worker() {
     trap '' HUP
     target_tag="${1:-}"
     work_dir=$(mktemp -d "${TMP_PARENT}/nikkic-upgrade.XXXXXX")
+    apk_installing=0
     cleanup() {
-        rm -rf "$work_dir" "$LOCK_DIR"
+        rm -rf "$work_dir"
     }
-    trap cleanup EXIT INT TERM
+    complete_upgrade() {
+        cleanup
+        new_ver="${1:-$(installed_version)}"
+        [ -z "$new_ver" ] && new_ver="$latest"
+        write_state "done" "completed" "Upgrade completed" "$new_ver" "$latest" "$tag" "$asset" "0"
+    }
+    fail_apk_install() {
+        trap '' INT TERM
+        local err="$1" restored=0 actual
+        if [ -f "$APK_RECOVERY" ]; then
+            # apk may register the version even though its post-upgrade script failed.
+            if mv -f "$APK_RECOVERY" "$APK_FAILED_RECOVERY"; then
+                if restore_apk_world_constraints "$APK_FAILED_RECOVERY"; then
+                    restored=1
+                else
+                    err="${err} (could not restore APK version constraints)"
+                fi
+            else
+                err="${err} (could not record the APK installation failure)"
+            fi
+        fi
+        actual=$(installed_version)
+        write_state "error" "installing" "$err" "$actual" "$latest" "$tag" "$asset" "0" || exit 1
+        [ "$restored" != 1 ] || rm -f "$APK_FAILED_RECOVERY"
+        exit 1
+    }
+    interrupt_worker() {
+        trap '' INT TERM
+        if [ "$apk_installing" = 1 ] && [ ! -f "$APK_COMPLETED_RECOVERY" ]; then
+            fail_apk_install "APK installation interrupted"
+        fi
+        exit 1
+    }
+    trap cleanup EXIT
+    trap interrupt_worker INT TERM
 
     cur=$(installed_version)
     write_state "running" "checking" "Checking release metadata..." "$cur" "" "$target_tag" "" "$$"
@@ -337,54 +450,76 @@ run_worker() {
             exit 1
         fi
     else
-        if [ -w "$APK_WORLD" ] && grep -q '^luci-app-nikkic=' "$APK_WORLD" 2>/dev/null; then
-            sed -i '/^luci-app-nikkic=/d' "$APK_WORLD" || true
-        fi
         apk_bin="${NIKKIC_APK_BIN:-apk}"
-        if "$apk_bin" add --simulate --allow-untrusted --no-network --repositories-file /dev/null --wait 15 "${work_dir}/${asset}" >"${work_dir}/pkg.log" 2>&1; then
-            if ! "$apk_bin" add --allow-untrusted --no-network --repositories-file /dev/null --wait 15 "${work_dir}/${asset}" >"${work_dir}/pkg.log" 2>&1; then
-                err=$(tail -n 3 "${work_dir}/pkg.log" 2>/dev/null | tr '\n' ' ' | head -c 260)
-                write_state "error" "installing" "apk add failed: ${err}" "$cur" "$latest" "$tag" "$asset" "0"
-                exit 1
-            fi
-        else
-            if ! "$apk_bin" add --allow-untrusted --cache-predownload --force-missing-repositories --timeout 20 --wait 15 "${work_dir}/${asset}" >"${work_dir}/pkg.log" 2>&1; then
-                err=$(tail -n 3 "${work_dir}/pkg.log" 2>/dev/null | tr '\n' ' ' | head -c 260)
-                write_state "error" "installing" "apk add failed: ${err}" "$cur" "$latest" "$tag" "$asset" "0"
-                exit 1
-            fi
+        set -- "${work_dir}/${asset}"
+        previous_world="${work_dir}/apk-world-constraints"
+        if ! { if [ -f "$APK_WORLD" ]; then apk_world_constraints; fi; } > "$previous_world"; then
+            write_state "error" "installing" "Could not read APK version constraints" "$cur" "$latest" "$tag" "$asset" "0"
+            exit 1
         fi
+        if grep -q '^luci-app-nikkic=' "$previous_world"; then
+            # The new package provides this name. Replace its old pin in apk's transaction.
+            set -- "$@" luci-app-nikkic
+        fi
+        if "$apk_bin" add --simulate --allow-untrusted --no-network --repositories-file /dev/null --wait 15 "$@" >"${work_dir}/pkg.log" 2>&1; then
+            set -- --no-network --repositories-file /dev/null --wait 15 "$@"
+        else
+            set -- --cache-predownload --force-missing-repositories --timeout 20 --wait 15 "$@"
+        fi
+        if ! save_apk_recovery "$latest" "$cur" "$previous_world"; then
+            write_state "error" "installing" "Could not save APK version constraints" "$cur" "$latest" "$tag" "$asset" "0"
+            exit 1
+        fi
+        apk_installing=1
+        if ! "$apk_bin" add --allow-untrusted "$@" >"${work_dir}/pkg.log" 2>&1; then
+            err=$(tail -n 3 "${work_dir}/pkg.log" 2>/dev/null | tr '\n' ' ' | head -c 260)
+            fail_apk_install "apk add failed: ${err}"
+        fi
+        actual=$(installed_version)
+        [ "$actual" = "$latest" ] || fail_apk_install "APK installed version does not match the upgrade target"
+        # A registered version alone cannot attest that post-upgrade hooks succeeded.
+        mv -f "$APK_RECOVERY" "$APK_COMPLETED_RECOVERY" || exit 1
+        apk_installing=0
+        complete_upgrade "$actual" || exit 1
+        rm -f "$APK_COMPLETED_RECOVERY"
+        return
     fi
 
-    # Explicitly remove downloaded files before reporting completion.
-    rm -rf "$work_dir"
-    new_ver=$(installed_version)
-    [ -z "$new_ver" ] && new_ver="$latest"
-    write_state "done" "completed" "Upgrade completed" "$new_ver" "$latest" "$tag" "$asset" "0"
+    complete_upgrade
+}
+
+legacy_worker_running() {
+    local pid
+    IFS= read -r pid 2>/dev/null < "${LOCK_DIR}/pid" || return 1
+    case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null
 }
 
 acquire_lock() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        return 0
-    fi
-    if [ -r "${LOCK_DIR}/pid" ]; then
-        old_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
-        if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-            return 1
-        fi
-    fi
-    rm -rf "$LOCK_DIR"
-    mkdir "$LOCK_DIR" 2>/dev/null
+    exec 9>>"$LOCK_FILE" || return 1
+    flock -n 9 && ! legacy_worker_running
 }
 
-read_status() {
+read_status() (
+    locked=false
+    exec 9>>"$LOCK_FILE" || return 1
+    if flock -n 9; then
+        # LuCI can load this script before an r32 worker has finished installing it.
+        if legacy_worker_running; then
+            locked=true
+        else
+            recover_upgrade || return 0
+        fi
+    else
+        locked=true
+    fi
     if [ ! -r "$STATE_FILE" ]; then
         U_CUR="$(installed_version)" \
             ucode -e 'printf("%J\n", { state: "idle", current: getenv("U_CUR") || "" });'
         return 0
     fi
-    U_STATE="$STATE_FILE" U_LOCK="$LOCK_DIR" ucode -e '
-        import { readfile, stat } from "fs";
+    U_STATE="$STATE_FILE" U_LOCKED="$locked" ucode -e '
+        import { readfile } from "fs";
         let data;
         try {
             data = json(readfile(getenv("U_STATE")));
@@ -392,17 +527,13 @@ read_status() {
             printf("%J\n", { state: "idle" });
             exit(0);
         }
-        if (data?.state == "running") {
-            const pid = int(data.pid || 0);
-            const alive = pid > 0 && stat(sprintf("/proc/%d", pid)) != null;
-            if (!alive && stat(getenv("U_LOCK")) == null) {
-                data.state = "error";
-                data.message = data.message || "Upgrade process exited unexpectedly";
-            }
+        if (data?.state == "running" && getenv("U_LOCKED") != "true") {
+            data.state = "error";
+            data.message = "Upgrade process exited unexpectedly";
         }
         printf("%J\n", data);
     '
-}
+)
 
 cmd="${1:-status}"
 case "$cmd" in
@@ -427,11 +558,12 @@ case "$cmd" in
             read_status
             exit 0
         fi
+        recover_upgrade || exit 0
         cur=$(installed_version)
         write_state "running" "starting" "Starting upgrade..." "$cur" "" "$target_tag" "" "0"
         "$0" _worker "$target_tag" </dev/null >/dev/null 2>&1 &
         worker_pid=$!
-        printf '%s\n' "$worker_pid" > "${LOCK_DIR}/pid"
+        exec 9>&-
         S_CUR="$cur" S_TAG="$target_tag" S_PID="$worker_pid" ucode -e '
             printf("%J\n", {
                 state: "running",
@@ -444,7 +576,7 @@ case "$cmd" in
         '
         ;;
     _worker)
-        printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+        flock -n 9 || exit 1
         run_worker "${2:-}"
         ;;
     *)

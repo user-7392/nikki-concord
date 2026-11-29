@@ -2,6 +2,7 @@
 'require view';
 'require uci';
 'require fs';
+'require ui as luciUi';
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
 
@@ -20,8 +21,7 @@ function isValidHttpUrl(val) {
 
 function sanitizeFileName(name) {
     let base = String(name || '').replace(/^.*[\\/]/, '').replace(/[^A-Za-z0-9._-]/g, '_');
-    if (!/\.(ya?ml)$/i.test(base)) base += '.yaml';
-    return base;
+    return /\.(ya?ml)$/i.test(base) ? base.replace(/\.(ya?ml)$/i, ext => ext.toLowerCase()) : base + '.yaml';
 }
 
 const profileSpec = {
@@ -232,7 +232,12 @@ const profileSpec = {
                                 class: 'nk-btn nk-btn-danger',
                                 click: async function () {
                                     confirmingKey = null;
-                                    if (nikkic.deleteProfile) await nikkic.deleteProfile(f.name);
+                                    const result = await nikkic.deleteProfile(f.name);
+                                    if (!result?.ok) {
+                                        luciUi.addNotification(null, E('p', {}, _('Could not delete the selected file.')));
+                                        renderGrid();
+                                        return;
+                                    }
                                     if (uci.get('nikkic', 'config', 'profile') === 'file:' + f.name) {
                                         uci.unset('nikkic', 'config', 'profile');
                                         await ui.commitUci();
@@ -255,8 +260,12 @@ const profileSpec = {
                                     class: 'nk-icon-btn is-accent',
                                     title: _('Download'),
                                     click: async function () {
-                                        const text = await L.resolveDefault(fs.read_direct(nikkic.profilesDir + '/' + f.name), '');
-                                        ui.downloadFile(f.name, text || '', 'text/yaml;charset=utf-8');
+                                        try {
+                                            const text = await fs.read_direct(nikkic.profilesDir + '/' + f.name);
+                                            ui.downloadFile(f.name, text, 'text/yaml;charset=utf-8');
+                                        } catch {
+                                            luciUi.addNotification(null, E('p', {}, _('Could not download the selected file.')));
+                                        }
                                     }
                                 }, [ui.svgEl('download')]),
                                 E('button', {
@@ -292,6 +301,7 @@ const profileSpec = {
 
         // Unified Add / Edit Profile Modal (Link Import | Upload .yaml or QR Code)
         let editingSub = null;
+        let importSid = null;
         let modalMode = 'url';
         let pendingFile = null;
         let modalBusy = false;
@@ -426,6 +436,7 @@ const profileSpec = {
 
         function openModal(sub) {
             editingSub = sub || null;
+            importSid = null;
             pendingFile = null;
             mFileInput.value = '';
             mUploadLabel.textContent = _('Select local .yaml or QR code image');
@@ -455,6 +466,13 @@ const profileSpec = {
         mCancelBtn.addEventListener('click', closeModal);
         modalBackdrop.addEventListener('click', function (ev) { if (ev.target === modalBackdrop) closeModal(); });
 
+        function selectIfUnset(sid) {
+            const current = uci.get('nikkic', 'config', 'profile');
+            if (current && current !== 'subscription:subscription') return false;
+            uci.set('nikkic', 'config', 'profile', 'subscription:' + sid);
+            return true;
+        }
+
         mSaveBtn.addEventListener('click', async function () {
             if (modalBusy) return;
             setModalStatus('', '');
@@ -465,7 +483,7 @@ const profileSpec = {
                 try {
                     const text = await pendingFile.text();
                     const fname = sanitizeFileName(pendingFile.name);
-                    await nikkic.writefile(nikkic.profilesDir + '/' + fname, text);
+                    await nikkic.writefile(nikkic.profilesDir + '/' + fname, text, true);
                     if (!uci.get('nikkic', 'config', 'profile') || uci.get('nikkic', 'config', 'profile') === 'subscription:subscription') {
                         uci.set('nikkic', 'config', 'profile', 'file:' + fname);
                         await ui.commitUci();
@@ -492,20 +510,13 @@ const profileSpec = {
             setBusy(true);
             setModalStatus('loading', editingSub ? _('Saving profile...') : _('Fetching remote profile...'));
             try {
-                let sid;
-                if (editingSub) {
-                    sid = editingSub.sid;
-                } else {
-                    sid = uci.add('nikkic', 'subscription');
-                }
+                if (!editingSub && !importSid) importSid = uci.add('nikkic', 'subscription');
+                const sid = editingSub ? editingSub.sid : importSid;
                 uci.set('nikkic', sid, 'name', name);
                 uci.set('nikkic', sid, 'url', url);
                 uci.set('nikkic', sid, 'user_agent', mUa.getValue().trim() || 'clash');
                 uci.set('nikkic', sid, 'prefer', mPrefer.getValue() || 'remote');
-                const curProf = uci.get('nikkic', 'config', 'profile');
-                if (!curProf || curProf === 'subscription:subscription') {
-                    uci.set('nikkic', 'config', 'profile', 'subscription:' + sid);
-                }
+                if (editingSub) selectIfUnset(sid);
                 await ui.commitUci();
 
                 if (!editingSub) {
@@ -516,6 +527,7 @@ const profileSpec = {
                         await reloadProfileState();
                         return;
                     }
+                    if (selectIfUnset(sid)) await ui.commitUci();
                 }
                 setModalStatus('ok', editingSub ? _('Saved') : _('Profile imported'));
                 await reloadProfileState();

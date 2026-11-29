@@ -89,16 +89,13 @@ const NS_TYPES = [
 ];
 
 const mixinSpec = {
+    __init__: function () {
+        if (!ui.isSoftLoadingView('mixin')) return this.super('__init__', arguments);
+    },
+
     load: function () {
         if (ui.isClassicMode()) return ui.delegateClassic('mixin').load();
-        return uci.load('nikkic').then(function () {
-            const prof = uci.get('nikkic', 'config', 'profile') || '';
-            return Promise.all([
-                network.getNetworks(),
-                nikkic.overview(''),
-                nikkic.yamlDefaults ? nikkic.yamlDefaults(prof) : Promise.resolve({})
-            ]);
-        });
+        return Promise.all([network.getNetworks(), nikkic.overview(''), uci.load('nikkic')]);
     },
 
     render: function (data) {
@@ -108,7 +105,7 @@ const mixinSpec = {
         const ov = data[1] || {};
         const initStatus = ov.status || {};
         const initWarnings = ov.warnings || {};
-        const yamlVals = data[2] || {};
+        let yamlVals = {};
 
         // Effective value resolution: UCI override -> active YAML value -> Concord default
         function readEffectiveScalar(key) {
@@ -199,6 +196,8 @@ const mixinSpec = {
 
         let initial = readState();
         let draft = clone(initial);
+        const scalarControls = new Map();
+        const editedScalars = new Set();
 
         function countDirty() {
             let n = 0;
@@ -211,21 +210,23 @@ const mixinSpec = {
 
         // Diff-only UCI save: only writes scalar options the user actually changed!
         async function commitState() {
-            Object.keys(draft.scalar).forEach(function (k) {
-                if (draft.scalar[k] !== initial.scalar[k]) {
-                    const v = String(draft.scalar[k] ?? '').trim();
+            await inheritedValuesReady;
+            const submitted = clone(draft);
+            Object.keys(submitted.scalar).forEach(function (k) {
+                if (submitted.scalar[k] !== initial.scalar[k]) {
+                    const v = String(submitted.scalar[k] ?? '').trim();
                     if (v === '') uci.unset('nikkic', 'mixin', k);
                     else uci.set('nikkic', 'mixin', k, v);
                 }
             });
-            Object.keys(draft.flags).forEach(function (k) {
-                if (draft.flags[k] !== initial.flags[k]) {
-                    uci.set('nikkic', 'mixin', k, draft.flags[k] ? '1' : '0');
+            Object.keys(submitted.flags).forEach(function (k) {
+                if (submitted.flags[k] !== initial.flags[k]) {
+                    uci.set('nikkic', 'mixin', k, submitted.flags[k] ? '1' : '0');
                 }
             });
-            Object.keys(draft.lists).forEach(function (k) {
-                if (JSON.stringify(draft.lists[k]) !== JSON.stringify(initial.lists[k])) {
-                    if (draft.lists[k].length) uci.set('nikkic', 'mixin', k, draft.lists[k]);
+            Object.keys(submitted.lists).forEach(function (k) {
+                if (JSON.stringify(submitted.lists[k]) !== JSON.stringify(initial.lists[k])) {
+                    if (submitted.lists[k].length) uci.set('nikkic', 'mixin', k, submitted.lists[k]);
                     else uci.unset('nikkic', 'mixin', k);
                 }
             });
@@ -236,33 +237,33 @@ const mixinSpec = {
                 rows.forEach(function (r) { writer(uci.add('nikkic', type), r); });
             }
 
-            replaceSection('authentication', draft.tables.authentication, function (sid, r) {
+            replaceSection('authentication', submitted.tables.authentication, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'username', r.username || '');
                 uci.set('nikkic', sid, 'password', r.password || '');
             });
-            replaceSection('hosts', draft.tables.hosts, function (sid, r) {
+            replaceSection('hosts', submitted.tables.hosts, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'domain_name', r.domain_name || '');
                 if (r.ip.length) uci.set('nikkic', sid, 'ip', r.ip);
             });
-            replaceSection('nameserver', draft.tables.nameserver, function (sid, r) {
+            replaceSection('nameserver', submitted.tables.nameserver, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'type', r.type || 'nameserver');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            replaceSection('proxy_server_nameserver_policy', draft.tables.proxy_server_nameserver_policy, function (sid, r) {
+            replaceSection('proxy_server_nameserver_policy', submitted.tables.proxy_server_nameserver_policy, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'matcher', r.matcher || '');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            replaceSection('nameserver_policy', draft.tables.nameserver_policy, function (sid, r) {
+            replaceSection('nameserver_policy', submitted.tables.nameserver_policy, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'matcher', r.matcher || '');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            if (JSON.stringify(draft.tables.sniff) !== JSON.stringify(initial.tables.sniff)) {
-                draft.tables.sniff.forEach(function (r) {
+            if (JSON.stringify(submitted.tables.sniff) !== JSON.stringify(initial.tables.sniff)) {
+                submitted.tables.sniff.forEach(function (r) {
                     const sid = r.sid || uci.add('nikkic', 'sniff');
                     uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                     uci.set('nikkic', sid, 'protocol', r.protocol);
@@ -271,7 +272,7 @@ const mixinSpec = {
                     uci.set('nikkic', sid, 'overwrite_destination', r.overwrite_destination ? '1' : '0');
                 });
             }
-            replaceSection('rule_provider', draft.tables.rule_provider, function (sid, r) {
+            replaceSection('rule_provider', submitted.tables.rule_provider, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'name', r.name || '');
                 uci.set('nikkic', sid, 'type', r.type || 'http');
@@ -286,7 +287,7 @@ const mixinSpec = {
                 uci.set('nikkic', sid, 'file_format', r.file_format || 'yaml');
                 uci.set('nikkic', sid, 'behavior', r.behavior || 'classical');
             });
-            replaceSection('rule', draft.tables.rule, function (sid, r) {
+            replaceSection('rule', submitted.tables.rule, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'type', r.type || 'DOMAIN-SUFFIX');
                 if (!/^MATCH$/i.test(r.type)) uci.set('nikkic', sid, 'matcher', r.matcher || '');
@@ -295,8 +296,8 @@ const mixinSpec = {
             });
 
             await ui.commitUci();
-            initial = clone(draft);
-            shell.setDirtyCount(0);
+            initial = submitted;
+            shell.setDirtyCount(countDirty());
         }
 
         const shell = ui.createShell({
@@ -304,6 +305,8 @@ const mixinSpec = {
             showSave: true,
             onReset: function () {
                 draft = clone(initial);
+                editedScalars.clear();
+                scalarControls.clear();
                 rendered = {};
                 renderTab(activeTab);
                 shell.setDirtyCount(0);
@@ -521,11 +524,21 @@ const mixinSpec = {
         function buildTab(id) {
             const ctx = {
                 get: function (f) { return draft.scalar[f.key]; },
-                set: function (f, v) { draft.scalar[f.key] = v; refreshDirty(); }
+                set: function (f, v) {
+                    editedScalars.add(f.key);
+                    draft.scalar[f.key] = v;
+                    refreshDirty();
+                }
             };
+            function fieldGrid(fields) {
+                const grid = ui.renderFieldGrid(fields, ctx);
+                for (const [key, control] of Object.entries(grid.controls))
+                    scalarControls.set(key, control);
+                return grid;
+            }
 
             if (id === 'general') {
-                return ui.renderFieldGrid([
+                return fieldGrid([
                     { key: 'log_level', label: _('Log Level'), type: 'select', options: ['silent', 'error', 'warning', 'info', 'debug'] },
                     { key: 'mode', label: _('Mode'), type: 'seg', options: [
                         { value: 'rule', label: _('Rule Mode') }, { value: 'global', label: _('Global Mode') }, { value: 'direct', label: _('Direct Mode') }
@@ -542,11 +555,11 @@ const mixinSpec = {
                     { key: 'disable_tcp_keep_alive', label: _('Disable TCP Keep Alive'), type: 'seg', options: ON_OFF },
                     { key: 'tcp_keep_alive_idle', label: _('TCP Keep Alive Idle'), type: 'text', mono: true, placeholder: '600' },
                     { key: 'tcp_keep_alive_interval', label: _('TCP Keep Alive Interval'), type: 'text', mono: true, placeholder: '15' }
-                ], ctx);
+                ]);
             }
 
             if (id === 'ext') {
-                return ui.renderFieldGrid([
+                return fieldGrid([
                     { key: 'ui_path', label: _('UI Path'), type: 'text', mono: true, placeholder: 'ui' },
                     { key: 'ui_name', label: _('UI Name'), type: 'text', placeholder: 'zashboard' },
                     { key: 'selection_cache', label: _('Save Proxy Selection'), type: 'seg', options: ON_OFF },
@@ -556,18 +569,18 @@ const mixinSpec = {
                     { key: 'api_tls_listen', label: _('API TLS Listen'), type: 'text', mono: true, placeholder: '[::]:9443' },
                     { key: 'api_tls_cert', label: _('API TLS Cert'), type: 'text', mono: true, placeholder: '/path/to/cert.pem' },
                     { key: 'api_tls_key', label: _('API TLS Key'), type: 'text', mono: true, placeholder: '/path/to/key.pem' }
-                ], ctx);
+                ]);
             }
 
             if (id === 'inbound') {
-                const grid = ui.renderFieldGrid([
+                const grid = fieldGrid([
                     { key: 'allow_lan', label: _('Allow Lan'), type: 'seg', options: ON_OFF },
                     { key: 'mixed_port', label: _('Mixed Port'), type: 'text', mono: true, placeholder: '7890' },
                     { key: 'http_port', label: _('HTTP Port'), type: 'text', mono: true, placeholder: '8080' },
                     { key: 'socks_port', label: _('SOCKS Port'), type: 'text', mono: true, placeholder: '1080' },
                     { key: 'redir_port', label: _('Redirect Port'), type: 'text', mono: true, placeholder: '7891' },
                     { key: 'tproxy_port', label: _('TPROXY Port'), type: 'text', mono: true, placeholder: '7892' }
-                ], ctx);
+                ]);
                 const authCard = ui.createOverwriteCard({
                     title: _('Overwrite Authentication'),
                     desc: _('Edit Authentications'),
@@ -580,7 +593,7 @@ const mixinSpec = {
             }
 
             if (id === 'tun') {
-                const grid = ui.renderFieldGrid([
+                const grid = fieldGrid([
                     { key: 'tun_enabled', label: _('Enable'), type: 'seg', options: ON_OFF },
                     { key: 'tun_device', label: _('Device Name'), type: 'text', mono: true, placeholder: 'nikkic' },
                     { key: '_tun_stack_ro', label: _('Stack'), type: 'readonly', displayValue: _('Concord Native TUN Stack'),
@@ -591,7 +604,7 @@ const mixinSpec = {
                     { key: 'tun_mtu', label: _('MTU'), type: 'text', mono: true, placeholder: '9000' },
                     { key: 'tun_gso', label: _('GSO'), type: 'seg', options: ON_OFF,
                       desc: _('Concord enables Linux TUN GSO when the driver supports it.') }
-                ], ctx);
+                ]);
                 const hijackCard = ui.createOverwriteCard({
                     title: _('Overwrite DNS Hijack'),
                     desc: _('Edit DNS Hijacks'),
@@ -610,7 +623,7 @@ const mixinSpec = {
             }
 
             if (id === 'dns') {
-                const grid = ui.renderFieldGrid([
+                const grid = fieldGrid([
                     { key: 'dns_enabled', label: _('Enable'), type: 'seg', options: ON_OFF },
                     { key: 'dns_listen', label: _('DNS Listen'), type: 'text', mono: true, placeholder: '[::]:1053' },
                     { key: 'dns_mode', label: _('DNS Mode'), type: 'seg', options: [
@@ -632,7 +645,7 @@ const mixinSpec = {
                     { key: 'dns_system_hosts', label: _('Use System Hosts'), type: 'seg', options: ON_OFF },
                     { key: 'dns_hosts', label: _('Use Hosts'), type: 'seg', options: ON_OFF },
                     { key: 'dns_direct_nameserver_follow_policy', label: _('Direct Nameserver Follow Policy'), type: 'seg', options: ON_OFF }
-                ], ctx);
+                ]);
 
                 const stack = E('div', { class: 'nk-ow-stack' }, [
                     ui.createOverwriteCard({
@@ -680,11 +693,11 @@ const mixinSpec = {
             }
 
             if (id === 'sniffer') {
-                const grid = ui.renderFieldGrid([
+                const grid = fieldGrid([
                     { key: 'sniffer', label: _('Enable'), type: 'seg', options: ON_OFF },
                     { key: 'sniffer_sniff_dns_mapping', label: _('Sniff Redir-Host'), type: 'seg', options: ON_OFF },
                     { key: 'sniffer_sniff_pure_ip', label: _('Sniff Pure IP'), type: 'seg', options: ON_OFF }
-                ], ctx);
+                ]);
 
                 const sniffBody = E('tbody', {}, draft.tables.sniff.map(function (row) {
                     const enChk = E('input', { type: 'checkbox', class: 'nk-check' });
@@ -872,7 +885,7 @@ const mixinSpec = {
             }
 
             if (id === 'geox') {
-                return ui.renderFieldGrid([
+                return fieldGrid([
                     { key: 'geosite_url', label: _('GeoSite Url'), type: 'text', mono: true, span: 2,
                       placeholder: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat' },
                     { key: 'geox_auto_update', label: _('GeoX Auto Update'), type: 'seg', options: ON_OFF },
@@ -881,7 +894,7 @@ const mixinSpec = {
                     { key: 'geox_update_interval', label: _('GeoX Update Interval'), type: 'text', mono: true, placeholder: '24' },
                     { key: 'geoip_asn_url', label: _('GeoIP(ASN) Url'), type: 'text', mono: true, span: 2,
                       placeholder: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb' }
-                ], ctx);
+                ]);
             }
 
             // Tab 9: Mixin File Content
@@ -926,6 +939,18 @@ const mixinSpec = {
         renderTab('general');
         shell.content.appendChild(E('div', { class: 'nk-subtabs-row' }, [subtabsEl]));
         shell.content.appendChild(panelHost);
+        const profile = uci.get('nikkic', 'config', 'profile') || '';
+        const inheritedValuesReady = nikkic.yamlDefaults(profile).catch(() => ({})).then(function (values) {
+            yamlVals = values || {};
+            for (const key of Object.keys(initial.scalar)) {
+                const value = readEffectiveScalar(key);
+                initial.scalar[key] = value;
+                if (editedScalars.has(key)) continue;
+                draft.scalar[key] = value;
+                scalarControls.get(key)?.setValue(value);
+            }
+            refreshDirty();
+        });
         return shell.root;
     }
 };

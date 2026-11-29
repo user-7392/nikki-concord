@@ -4,6 +4,7 @@
 'require network';
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
+'require tools.nikkic-cn-bypass as cnBypass';
 
 function asList(val) {
     if (Array.isArray(val)) return val.filter(Boolean).map(String);
@@ -110,23 +111,24 @@ const proxySpec = {
         }
 
         async function commitState() {
-            Object.keys(draft.scalar).forEach(function (k) {
-                if (draft.scalar[k] === initial.scalar[k]) return;
-                const v = draft.scalar[k];
+            const submitted = clone(draft);
+            Object.keys(submitted.scalar).forEach(function (k) {
+                if (submitted.scalar[k] === initial.scalar[k]) return;
+                const v = submitted.scalar[k];
                 if (typeof v === 'boolean') uci.set('nikkic', 'proxy', k, v ? '1' : '0');
                 else uci.set('nikkic', 'proxy', k, String(v ?? ''));
             });
-            Object.keys(draft.lists).forEach(function (k) {
-                if (JSON.stringify(draft.lists[k]) === JSON.stringify(initial.lists[k])) return;
-                const arr = draft.lists[k];
+            Object.keys(submitted.lists).forEach(function (k) {
+                if (JSON.stringify(submitted.lists[k]) === JSON.stringify(initial.lists[k])) return;
+                const arr = submitted.lists[k];
                 if (arr.length) uci.set('nikkic', 'proxy', k, arr);
                 else uci.unset('nikkic', 'proxy', k);
             });
 
             // Only replace router_access_control / lan_access_control when actually edited
-            if (JSON.stringify(draft.router_acl) !== JSON.stringify(initial.router_acl)) {
+            if (JSON.stringify(submitted.router_acl) !== JSON.stringify(initial.router_acl)) {
                 (uci.sections('nikkic', 'router_access_control') || []).forEach(function (s) { uci.remove('nikkic', s['.name']); });
-                draft.router_acl.forEach(function (row) {
+                submitted.router_acl.forEach(function (row) {
                     const sid = uci.add('nikkic', 'router_access_control');
                     uci.set('nikkic', sid, 'enabled', row.enabled ? '1' : '0');
                     if (row.user.length) uci.set('nikkic', sid, 'user', row.user);
@@ -137,9 +139,9 @@ const proxySpec = {
                 });
             }
 
-            if (JSON.stringify(draft.lan_acl) !== JSON.stringify(initial.lan_acl)) {
+            if (JSON.stringify(submitted.lan_acl) !== JSON.stringify(initial.lan_acl)) {
                 (uci.sections('nikkic', 'lan_access_control') || []).forEach(function (s) { uci.remove('nikkic', s['.name']); });
-                draft.lan_acl.forEach(function (row) {
+                submitted.lan_acl.forEach(function (row) {
                     const sid = uci.add('nikkic', 'lan_access_control');
                     uci.set('nikkic', sid, 'enabled', row.enabled ? '1' : '0');
                     if (row.ip.length) uci.set('nikkic', sid, 'ip', row.ip);
@@ -151,8 +153,8 @@ const proxySpec = {
             }
 
             await ui.commitUci();
-            initial = clone(draft);
-            shell.setDirtyCount(0);
+            initial = submitted;
+            shell.setDirtyCount(countDirty());
         }
 
         const shell = ui.createShell({
@@ -181,7 +183,8 @@ const proxySpec = {
             { id: 'router', label: _('Router Proxy') },
             { id: 'lan', label: _('LAN Proxy') },
             { id: 'bypass', label: _('Bypass') },
-            { id: 'misc', label: _('Misc') }
+            { id: 'misc', label: _('Misc') },
+            { id: 'tailscale', label: _('Tailscale') }
         ];
         let activeTab = 'main';
         let rendered = {};
@@ -343,7 +346,7 @@ const proxySpec = {
                 return E('div', { class: 'nk-ow-stack is-full', style: 'margin-top:0;' }, [card]);
             }
             if (id === 'bypass') {
-                return ui.renderFieldGrid([
+                return E('div', {}, [ui.renderFieldGrid([
                     { key: 'bypass_china_mainland_ip', label: _('Bypass China Mainland IP'), type: 'seg', options: ON_OFF },
                     { key: 'bypass_china_mainland_ip6', label: _('Bypass China Mainland IP6'), type: 'seg', options: ON_OFF },
                     { key: 'proxy_tcp_dport', label: _('Destination TCP Port to Proxy'), type: 'combo', mono: true, options: [
@@ -356,7 +359,12 @@ const proxySpec = {
                     ]},
                     { key: 'bypass_dscp', label: _('Bypass DSCP'), type: 'chips', list: true, placeholder: '0-63' },
                     { key: 'bypass_fwmark', label: _('Bypass FWMark'), type: 'chips', list: true, placeholder: '0x...' }
-                ], ctx);
+                ], ctx), cnBypass.render()]);
+            }
+            if (id === 'tailscale') {
+                const panel = E('div', { 'role': 'status' }, _('Loading…'));
+                ui.loadTailscalePanel(panel, false);
+                return panel;
             }
             return ui.renderFieldGrid([
                 { key: 'reserved_ip', label: _('Reserved IP'), type: 'chips', list: true, span: 3, placeholder: 'CIDR...' },
@@ -371,7 +379,7 @@ const proxySpec = {
         function renderTab(id) {
             activeTab = id;
             Object.keys(tabBtns).forEach(function (k) { tabBtns[k].classList.toggle('is-active', k === id); });
-            if (!rendered[id]) rendered[id] = buildTab(id);
+            if (!rendered[id] || id === 'tailscale') rendered[id] = buildTab(id);
             panelHost.replaceChildren(rendered[id]);
         }
 

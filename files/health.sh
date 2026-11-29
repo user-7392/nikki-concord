@@ -8,6 +8,42 @@ unavailable() {
 
 runtime=${NIKKIC_RUNTIME:-/var/run/nikkic}
 restart_marker=$runtime/upgrade-restart
+socket=$runtime/health/status.sock
+
+listener_health() {
+    curl --noproxy '*' --silent --fail --max-time 1 --unix-socket "$socket" "http://localhost/health${1:-}"
+}
+
+if [ "${1:-}" = --wait-proxy ]; then
+    dns4=$2 dns6=$3 tun=${4:-0}
+    activation_health() {
+        curl --noproxy '*' --silent --fail --max-time 1 --unix-socket "$socket" --get \
+            --data-urlencode activation=1 \
+            --data-urlencode "proxy4=${NIKKIC_PROXY4:-0}" \
+            --data-urlencode "proxy6=${NIKKIC_PROXY6:-0}" \
+            --data-urlencode "redirPort=${NIKKIC_REDIR_PORT:-}" \
+            --data-urlencode "redirName=${NIKKIC_REDIR_NAME:-}" \
+            --data-urlencode "tproxyPort=${NIKKIC_TPROXY_PORT:-}" \
+            --data-urlencode "tproxyName=${NIKKIC_TPROXY_NAME:-}" \
+            --data-urlencode "tproxyTcp=${NIKKIC_TPROXY_TCP:-0}" \
+            --data-urlencode "tproxyUdp=${NIKKIC_TPROXY_UDP:-0}" \
+            http://localhost/health
+    }
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if state=$(activation_health) &&
+            [ "$(printf '%s' "$state" | jsonfilter -e '@.currentProfile')" = true ] &&
+            { [ "$tun" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.tunReady')" = true ]; } &&
+            { [ "$dns4" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV4')" = true ]; } &&
+            { [ "$dns6" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV6')" = true ]; } &&
+            { [ -z "${NIKKIC_REDIR_PORT:-}" ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.redirectReady')" = true ]; } &&
+            { [ -z "${NIKKIC_TPROXY_PORT:-}" ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.tproxyReady')" = true ]; }; then
+            printf '%s' "$state" | jsonfilter -e '@.fakeIp6Range'
+            exit $?
+        fi
+        [ "$attempt" = 10 ] || sleep 1
+    done
+    exit 1
+fi
 
 process_identity() {
     case "$1" in ''|*[!0-9]*) return 1;; esac
@@ -41,7 +77,12 @@ if [ -r "$restart_marker" ] &&
     exit 0
 fi
 
-socket=$runtime/health/status.sock
+listeners=$(listener_health) || unavailable
+case "$(printf '%s' "$listeners" | jsonfilter -e '@.serviceFault')" in
+    true) printf '%s\n' '{"state":"listener-unavailable"}'; exit ;;
+    false) ;;
+    *) unavailable ;;
+esac
 providers=$(curl --noproxy '*' --silent --fail --max-time 2 --unix-socket "$socket" \
     http://localhost/providers/rules) || unavailable
 printf '%s' "$providers" | jsonfilter -e '@.providers' >/dev/null || unavailable

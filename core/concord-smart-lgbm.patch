@@ -34,7 +34,7 @@ index bc6956a..20cb80b 100644
          general.secret = f.string("secret")?;
          if let Some(mut cors) = f.sub("external-controller-cors")? {
 diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
-index e5ffb55..2b9f06f 100644
+index e5ffb55..f2b15e6 100644
 --- a/crates/config/src/group.rs
 +++ b/crates/config/src/group.rs
 @@ -95,6 +95,7 @@ pub struct GroupDef {
@@ -55,21 +55,25 @@ index e5ffb55..2b9f06f 100644
          ("collectdata", "this core does not collect training data"),
          ("sample-rate", "this core does not collect training data"),
          ("prefer-asn", "this core does not key nodes by ASN"),
-@@ -548,7 +549,8 @@ mod tests {
+@@ -548,7 +549,12 @@ mod tests {
                  .collect::<Vec<_>>()
          };
          assert!(warned(json!({"uselightgbm": false, "collectdata": false})).is_empty());
 -        assert_eq!(warned(json!({"uselightgbm": true})), ["uselightgbm"]);
 +        assert!(warned(json!({"uselightgbm": true})).is_empty());
-+        assert!(group(json!({"name": "s", "type": "smart", "proxies": ["a"], "uselightgbm": true})).unwrap().use_lightgbm);
++        assert!(
++            group(json!({"name": "s", "type": "smart", "proxies": ["a"], "uselightgbm": true}))
++                .unwrap()
++                .use_lightgbm
++        );
          assert_eq!(
              warned(json!({"collectdata": true, "sample-rate": 0.5, "prefer-asn": true})),
              ["collectdata", "sample-rate", "prefer-asn"]
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
-index 91815f6..640375b 100644
+index a7c9e01..1d0ed33 100644
 --- a/crates/config/src/keys.rs
 +++ b/crates/config/src/keys.rs
-@@ -87,7 +87,6 @@ pub const GROUP: Tiers = tiers(
+@@ -78,7 +78,6 @@ pub const GROUP: Tiers = tiers(
          "routing-mark",
          "interface-name",
          "dialer-proxy",
@@ -77,7 +81,7 @@ index 91815f6..640375b 100644
          "collectdata",
          "sample-rate",
          "prefer-asn",
-@@ -119,6 +118,7 @@ pub const GROUP_T0: &[&str] = &[
+@@ -110,6 +109,7 @@ pub const GROUP_T0: &[&str] = &[
      "icon",
      "tolerance",
      "policy-priority",
@@ -85,7 +89,7 @@ index 91815f6..640375b 100644
      "default-selected",
      "strategy",
      "hash-key",
-@@ -167,6 +167,9 @@ pub const TOP_T0: &[&str] = &[
+@@ -158,6 +158,9 @@ pub const TOP_T0: &[&str] = &[
      "geox-url",
      "geo-auto-update",
      "geo-update-interval",
@@ -95,7 +99,7 @@ index 91815f6..640375b 100644
      "profile",
      "mitm",
  ];
-@@ -205,9 +208,6 @@ pub const TOP_T2: &[&str] = &[
+@@ -197,9 +200,6 @@ pub const TOP_T2: &[&str] = &[
      "external-ui-name",
      "external-doh-server",
      "global-client-fingerprint",
@@ -106,10 +110,10 @@ index 91815f6..640375b 100644
  
  pub const DNS_T0: &[&str] = &[
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index c85955a..61a929b 100644
+index 21d9a76..cab2589 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
-@@ -168,6 +168,9 @@ const SAMPLES: &[(&str, &str)] = &[
+@@ -172,6 +172,9 @@ const SAMPLES: &[(&str, &str)] = &[
      ("tun.enable", "tun: {enable: true}"),
      ("tun.device", "tun: {device: utun9}"),
      ("tun.auto-route", "tun: {auto-route: false}"),
@@ -119,7 +123,7 @@ index c85955a..61a929b 100644
      (
          "tun.auto-detect-interface",
          "tun: {auto-detect-interface: false}",
-@@ -462,7 +465,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -467,7 +470,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
      let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
      assert_ne!(changed.groups[0], base.groups[0]);
      assert!(changed.report.warnings.is_empty());
@@ -135,7 +139,7 @@ index c85955a..61a929b 100644
          assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
          let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
          assert!(
-@@ -478,13 +488,20 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -483,13 +493,23 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
  
  #[test]
  fn smart_collector_and_lgbm_keys_are_warned_as_unsupported() {
@@ -151,7 +155,10 @@ index c85955a..61a929b 100644
 +        &LoadOptions::default(),
 +    )
 +    .unwrap();
-+    assert_eq!(lgbm_loaded.general.lgbm_url, "https://example.com/Model.bin");
++    assert_eq!(
++        lgbm_loaded.general.lgbm_url,
++        "https://example.com/Model.bin"
++    );
 +    assert!(lgbm_loaded.general.lgbm_auto_update);
 +    assert_eq!(lgbm_loaded.general.lgbm_update_interval, 24);
 +    assert!(lgbm_loaded.report.warnings.is_empty());
@@ -164,20 +171,20 @@ index c85955a..61a929b 100644
          assert!(
              warnings.contains(&(path.to_string(), "unsupported_key")),
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 13cc33a..2f1f58f 100644
+index 9407c9b..b0d9e13 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
-@@ -53,6 +53,9 @@ impl Routes {
+@@ -61,6 +61,9 @@ impl Routes {
              (&Method::GET, ["logs"]) => self.logs(request).await,
              (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
-             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest).await,
+             (_, ["proxies", rest @ ..]) => self.proxies(request, &method, rest, persist).await,
 +            (&Method::GET, ["group", "weights"]) => {
 +                json(&json!({ "weights": self.control.engine().smart_weights() }))
 +            }
              (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
-             (&Method::GET, ["rules"]) => json(&shapes::rules(&self.control.controller_rules())),
+             (&Method::GET, ["rules"]) => self.rules(),
              (&Method::PATCH, ["rules", "disable"]) => self.disable_rules(request).await,
-@@ -71,6 +74,10 @@ impl Routes {
+@@ -79,6 +82,10 @@ impl Routes {
                  let _ = self.control.dns_clear_cache(Empty {}).await;
                  empty(StatusCode::NO_CONTENT)
              }
@@ -188,7 +195,7 @@ index 13cc33a..2f1f58f 100644
              (&Method::GET, ["dns", "query"]) => self.dns_query(&request).await,
              (_, ["restart" | "upgrade" | "debug" | "storage" | "ui", ..]) => unsupported(),
              (
-@@ -80,7 +87,7 @@ impl Routes {
+@@ -88,7 +95,7 @@ impl Routes {
                  | ["group", _]
                  | ["group", _, "delay"]
                  | ["rules", "disable"]
@@ -198,10 +205,10 @@ index 13cc33a..2f1f58f 100644
              ) => method_not_allowed(),
              _ => not_found_text(),
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index 232fb80..b961b4f 100644
+index aac871b..5100820 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -395,6 +395,8 @@ pub(crate) struct Shared {
+@@ -410,6 +410,8 @@ pub(crate) struct Shared {
      pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
      pub scripts: Arc<concord_common::scripts::ScriptSlot>,
      pub carried: Arc<crate::inbounds::Carried>,
@@ -210,11 +217,23 @@ index 232fb80..b961b4f 100644
  }
  
  /// Why a config could not be applied. Only the text reaches the host, as the failure message.
+diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
+index 44f297b..3f06238 100644
+--- a/crates/engine/src/engine/setup.rs
++++ b/crates/engine/src/engine/setup.rs
+@@ -371,6 +371,7 @@ impl Engine {
+         self.start_ntp(&applied, &outbounds);
+         let answered = lock(&self.answered).clone();
+         outbounds.start_background(applied.stop.clone(), answered.clone());
++        self.sync_smart_model(&home, &applied.general, &outbounds, applied.stop.clone());
+         self.own.spawn_to_end(proxies::report_selection_changes(
+             selections,
+             self.intent.clone(),
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 1d0587e..8a78365 100644
+index 9a0c912..f14413c 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
-@@ -208,6 +208,8 @@ impl Engine {
+@@ -239,6 +239,8 @@ impl Engine {
              proxy_tasks,
              scripts: Arc::default(),
              carried: Arc::default(),
@@ -223,7 +242,7 @@ index 1d0587e..8a78365 100644
          };
          Arc::new(Engine {
              home: ArcSwapOption::empty(),
-@@ -314,6 +316,154 @@ impl Engine {
+@@ -349,6 +351,154 @@ impl Engine {
          concord_platform::release_free_memory();
      }
  
@@ -378,14 +397,6 @@ index 1d0587e..8a78365 100644
      fn apply_options(&self, options: &CoreOptions) {
          let mut current = (**self.shared.options.current.load()).clone();
          if !options.test_url.is_empty() {
-@@ -426,6 +576,7 @@ impl Engine {
-         self.start_ntp(&applied, &outbounds);
-         let answered = lock(&self.answered).clone();
-         outbounds.start_background(applied.stop.clone(), answered.clone());
-+        self.sync_smart_model(&home, &applied.general, &outbounds, applied.stop.clone());
-         self.own.spawn_to_end(report_revoked(
-             selections,
-             self.intent.clone(),
 diff --git a/crates/engine/src/resources.rs b/crates/engine/src/resources.rs
 index 43f51fa..68be12d 100644
 --- a/crates/engine/src/resources.rs
@@ -401,14 +412,22 @@ index 43f51fa..68be12d 100644
  pub(crate) use self::geo::{GeoUpdater, GeoUrls, geo_file_of};
  pub(crate) use self::rule_providers::{RuleProvider, RuleProviders, behavior_of, rule_set_request};
 diff --git a/crates/group/src/group.rs b/crates/group/src/group.rs
-index e64cb15..be4c512 100644
+index 9191106..619e630 100644
 --- a/crates/group/src/group.rs
 +++ b/crates/group/src/group.rs
-@@ -31,7 +31,11 @@ pub enum Touch {
+@@ -29,9 +29,17 @@ pub enum Touch {
+ }
+ 
  pub enum Policy {
-     Select { default_selected: Arc<str> },
-     UrlTest { tolerance: u16 },
+-    Select { default_selected: Arc<str> },
+-    UrlTest { tolerance: u16 },
 -    Smart { tolerance: u16, priority: Priority },
++    Select {
++        default_selected: Arc<str>,
++    },
++    UrlTest {
++        tolerance: u16,
++    },
 +    Smart {
 +        tolerance: u16,
 +        priority: Priority,
@@ -417,7 +436,7 @@ index e64cb15..be4c512 100644
      Fallback,
      LoadBalance(Strategy),
      Relay,
-@@ -137,11 +141,17 @@ pub struct Group {
+@@ -138,11 +146,17 @@ pub struct Group {
  impl Group {
      pub(crate) fn new(parts: GroupParts) -> Arc<Group> {
          let smart = match &parts.policy {
@@ -437,22 +456,22 @@ index e64cb15..be4c512 100644
              _ => None,
          };
 diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
-index 3a3d2d2..bd3a92c 100644
+index 089dcd9..a6ed5ec 100644
 --- a/crates/group/src/lib.rs
 +++ b/crates/group/src/lib.rs
-@@ -39,6 +39,6 @@ pub use node::{Ghost, Item, Leaf, Node};
- pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
- pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
+@@ -41,6 +41,6 @@ pub use provider::{
+     ProviderNodes, ProviderRefresh, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType,
+ };
  pub use selection::SelectionStore;
 -pub use smart::{FlowEnd, SmartFlow};
 +pub use smart::{DEFAULT_LGBM_URL, FlowEnd, SmartFlow, WeightModel, lgbm};
  pub use strategy::Strategy;
  pub use views::{GroupView, NodeStateView, NodeView, ProxyView, ProxyViews};
 diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
-index a54f3e3..09efaf2 100644
+index 2d3616b..3168160 100644
 --- a/crates/group/src/outbounds/build.rs
 +++ b/crates/group/src/outbounds/build.rs
-@@ -71,6 +71,7 @@ fn policy_of(def: &GroupDef) -> Policy {
+@@ -70,6 +70,7 @@ fn policy_of(def: &GroupDef) -> Policy {
          GroupKind::Smart => Policy::Smart {
              tolerance: def.tolerance,
              priority: Priority::compile(&def.policy_priority),
@@ -461,7 +480,7 @@ index a54f3e3..09efaf2 100644
          GroupKind::Fallback => Policy::Fallback,
          GroupKind::LoadBalance => {
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index 7047acc..cc5235e 100644
+index 7047acc..f3cbe99 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -6,7 +6,7 @@ use concord_common::{CoreError, FlowMeta, Network};
@@ -473,7 +492,7 @@ index 7047acc..cc5235e 100644
  use crate::node::Node;
  use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
  use crate::strategy::destination_key;
-@@ -115,16 +115,71 @@ impl Outbounds {
+@@ -115,16 +115,73 @@ impl Outbounds {
      }
  
      pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>, tls: bool) -> Option<SmartFlow> {
@@ -529,7 +548,9 @@ index 7047acc..cc5235e 100644
 +        }
 +    }
 +
-+    pub fn smart_weights(&self) -> std::collections::HashMap<String, std::collections::HashMap<String, f64>> {
++    pub fn smart_weights(
++        &self,
++    ) -> std::collections::HashMap<String, std::collections::HashMap<String, f64>> {
 +        let mut all = std::collections::HashMap::new();
 +        for group in &self.groups {
 +            if let Some(owner) = group.smart() {
@@ -547,7 +568,7 @@ index 7047acc..cc5235e 100644
      pub(crate) fn smart_epochs(&self) -> Vec<Option<u64>> {
          self.groups
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
-index 3271eb4..5efd8d6 100644
+index ab3d265..86c1bba 100644
 --- a/crates/group/src/shared.rs
 +++ b/crates/group/src/shared.rs
 @@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
@@ -566,16 +587,16 @@ index 3271eb4..5efd8d6 100644
  
  const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
  
-@@ -31,6 +33,7 @@ pub(crate) struct Shared {
-     pub refresh: Notify,
+@@ -32,6 +34,7 @@ pub(crate) struct Shared {
+     pub provider_retired: Arc<tokio::sync::Mutex<bool>>,
      loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
      pub missing_reported: AtomicBool,
 +    pub smart_model: Arc<ArcSwapOption<WeightModel>>,
  }
  
  impl Shared {
-@@ -48,6 +51,7 @@ impl Shared {
-             refresh: Notify::new(),
+@@ -50,6 +53,7 @@ impl Shared {
+             provider_retired: Arc::new(tokio::sync::Mutex::new(false)),
              loop_reports: Mutex::new(HashMap::new()),
              missing_reported: AtomicBool::new(false),
 +            smart_model: Arc::new(ArcSwapOption::empty()),
@@ -708,10 +729,10 @@ index e0aebab..d233fde 100644
      }
 diff --git a/crates/group/src/smart/lgbm.rs b/crates/group/src/smart/lgbm.rs
 new file mode 100644
-index 0000000..e96e7a2
+index 0000000..75780c5
 --- /dev/null
 +++ b/crates/group/src/smart/lgbm.rs
-@@ -0,0 +1,2189 @@
+@@ -0,0 +1,2461 @@
 +//! Pure-Rust LightGBM v4 inference engine and feature pipeline compatible with
 +//! vernesong/mihomo's `Model.bin` (including embedded `[transforms]` scalers) and
 +//! heuristic fallback weight calculation.
@@ -1054,7 +1075,8 @@ index 0000000..e96e7a2
 +impl WeightModel {
 +    pub fn load_from_file(path: &Path) -> io::Result<Self> {
 +        let mut file = File::open(path)?;
-+        let transforms = load_transforms_tail(&mut file).unwrap_or_else(|_| FeatureTransforms::disabled());
++        let transforms =
++            load_transforms_tail(&mut file).unwrap_or_else(|_| FeatureTransforms::disabled());
 +        file.seek(SeekFrom::Start(0))?;
 +        let ensemble = parse_ensemble(BufReader::new(file))?;
 +        Ok(WeightModel {
@@ -1066,7 +1088,8 @@ index 0000000..e96e7a2
 +    pub fn load_from_bytes(bytes: &[u8]) -> io::Result<Self> {
 +        let tail_start = bytes.len().saturating_sub(16384);
 +        let tail = String::from_utf8_lossy(bytes.get(tail_start..).unwrap_or(bytes));
-+        let transforms = parse_transforms_tail(&tail).unwrap_or_else(|_| FeatureTransforms::disabled());
++        let transforms =
++            parse_transforms_tail(&tail).unwrap_or_else(|_| FeatureTransforms::disabled());
 +        let ensemble = parse_ensemble(BufReader::new(bytes))?;
 +        Ok(WeightModel {
 +            ensemble,
@@ -1148,7 +1171,11 @@ index 0000000..e96e7a2
 +            }
 +            continue;
 +        }
-+        if line.starts_with('[') || line.starts_with("end of trees") || line.starts_with("feature_importances") || line.starts_with("parameters:") {
++        if line.starts_with('[')
++            || line.starts_with("end of trees")
++            || line.starts_with("feature_importances")
++            || line.starts_with("parameters:")
++        {
 +            if saw_any {
 +                break;
 +            }
@@ -1424,8 +1451,7 @@ index 0000000..e96e7a2
 +            .get(idx)
 +            .ok_or_else(|| parse_err("right_child out of range"))?;
 +        let mut flags = convert_missing_flags(dt)?;
-+        let feat = u16::try_from(raw_feat)
-+            .map_err(|_| parse_err("split_feature exceeds u16"))?;
++        let feat = u16::try_from(raw_feat).map_err(|_| parse_err("split_feature exceeds u16"))?;
 +        let thresh = if dt & 1 != 0 {
 +            flags |= FLAG_CATEGORICAL;
 +            let cat_idx = raw_thresh as usize;
@@ -1933,18 +1959,66 @@ index 0000000..e96e7a2
 +
 +fn geo_category(code: &str) -> Option<i32> {
 +    Some(match code {
-+        "CN" => 100, "HK" => 101, "TW" => 102, "JP" => 103, "KR" => 104,
-+        "SG" => 105, "US" => 106, "CA" => 107, "GB" => 108, "DE" => 109,
-+        "FR" => 110, "RU" => 111, "AU" => 112, "IN" => 113, "BR" => 114,
-+        "IT" => 115, "ES" => 116, "NL" => 117, "SE" => 118, "CH" => 119,
-+        "PL" => 120, "TR" => 121, "MX" => 122, "ZA" => 123, "AR" => 124,
-+        "ID" => 125, "TH" => 126, "VN" => 127, "PH" => 128, "MY" => 129,
-+        "MO" => 130, "AE" => 131, "AT" => 132, "BD" => 133, "BE" => 134,
-+        "CL" => 135, "CO" => 136, "CZ" => 137, "DK" => 138, "EG" => 139,
-+        "FI" => 140, "GR" => 141, "IE" => 142, "IL" => 143, "IS" => 144,
-+        "KE" => 145, "KH" => 146, "KZ" => 147, "LK" => 148, "LU" => 149,
-+        "MA" => 150, "MM" => 151, "NG" => 152, "NO" => 153, "NZ" => 154,
-+        "PE" => 155, "PK" => 156, "PT" => 157, "RO" => 158, "SA" => 159,
++        "CN" => 100,
++        "HK" => 101,
++        "TW" => 102,
++        "JP" => 103,
++        "KR" => 104,
++        "SG" => 105,
++        "US" => 106,
++        "CA" => 107,
++        "GB" => 108,
++        "DE" => 109,
++        "FR" => 110,
++        "RU" => 111,
++        "AU" => 112,
++        "IN" => 113,
++        "BR" => 114,
++        "IT" => 115,
++        "ES" => 116,
++        "NL" => 117,
++        "SE" => 118,
++        "CH" => 119,
++        "PL" => 120,
++        "TR" => 121,
++        "MX" => 122,
++        "ZA" => 123,
++        "AR" => 124,
++        "ID" => 125,
++        "TH" => 126,
++        "VN" => 127,
++        "PH" => 128,
++        "MY" => 129,
++        "MO" => 130,
++        "AE" => 131,
++        "AT" => 132,
++        "BD" => 133,
++        "BE" => 134,
++        "CL" => 135,
++        "CO" => 136,
++        "CZ" => 137,
++        "DK" => 138,
++        "EG" => 139,
++        "FI" => 140,
++        "GR" => 141,
++        "IE" => 142,
++        "IL" => 143,
++        "IS" => 144,
++        "KE" => 145,
++        "KH" => 146,
++        "KZ" => 147,
++        "LK" => 148,
++        "LU" => 149,
++        "MA" => 150,
++        "MM" => 151,
++        "NG" => 152,
++        "NO" => 153,
++        "NZ" => 154,
++        "PE" => 155,
++        "PK" => 156,
++        "PT" => 157,
++        "RO" => 158,
++        "SA" => 159,
 +        "UA" => 160,
 +        _ => return None,
 +    })
@@ -1973,75 +2047,260 @@ index 0000000..e96e7a2
 +}
 +
 +const DNS_KEYWORDS: &[&str] = &[
-+    "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
-+    "208.67.222.222", "208.67.220.220", "dns.google", "dns.google.com",
-+    "cloudflare-dns.com", "dns.cloudflare.com", "one.one.one.one",
-+    "family.cloudflare-dns.com", "security.cloudflare-dns.com",
-+    "dns.quad9.net", "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net",
-+    "doh.opendns.com", "doh.familyshield.opendns.com", "doh.sandbox.opendns.com",
-+    "mozilla.cloudflare-dns.com", "firefox.dns.nextdns.io", "nextdns.io",
-+    "dns.adguard.com", "dns-family.adguard.com", "dns-unfiltered.adguard.com",
-+    "doh.cleanbrowsing.org", "family-filter-dns.cleanbrowsing.org",
-+    "dot.cloudflare-dns.com", "dot.alidns.com", "dot.dns.sb", "dot.360.cn",
-+    "doh.pub", "dns.pub", "doh.360.cn", "dns.alidns.com", "doh.alidns.com",
-+    "doh.dns.sb", "rubyfish.cn", "dns.rubyfish.cn", "pdns.fkgfw.cf",
-+    "commons.host", "odvr.nic.cz", "doh.libredns.gr", "dns.digitale-gesellschaft.ch",
-+    "dns.switch.ch", "jp.tiar.app", "jp.tiarap.org", "kaitain.restena.lu",
-+    "dns.twnic.tw", "dns.hinet.net", "dns", "doh", "doq", "dot", "resolver",
-+    "nameserver", "recursive", "authoritative", "secure-dns", "private-dns",
++    "8.8.8.8",
++    "8.8.4.4",
++    "1.1.1.1",
++    "1.0.0.1",
++    "9.9.9.9",
++    "149.112.112.112",
++    "208.67.222.222",
++    "208.67.220.220",
++    "dns.google",
++    "dns.google.com",
++    "cloudflare-dns.com",
++    "dns.cloudflare.com",
++    "one.one.one.one",
++    "family.cloudflare-dns.com",
++    "security.cloudflare-dns.com",
++    "dns.quad9.net",
++    "dns9.quad9.net",
++    "dns10.quad9.net",
++    "dns11.quad9.net",
++    "doh.opendns.com",
++    "doh.familyshield.opendns.com",
++    "doh.sandbox.opendns.com",
++    "mozilla.cloudflare-dns.com",
++    "firefox.dns.nextdns.io",
++    "nextdns.io",
++    "dns.adguard.com",
++    "dns-family.adguard.com",
++    "dns-unfiltered.adguard.com",
++    "doh.cleanbrowsing.org",
++    "family-filter-dns.cleanbrowsing.org",
++    "dot.cloudflare-dns.com",
++    "dot.alidns.com",
++    "dot.dns.sb",
++    "dot.360.cn",
++    "doh.pub",
++    "dns.pub",
++    "doh.360.cn",
++    "dns.alidns.com",
++    "doh.alidns.com",
++    "doh.dns.sb",
++    "rubyfish.cn",
++    "dns.rubyfish.cn",
++    "pdns.fkgfw.cf",
++    "commons.host",
++    "odvr.nic.cz",
++    "doh.libredns.gr",
++    "dns.digitale-gesellschaft.ch",
++    "dns.switch.ch",
++    "jp.tiar.app",
++    "jp.tiarap.org",
++    "kaitain.restena.lu",
++    "dns.twnic.tw",
++    "dns.hinet.net",
++    "dns",
++    "doh",
++    "doq",
++    "dot",
++    "resolver",
++    "nameserver",
++    "recursive",
++    "authoritative",
++    "secure-dns",
++    "private-dns",
 +];
 +
 +const API_KEYWORDS: &[&str] = &[
-+    "api.cloudflare.com", "api.amazonaws.com", "api.azure.com", "googleapis.com",
-+    "api.fastly.com", "api.maxcdn.com", "api.keycdn.com", "api.bunnycdn.com",
-+    "api.digitalocean.com", "api.vultr.com", "api.linode.com", "api.hetzner.com",
-+    "amazonaws.com", "api.vercel.com", "api.netlify.com", "api.heroku.com",
-+    "api.railway.app", "api.render.com", "api.fly.io", "registry.npmjs.org",
-+    "pypi.org", "hub.docker.com", "registry.docker.io", "rubygems.org", "crates.io",
-+    "api.datadog.com", "api.newrelic.com", "api.segment.com", "api.mixpanel.com",
-+    "api.amplitude.com", "api.hotjar.com", "api.sentry.io", "api.rollbar.com",
-+    "api.auth0.com", "api.okta.com", "api.twilio.com", "api.sendgrid.com",
-+    "api.mailgun.com", "api.stripe.com", "ecs.aliyuncs.com", "api.qcloud.com",
-+    "api.ucloud.cn", "api.huaweicloud.com", "api.baidubce.com", "api.volcengine.com",
-+    "gateway.", "api-gateway.", "apigateway.", "/api/", "/v1/", "/v2/", "/v3/",
-+    "/v4/", "/rest/", "/graphql/", "rest.", "graphql.", "webhook.", "rpc.",
++    "api.cloudflare.com",
++    "api.amazonaws.com",
++    "api.azure.com",
++    "googleapis.com",
++    "api.fastly.com",
++    "api.maxcdn.com",
++    "api.keycdn.com",
++    "api.bunnycdn.com",
++    "api.digitalocean.com",
++    "api.vultr.com",
++    "api.linode.com",
++    "api.hetzner.com",
++    "amazonaws.com",
++    "api.vercel.com",
++    "api.netlify.com",
++    "api.heroku.com",
++    "api.railway.app",
++    "api.render.com",
++    "api.fly.io",
++    "registry.npmjs.org",
++    "pypi.org",
++    "hub.docker.com",
++    "registry.docker.io",
++    "rubygems.org",
++    "crates.io",
++    "api.datadog.com",
++    "api.newrelic.com",
++    "api.segment.com",
++    "api.mixpanel.com",
++    "api.amplitude.com",
++    "api.hotjar.com",
++    "api.sentry.io",
++    "api.rollbar.com",
++    "api.auth0.com",
++    "api.okta.com",
++    "api.twilio.com",
++    "api.sendgrid.com",
++    "api.mailgun.com",
++    "api.stripe.com",
++    "ecs.aliyuncs.com",
++    "api.qcloud.com",
++    "api.ucloud.cn",
++    "api.huaweicloud.com",
++    "api.baidubce.com",
++    "api.volcengine.com",
++    "gateway.",
++    "api-gateway.",
++    "apigateway.",
++    "/api/",
++    "/v1/",
++    "/v2/",
++    "/v3/",
++    "/v4/",
++    "/rest/",
++    "/graphql/",
++    "rest.",
++    "graphql.",
++    "webhook.",
++    "rpc.",
 +];
 +
 +const GAME_KEYWORDS: &[&str] = &[
-+    "game", "play.google", "steam", "xbox", "playstation", "nintendo", "ea.com",
-+    "riotcdn", "blizzard", "ubisoft", "epic", "cod.", "callofduty", "minecraft",
-+    "roblox", "pubg", "fortnite", "valorant", "riotgames", "leagueoflegends",
-+    "warzone", "apex", "apexlegends", "overwatch", "dota", "csgo",
-+    "counterstrike", "hearthstone", "battlenet", "battle.net", "genshin",
-+    "mihoyo", "hoyoverse", "lol", "arenaofvalor", "honorofkings",
++    "game",
++    "play.google",
++    "steam",
++    "xbox",
++    "playstation",
++    "nintendo",
++    "ea.com",
++    "riotcdn",
++    "blizzard",
++    "ubisoft",
++    "epic",
++    "cod.",
++    "callofduty",
++    "minecraft",
++    "roblox",
++    "pubg",
++    "fortnite",
++    "valorant",
++    "riotgames",
++    "leagueoflegends",
++    "warzone",
++    "apex",
++    "apexlegends",
++    "overwatch",
++    "dota",
++    "csgo",
++    "counterstrike",
++    "hearthstone",
++    "battlenet",
++    "battle.net",
++    "genshin",
++    "mihoyo",
++    "hoyoverse",
++    "lol",
++    "arenaofvalor",
++    "honorofkings",
 +];
 +
 +const COMM_KEYWORDS: &[&str] = &[
-+    "meet", "zoom", "teams", "voip", "sip", "call", "chat", "conference", "webex",
-+    "discord", "slack", "telegram", "signal", "whatsapp", "skype", "wechat",
-+    "voicechat", "videocall", "rtc", "webrtc", "jitsi", "mumble", "ventrilo",
-+    "teamspeak", "discord.gg", "meeting", "huddle", "gather", "qq", "msn", "icq",
-+    "line.me", "linecorp", "line-apps", "line-scdn", "kakao", "viber", "imo.im",
++    "meet",
++    "zoom",
++    "teams",
++    "voip",
++    "sip",
++    "call",
++    "chat",
++    "conference",
++    "webex",
++    "discord",
++    "slack",
++    "telegram",
++    "signal",
++    "whatsapp",
++    "skype",
++    "wechat",
++    "voicechat",
++    "videocall",
++    "rtc",
++    "webrtc",
++    "jitsi",
++    "mumble",
++    "ventrilo",
++    "teamspeak",
++    "discord.gg",
++    "meeting",
++    "huddle",
++    "gather",
++    "qq",
++    "msn",
++    "icq",
++    "line.me",
++    "linecorp",
++    "line-apps",
++    "line-scdn",
++    "kakao",
++    "viber",
++    "imo.im",
 +    "element.io",
 +];
 +
 +const STREAMING_KEYWORDS: &[&str] = &[
-+    "youtube", "netflix", "hulu", "spotify", "tiktok", "douyin", "youku", "iqiyi",
-+    "bilibili", "twitch", "hbo", "disney", "vimeo", "vod", "stream", "video",
-+    "media", "movie", "tv", "music", "audio", "cdm", "cdn", "content", "live",
-+    "livestream", "replay", "shorts", "kuaishou", "huya", "douyu", "googlevideo",
-+    "ytimg", "primevideo", "hotstar", "wetv", "kugou", "acfun",
++    "youtube",
++    "netflix",
++    "hulu",
++    "spotify",
++    "tiktok",
++    "douyin",
++    "youku",
++    "iqiyi",
++    "bilibili",
++    "twitch",
++    "hbo",
++    "disney",
++    "vimeo",
++    "vod",
++    "stream",
++    "video",
++    "media",
++    "movie",
++    "tv",
++    "music",
++    "audio",
++    "cdm",
++    "cdn",
++    "content",
++    "live",
++    "livestream",
++    "replay",
++    "shorts",
++    "kuaishou",
++    "huya",
++    "douyu",
++    "googlevideo",
++    "ytimg",
++    "primevideo",
++    "hotstar",
++    "wetv",
++    "kugou",
++    "acfun",
 +];
 +
 +fn looks_like_domain(host: &str) -> bool {
 +    let mut parts = host.split('.');
 +    let mut count = 0usize;
 +    for part in &mut parts {
-+        if part.is_empty()
-+            || !part
-+                .bytes()
-+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-+        {
++        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
 +            return false;
 +        }
 +        count += 1;
@@ -2149,8 +2408,23 @@ index 0000000..e96e7a2
 +fn is_api_port(port: u16) -> bool {
 +    matches!(
 +        port,
-+        3000 | 3001 | 4000 | 4001 | 5000 | 5001 | 6000 | 6001 | 7000 | 7001 | 8000 | 8001 | 8080
-+            | 8443 | 8888 | 9000 | 9001 | 9002
++        3000 | 3001
++            | 4000
++            | 4001
++            | 5000
++            | 5001
++            | 6000
++            | 6001
++            | 7000
++            | 7001
++            | 8000
++            | 8001
++            | 8080
++            | 8443
++            | 8888
++            | 9000
++            | 9001
++            | 9002
 +    )
 +}
 +
@@ -2261,7 +2535,8 @@ index 0000000..e96e7a2
 +    if address_feature == 103 || port_feature == 6 || is_api_port(port) {
 +        return 6;
 +    }
-+    if address_feature == 101 || address_feature == 102 || is_game_port(port) || is_comm_port(port) {
++    if address_feature == 101 || address_feature == 102 || is_game_port(port) || is_comm_port(port)
++    {
 +        return 3;
 +    }
 +    if address_feature == 100 {
@@ -2567,7 +2842,11 @@ index 0000000..e96e7a2
 +    );
 +    let mut params = scene.params();
 +    let time_factor = if input.last_used_unix > 0 {
-+        time_decay(input.last_used_unix, now_unix_secs(), params.min_decay_factor)
++        time_decay(
++            input.last_used_unix,
++            now_unix_secs(),
++            params.min_decay_factor,
++        )
 +    } else {
 +        1.0
 +    };
@@ -2694,7 +2973,9 @@ index 0000000..e96e7a2
 +    };
 +
 +    let w = base_weight
-+        * (1.0 + tf * params.traffic_weight + duration_factor * params.duration_weight
++        * (1.0
++            + tf * params.traffic_weight
++            + duration_factor * params.duration_weight
 +            + quality_bonus * params.quality_weight
 +            - loss_factor * params.loss_weight)
 +        * priority_factor;
@@ -2851,10 +3132,10 @@ index 0000000..e96e7a2
 +
 +    #[test]
 +    fn smart_state_with_lightgbm_scores_and_flushes_weights() {
++        use super::super::{FlowEnd, Settings, SmartState, Stamp};
++        use arc_swap::ArcSwapOption;
 +        use std::sync::Arc;
 +        use std::time::Duration;
-+        use arc_swap::ArcSwapOption;
-+        use super::super::{FlowEnd, Settings, SmartState, Stamp};
 +
 +        let model = Arc::new(WeightModel::load_from_bytes(TINY_MODEL.as_bytes()).unwrap());
 +        let slot = Arc::new(ArcSwapOption::from(Some(model)));
@@ -2875,20 +3156,32 @@ index 0000000..e96e7a2
 +
 +        // Give 'a' 3 successes (TINY_MODEL returns 0.4) and 'b' 10 successes (TINY_MODEL returns 0.8).
 +        for _ in 0..3 {
-+            let tap = state.flow_with_meta(names[0].clone(), Arc::from("example.com"), false, 443, None);
++            let tap =
++                state.flow_with_meta(names[0].clone(), Arc::from("example.com"), false, 443, None);
 +            tap.on_upload_bytes(1024);
 +            tap.on_download_bytes(4096);
-+            let _ = tap.finish(FlowEnd { download: 4096, remote_first: Some(true), cancelled: false });
++            let _ = tap.finish(FlowEnd {
++                download: 4096,
++                remote_first: Some(true),
++                cancelled: false,
++            });
 +        }
 +        for _ in 0..10 {
-+            let tap = state.flow_with_meta(names[1].clone(), Arc::from("example.com"), false, 443, None);
++            let tap =
++                state.flow_with_meta(names[1].clone(), Arc::from("example.com"), false, 443, None);
 +            tap.on_upload_bytes(1024);
 +            tap.on_download_bytes(4096);
-+            let _ = tap.finish(FlowEnd { download: 4096, remote_first: Some(true), cancelled: false });
++            let _ = tap.finish(FlowEnd {
++                download: 4096,
++                remote_first: Some(true),
++                cancelled: false,
++            });
 +        }
 +
 +        let weights = state.smart_weights(&view);
-+        assert!(weights.get("b").copied().unwrap_or(0.0) > weights.get("a").copied().unwrap_or(0.0));
++        assert!(
++            weights.get("b").copied().unwrap_or(0.0) > weights.get("a").copied().unwrap_or(0.0)
++        );
 +
 +        // Now 'b' effective score (120 / 0.8 = 150) beats 'a' (100 / 0.4 = 250)!
 +        let (idx_after, _) = state.pick(now, None, &view, None, true);
@@ -2902,7 +3195,7 @@ index 0000000..e96e7a2
 +    }
 +}
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index e5dc74c..4296ea5 100644
+index 68daa20..1908456 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
 @@ -7,6 +7,7 @@ mod book;
@@ -2935,7 +3228,7 @@ index e5dc74c..4296ea5 100644
  use node::Rtt;
  #[cfg(test)]
  pub(crate) use node::take_exp2_calls;
-@@ -117,19 +121,59 @@ pub(crate) enum FailKind {
+@@ -116,19 +120,59 @@ pub(crate) enum FailKind {
  
  pub(crate) struct SmartState {
      settings: Settings,
@@ -2995,7 +3288,7 @@ index e5dc74c..4296ea5 100644
      /// TCP with a site key, or UDP (`site` `None`). `touch` false is read-only: no memory update, no judgement
      /// and no actions. `candidates` is every member, ejected ones included.
      pub fn pick(
-@@ -162,6 +206,7 @@ impl SmartState {
+@@ -161,6 +205,7 @@ impl SmartState {
              book.default.as_deref(),
              tolerance,
              touch,
@@ -3003,7 +3296,7 @@ index e5dc74c..4296ea5 100644
          );
          if touch {
              let default = candidates.name(summary.global);
-@@ -191,19 +236,26 @@ impl SmartState {
+@@ -190,19 +235,26 @@ impl SmartState {
                                  now,
                              )
                          });
@@ -3033,7 +3326,7 @@ index e5dc74c..4296ea5 100644
                              )
                          }
                      }
-@@ -235,6 +287,7 @@ impl SmartState {
+@@ -234,6 +286,7 @@ impl SmartState {
              book.default.as_deref(),
              f64::from(self.settings.tolerance_ms),
              false,
@@ -3041,7 +3334,7 @@ index e5dc74c..4296ea5 100644
          )
          .global
      }
-@@ -406,7 +459,13 @@ impl SmartState {
+@@ -405,7 +458,13 @@ impl SmartState {
          exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
@@ -3056,7 +3349,7 @@ index e5dc74c..4296ea5 100644
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
          let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
-@@ -442,9 +501,21 @@ impl SmartState {
+@@ -441,9 +500,21 @@ impl SmartState {
          order
      }
  
@@ -3079,7 +3372,7 @@ index e5dc74c..4296ea5 100644
      }
  
      pub(super) fn flow_uploaded(&self, flow: &flow::FlowRef<'_>, now: Stamp) {
-@@ -462,9 +533,96 @@ impl SmartState {
+@@ -461,9 +532,97 @@ impl SmartState {
          answered: bool,
          end: &FlowEnd,
      ) -> Actions {
@@ -3120,12 +3413,12 @@ index e5dc74c..4296ea5 100644
 +                if dl_rate_kb > node_state.lgbm.history_max_download_kb {
 +                    node_state.lgbm.history_max_download_kb = dl_rate_kb;
 +                }
-+                node_state.lgbm.history_duration_min = if node_state.lgbm.history_duration_min == 0.0
-+                {
-+                    dur_min
-+                } else {
-+                    0.8 * node_state.lgbm.history_duration_min + 0.2 * dur_min
-+                };
++                node_state.lgbm.history_duration_min =
++                    if node_state.lgbm.history_duration_min == 0.0 {
++                        dur_min
++                    } else {
++                        0.8 * node_state.lgbm.history_duration_min + 0.2 * dur_min
++                    };
 +                node_state.lgbm.last_used_unix = unix_now;
 +
 +                let connect_ms = node_state.connect.map_or(0, |r| r.srtt.round() as i64);
@@ -3172,7 +3465,8 @@ index e5dc74c..4296ea5 100644
 +            if weight.is_finite() && weight > 0.0 {
 +                let mut book = lock(&self.book);
 +                book.node_mut(flow.node, now).lgbm.weight = Some(weight);
-+                book.sites.set_lgbm_weight(flow.site, flow.node, weight, now);
++                book.sites
++                    .set_lgbm_weight(flow.site, flow.node, weight, now);
 +            }
 +        }
 +        actions
@@ -3484,7 +3778,7 @@ index 7afea4d..95a8e61 100644
      pub fn overdue(&mut self, now: Stamp, limit: Duration) -> Vec<(Arc<str>, Arc<str>, Duration)> {
          let mut out = Vec::new();
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index 7eae8d2..a993e6a 100644
+index 543aef3..f87a6b7 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -27,12 +27,12 @@ pub(crate) struct SmartMeter<'a> {
@@ -3502,7 +3796,7 @@ index 7eae8d2..a993e6a 100644
      }
  }
  
-@@ -56,9 +56,19 @@ pub(crate) fn tap(
+@@ -56,9 +56,15 @@ pub(crate) fn tap(
          return None;
      }
      let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref())?;
@@ -3510,11 +3804,7 @@ index 7eae8d2..a993e6a 100644
 -        .outbounds
 -        .smart_flow(&decision.chain, &site, head.first() == Some(&TLS_RECORD))
 +    let dst_port = flow.meta.dst.port();
-+    let dst_ip = flow
-+        .meta
-+        .dst
-+        .ip()
-+        .map(|ip| Arc::from(ip.to_string()));
++    let dst_ip = flow.meta.dst.ip().map(|ip| Arc::from(ip.to_string()));
 +    runtime.outbounds.smart_flow_with_meta(
 +        &decision.chain,
 +        &site,

@@ -88,6 +88,19 @@ function isMuted(sig) {
 }
 
 const CSS_VER = '__NK_CSS_VER__';
+const softLoadingViews = new Set();
+
+function isSoftLoadingView(viewName) {
+    return softLoadingViews.has(viewName);
+}
+
+function loadTailscalePanel(panel, classic) {
+    return L.require('tools.nikkic-tailscale').then(function (tailscale) {
+        if (panel.isConnected) panel.replaceChildren(tailscale.render(classic));
+    }).catch(function () {
+        panel.textContent = _('Could not load Tailscale settings. Reload the page to retry.');
+    });
+}
 
 function ensureStyles() {
     if (typeof document === 'undefined' || !document.head || !document.getElementById) return;
@@ -134,7 +147,13 @@ async function navigateTo(tabId, pushHistory) {
     }
     const prevRoot = activeRoot;
     try {
-        const mod = await L.require('view.nikkic.' + tab.view);
+        let mod;
+        softLoadingViews.add(tab.view);
+        try {
+            mod = await L.require('view.nikkic.' + tab.view);
+        } finally {
+            softLoadingViews.delete(tab.view);
+        }
         const data = mod.load ? await mod.load() : null;
         if (token !== navToken) return;
         const nextRoot = await mod.render(data);
@@ -166,12 +185,12 @@ function bindPopstate() {
             if (!a || (activeRoot.contains && activeRoot.contains(a))) return;
             const href = a.getAttribute('href') || '';
             const m = href.match(/\/admin\/services\/nikkic(?:\/(config|profile|mixin|proxy|editor|log))?\/?(?:[?#].*)?$/);
-            if (!m) return;
+            if (!m || !m[1] || m[1] === activeTabId) return;
             ev.preventDefault();
             if (a.blur) a.blur();
             const openMenu = a.closest && a.closest('.dropdown.open');
             if (openMenu && openMenu.classList) openMenu.classList.remove('open');
-            navigateTo(m[1] || 'config', true);
+            navigateTo(m[1], true);
         });
     }
 }
@@ -661,21 +680,23 @@ function formatSize(bytes) {
 function parseSizeToGB(raw) {
     if (raw == null || raw === '') return null;
     const s = String(raw).trim();
-    const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)?$/i);
+    const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*((?:[KMGTP]i?)?B)?$/i);
     if (!m) return null;
     const v = parseFloat(m[1]);
-    const u = (m[2] || '').toUpperCase();
-    if (u.startsWith('T')) return v * 1024;
-    if (u.startsWith('G')) return v;
-    if (u.startsWith('M')) return v / 1024;
-    if (u.startsWith('K')) return v / (1024 * 1024);
+    if (!Number.isFinite(v)) return null;
+    if (m[2]) {
+        const exponent = 'BKMGTP'.indexOf(m[2][0].toUpperCase());
+        return v * Math.pow(1024, exponent - 3);
+    }
     if (v > 1048576) return v / (1024 * 1024 * 1024);
     return v;
 }
 
 function formatGB(gb) {
     if (gb == null || isNaN(gb)) return '0 GB';
+    if (gb >= 1024 * 1024) return (gb / (1024 * 1024)).toFixed(2) + ' PB';
     if (gb >= 1024) return (gb / 1024).toFixed(2) + ' TB';
+    if (gb > 0 && gb < 1) return formatSize(gb * 1024 * 1024 * 1024);
     return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + ' GB';
 }
 
@@ -863,6 +884,8 @@ function createShell(opts) {
             setLiveState(_('Update installed. Restart the service to apply it.'), 'var(--sp-warning)', false);
         } else if (st && st.state === 'rules-pending') {
             setLiveState(_('Rule sets pending') + ' (' + (st.pending || 0) + ')', 'var(--sp-warning)', true);
+        } else if (st && st.state === 'listener-unavailable') {
+            setLiveState(_('A core listener failed to start. Check the core log.'), 'var(--sp-warning)', false);
         } else if (st && st.running) {
             setLiveState(_('Core API unavailable'), 'var(--sp-warning)', false);
         } else {
@@ -924,7 +947,7 @@ function createShell(opts) {
     }
 
     function applyWarnings(report) {
-        if (feedPriority === 'upgrade' || feedPriority === 'prompt') return;
+        if (feedPriority === 'upgrade' || feedPriority === 'prompt' || feedPriority === 'save-error') return;
         const items = [];
         let title = '';
         let isError = false;
@@ -1011,6 +1034,10 @@ function createShell(opts) {
         feedEl.replaceChildren(...(Array.isArray(nodes) ? nodes : (nodes ? [nodes] : [])));
     }
 
+    function clearSaveError() {
+        if (feedPriority === 'save-error') setFeed('none', false, []);
+    }
+
     function setDirtyCount(n) {
         const count = Number(n) || 0;
         dirtyPill.classList.toggle('nk-hidden', count === 0);
@@ -1046,6 +1073,7 @@ function createShell(opts) {
         applyStatus: applyStatus,
         applyWarnings: applyWarnings,
         setFeed: setFeed,
+        clearSaveError: clearSaveError,
         setBusy: setBusy,
         endBusy: endBusy,
         isRunning: function () { return latestRunning; }
@@ -1102,7 +1130,11 @@ async function commitUci() {
 // Finalized Save Rule:
 // - If running: save UCI, then smoothly reload (正在重载… -> 服务运行中, never flashing red)
 // - If stopped: save UCI only, do NOT start or reload
+const pendingSaves = new WeakSet();
+
 async function saveWithSmartReload(shell, saveTask) {
+    if (pendingSaves.has(shell)) return;
+    pendingSaves.add(shell);
     const wasRunning = shell.isRunning();
     shell.saveBtn.disabled = true;
     try {
@@ -1111,16 +1143,24 @@ async function saveWithSmartReload(shell, saveTask) {
             shell.setBusy(_('Reloading...'), 'var(--sp-cobalt)');
             await nikkic.reload();
             const ov = await nikkic.overview('');
+            if (ov.status?.state === 'listener-unavailable')
+                throw new Error(_('A core listener failed to start. Check the core log.'));
             shell.endBusy(ov.status);
+            shell.clearSaveError();
             shell.applyWarnings(ov.warnings);
+        } else {
+            shell.clearSaveError();
         }
     } catch (err) {
         const ov = await nikkic.overview('').catch(function () { return null; });
         shell.endBusy(ov && ov.status);
-        shell.setFeed('prompt', false, [
+        shell.saveBtn.disabled = false;
+        shell.setFeed('save-error', false, [
             E('div', { style: 'color:var(--sp-danger);font-weight:600;' }, String(err && err.message ? err.message : err))
         ]);
         throw err;
+    } finally {
+        pendingSaves.delete(shell);
     }
 }
 
@@ -1131,6 +1171,8 @@ return baseclass.extend({
     isClassicMode: isClassicMode,
     setClassicMode: setClassicMode,
     delegateClassic: delegateClassic,
+    isSoftLoadingView: isSoftLoadingView,
+    loadTailscalePanel: loadTailscalePanel,
     navigateTo: navigateTo,
     createShell: createShell,
     createEnableBtn: createEnableBtn,

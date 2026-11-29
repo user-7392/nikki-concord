@@ -116,6 +116,10 @@ if [ "${1:-}" = --prepare ]; then
     mv -f "$controller" "$controller_profile"
     exit
 fi
+# The core owns its working config under core/. Reloads read the published snapshot.
+if [ -r "$run/.profile/core/config.yaml" ]; then
+    core_profile="$run/.profile/core/config.yaml"
+fi
 if [ "${1:-}" = -t ]; then
     exec "$core_bin" -t -c "$core_profile" --home "$core_home"
 fi
@@ -128,8 +132,15 @@ fi
 if [ "$core_bin" != "$runtime/concord" ]; then
     rm -f "$runtime/concord"
 fi
+export CONCORD_TSNET_EXPLICIT=1
+unset CONCORD_TSNET_LIB CONCORD_TSNET_PRELOADED
 export NIKKIC_CONTROLLER_CONFIG="$controller_profile"
 mkdir -p "$runtime/health"
 chmod 700 "$runtime/health"
 export NIKKIC_STATUS_SOCKET="$runtime/health/status.sock"
+if [ -f "${NIKKIC_TSNET_DIR:-/etc/nikkic/tsnet}/enabled" ] &&
+    tsnet_lib=$("$(dirname "$0")/tailscale.sh" path); then
+    export CONCORD_TSNET_LIB="$tsnet_lib" CONCORD_TSNET_PRELOADED=1
+    LD_PRELOAD="$tsnet_lib" exec "$core_bin" "$@"
+fi
 exec "$core_bin" "$@"

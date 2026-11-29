@@ -119,21 +119,22 @@ const appSpec = {
         }
 
         async function commitDraft() {
-            if (draft.profile !== initial.profile) uci.set('nikkic', 'config', 'profile', draft.profile || '');
-            if (draft.fast_reload !== initial.fast_reload) uci.set('nikkic', 'procd', 'fast_reload', draft.fast_reload ? '1' : '0');
-            if (draft.core_only !== initial.core_only) uci.set('nikkic', 'config', 'core_only', draft.core_only ? '1' : '0');
-            if (draft.scheduled_restart !== initial.scheduled_restart) uci.set('nikkic', 'config', 'scheduled_restart', draft.scheduled_restart ? '1' : '0');
-            if (draft.scheduled_restart_cron !== initial.scheduled_restart_cron) uci.set('nikkic', 'config', 'scheduled_restart_cron', draft.scheduled_restart_cron || '0 3 * * *');
-            if (draft.start_delay !== initial.start_delay) uci.set('nikkic', 'config', 'start_delay', draft.start_delay || '0');
+            const submitted = Object.assign({}, draft);
+            if (submitted.profile !== initial.profile) uci.set('nikkic', 'config', 'profile', submitted.profile || '');
+            if (submitted.fast_reload !== initial.fast_reload) uci.set('nikkic', 'procd', 'fast_reload', submitted.fast_reload ? '1' : '0');
+            if (submitted.core_only !== initial.core_only) uci.set('nikkic', 'config', 'core_only', submitted.core_only ? '1' : '0');
+            if (submitted.scheduled_restart !== initial.scheduled_restart) uci.set('nikkic', 'config', 'scheduled_restart', submitted.scheduled_restart ? '1' : '0');
+            if (submitted.scheduled_restart_cron !== initial.scheduled_restart_cron) uci.set('nikkic', 'config', 'scheduled_restart_cron', submitted.scheduled_restart_cron || '0 3 * * *');
+            if (submitted.start_delay !== initial.start_delay) uci.set('nikkic', 'config', 'start_delay', submitted.start_delay || '0');
             RLIMIT_FIELDS.forEach(function (f) {
-                if (draft[f.key] === initial[f.key]) return;
-                const v = String(draft[f.key] || '').trim();
+                if (submitted[f.key] === initial[f.key]) return;
+                const v = String(submitted[f.key] || '').trim();
                 if (v) uci.set('nikkic', 'procd', f.key, v);
                 else uci.unset('nikkic', 'procd', f.key);
             });
             await ui.commitUci();
-            initial = Object.assign({}, draft);
-            shell.setDirtyCount(0);
+            initial = submitted;
+            shell.setDirtyCount(countDirty());
         }
 
         let upgradeActive = false;

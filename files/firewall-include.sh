@@ -3,9 +3,9 @@
 . "$IPKG_INSTROOT/etc/nikkic/scripts/include.sh"
 
 [ -f "$TEMP_DIR/hijack-owned" ] || exit 0
-exec 9>"$TEMP_DIR/fw4-include.lock"
+exec 9>>"$TEMP_DIR/fw4-include.lock" || exit 1
 flock -x 9 || exit 1
-[ -f "$TEMP_DIR/hijack-owned" ] || exit 0
+[ -f "$TEMP_DIR/hijack-owned" ] && [ -f "$STARTED_FLAG_PATH" ] || exit 0
 
 device=$(cat "$TEMP_DIR/tun-device" 2>/dev/null || :)
 if [ -z "$device" ]; then

@@ -6,14 +6,10 @@
 
 **[简体中文](README.md) · English**
 
-[![Release](https://img.shields.io/github/v/release/user-7392/nikki-concord?include_prereleases&label=Release&color=blue)](https://github.com/user-7392/nikki-concord/releases/tag/v0.1.0-r32-lgbm)
-[![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%20%7C%2024.10%20%7C%2023.05-00B5E2)](#installation)
-[![Arch](https://img.shields.io/badge/Arch-aarch64%20%7C%20x86__64-555555)](#installation)
-[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-green)](#upstream-projects-and-licenses)
-
-[Disclaimer](#experimental-notice--disclaimer) · [Footprint](#flash-and-memory-usage) · [Installation](#installation) · [Notes](#notes) · [Build](#building-from-source) · [Licenses](#upstream-projects-and-licenses)
-
 </div>
+
+**Experimental Smart LightGBM branch.** The core loads `Model.bin` only when a configured Smart group enables `uselightgbm`. LuCI checks for LightGBM releases.
+
 
 ---
 
@@ -24,7 +20,15 @@
 > - **Intended use & compliance**: This repository only contains open-source integration, build, and packaging scripts. It **does not** include, provide, host, or endorse any proxy nodes, subscriptions, or third-party network services. All code and prebuilt artifacts are provided **"AS IS"** without warranty of any kind, strictly for lawful technical learning, benchmarking, and research. Users assume all risks and responsibility for complying with applicable local laws and regulations.
 > - **No affiliation**: This project is independent and not affiliated with or endorsed by OpenWrt, OpenWrt Nikki, Concord, or Zashboard. All upstream copyrights and licenses remain with their respective authors.
 
-This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki)'s service scripts and LuCI UI into a separate namespace (**Services → Nikki Concord**, isolated UCI config and nftables table) bundled with the [Concord](https://github.com/Vialibrex/concord) core and [Zashboard](https://github.com/Zephyruso/zashboard) for side-by-side evaluation.
+This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki)'s service scripts and LuCI UI into a separate namespace (**Services → Nikki Concord**, isolated UCI config and nftables table) bundled with the [Concord](https://github.com/concord-net/concord) core and [Zashboard](https://github.com/Zephyruso/zashboard) for side-by-side evaluation.
+
+---
+
+## What the experiment measures
+
+This experiment explores how running the Rust-based Concord core affects resource usage and runtime behavior on OpenWrt routers with limited flash and RAM. On a Linksys E8450, it tracks unpacked file size and service memory use at idle, during a short concurrent workload, and after the load stops.
+
+The comparison below records RSS, request completion, and throughput for both deployments under the same isolated workload. The figures reflect how each full deployment behaves under those conditions, including the effects of the core implementation and allocator settings. Long-term stability, CPU overhead, and maximum throughput are still untested in this comparison.
 
 ---
 
@@ -52,93 +56,13 @@ This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nik
 
 ---
 
-## Installation
-
-- **Supported firmware**: **OpenWrt 25.12.x** (`.apk`), and **OpenWrt / ImmortalWrt 23.05 / 24.10** with `opkg` + `firewall4` (`.ipk`; feeds must provide Go `yq` and `rpcd-mod-ucode`; `iptables / fw3` is unsupported).
-- **Testing note**: Only `.apk` has been tested on physical OpenWrt 25.12 hardware; `.ipk` packages were checked for structure and scripts only. Back up your config before installing.
-
-Check architecture: `cat /etc/apk/arch` (25.12+) or `opkg print-architecture` (23.05 / 24.10).
-
-Download from the [**v0.1.0-r32-lgbm release**](https://github.com/user-7392/nikki-concord/releases/tag/v0.1.0-r32-lgbm) (checksums in `SHA256SUMS-r32-lgbm-all`):
-
-| Architecture | OpenWrt 25.12+ (`.apk`) | OpenWrt / ImmortalWrt 23.05 and 24.10 (`.ipk`) |
-| :--- | :--- | :--- |
-| `aarch64_cortex-a53` | `luci-app-nikki-concord-0.1.0l-r32.apk` | `luci-app-nikki-concord-0.1.0l-r32_aarch64_cortex-a53.ipk` |
-| `aarch64_cortex-a72` | `luci-app-nikki-concord-0.1.0l-r32_aarch64_cortex-a72.apk` | `luci-app-nikki-concord-0.1.0l-r32_aarch64_cortex-a72.ipk` |
-| `aarch64_generic` | `luci-app-nikki-concord-0.1.0l-r32_aarch64_generic.apk` | `luci-app-nikki-concord-0.1.0l-r32_aarch64_generic.ipk` |
-| `x86_64` | `luci-app-nikki-concord-0.1.0l-r32_x86_64.apk` | `luci-app-nikki-concord-0.1.0l-r32_x86_64.ipk` |
-
-> [!NOTE]
-> This branch provides the experimental LightGBM build. Check Update only selects LightGBM releases.
-
-Upload to your router and install (disabled by default; enable under **Services → Nikki Concord** after stopping other transparent proxies):
-
-```sh
-# OpenWrt 25.12+ (apk)
-apk add --allow-untrusted ./package.apk
-
-# OpenWrt / ImmortalWrt 23.05 and 24.10 (opkg)
-opkg update && opkg install ./package.ipk
-```
-
----
-
 ## Notes
 
-Full protocol and field list: [Concord compatibility](https://github.com/Vialibrex/concord/blob/faaadad9c93d1967d44a65732bfcb02b7a93aefc/docs/compatibility.md).
+Full protocol and field list: [Concord compatibility](https://github.com/concord-net/concord/blob/0a3bd247f9f82188a1069ca13d54ffefd8635901/docs/compatibility.md).
 
-- **TUN**: Configure via top-level `tun:` (`type: tun` in `listeners` is not opened); `mips`, `mixed`, `system`, and `gvisor` all map to Concord's userspace stack.
-- **Rule sets & GeoIP**: Place local providers under `/etc/nikkic/run/core/` with relative paths; `SAFE_PATHS`, custom `GeoIP.dat`, and `BundleMRS.7z` are unsupported.
-- **DNS**: `dns.fallback-filter` defaults to `geoip: false`; `dhcp://<interface>` is handled as `system://`—use explicit upstreams if dnsmasq forwards to Concord.
-- **Dashboard & Fast Reload**: Non-loopback controllers require an API secret; with Fast Reload enabled, click **Restart Service** after changing controller address, secret, TLS, or dashboard URL.
-
----
-
-## Building from source
-
-Requires `git`, `python3`, `node`, `gzip`, `unzip`, `po2lmo` from the OpenWrt LuCI SDK, Concord's pinned Rust toolchain, `zig`, and `cargo-zigbuild`.
-
-<details>
-<summary>Cross-build and packaging commands</summary>
-
-```sh
-mkdir -p build/dashboard release
-git clone https://github.com/Vialibrex/concord.git build/concord-src
-git -C build/concord-src checkout --detach "$(cat core/upstream-revision)"
-git -C build/concord-src apply "$PWD/core/concord.patch"
-git -C build/concord-src apply "$PWD/core/concord-openwrt-controller.patch"
-
-cpu=aarch64
-arch=aarch64_cortex-a53
-target="$cpu-unknown-linux-musl"
-
-mkdir -p build/zig-bin
-printf '#!/bin/sh\nexec zig ar "$@"\n' > build/zig-bin/ar
-printf '#!/bin/sh\nexec zig ranlib "$@"\n' > build/zig-bin/ranlib
-chmod +x build/zig-bin/ar build/zig-bin/ranlib
-
-(cd build/concord-src && PATH="$PWD/../zig-bin:$PATH" \
-  JEMALLOC_SYS_WITH_LG_PAGE=12 \
-  JEMALLOC_SYS_WITH_MALLOC_CONF="background_thread:false,dirty_decay_ms:0,muzzy_decay_ms:0,narenas:1,tcache:false" \
-  cargo zigbuild --locked --release --target "$target" -p concord-desktop)
-
-gzip -n -9 -c "build/concord-src/target/$target/release/concord" > "build/concord-$cpu.gz"
-unzip -q assets/zashboard-v3.30.0.zip -d build/zashboard-extract
-cp -R build/zashboard-extract/dist/. build/dashboard/
-
-python3 build-root.py --direct-core --cpu "$cpu" --core "build/concord-$cpu.gz" "build/package-$cpu"
-node check-luci.mjs "build/package-$cpu"
-
-# Package for OpenWrt 25.12+ (.apk)
-python3 pack.py "build/package-$cpu" "release/luci-app-nikki-concord-0.1.0l-r32_$arch.apk"
-
-# Package for OpenWrt / ImmortalWrt 23.05 & 24.10 (.ipk)
-python3 pack.py "build/package-$cpu" "release/luci-app-nikki-concord-0.1.0l-r32_$arch.ipk"
-```
-
-All three ARM64 architectures share the `cpu=aarch64` build; set both `cpu` and `arch` to `x86_64` for x86-64.
-
-</details>
+- **Tailscale outbound**: In either LuCI interface, open Proxy Config → Tailscale to download and enable the component. The component is a separate download and uses the same package variant. Toggling the setting restarts a running service. Enabling Tailscale preloads the verified library when Concord starts. A YAML `type: tailscale` node starts on first use. If an upgrade changes the component checksum, download the matching component from the same settings panel. Build the component with a musl C compiler and `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh`. Build a dynamic musl core with `--features jemalloc` and the component hash pinned using `CONCORD_TSNET_SHA256`. Use `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` to generate the download asset and its package manifest. Attach the asset to the same GitHub Release as the regular packages.
+- **Mainland China IP bypass**: Both LuCI views show the CNIP and CNIPv6 sources under Proxy Config → Bypass and can refresh the lists daily at a chosen router-local time. Both sets use the same upstream list, split by address family.
+- **Dashboard & Fast Reload**: Non-loopback controllers require an API secret. Zashboard updates are checked for Concord compatibility, and a rejected update leaves the current dashboard in place. With Fast Reload enabled, click **Restart Service** after changing the controller address, secret, TLS, or dashboard URL.
 
 ---
 
@@ -147,5 +71,5 @@ All three ARM64 architectures share the `cpu=aarch64` build; set both `cpu` and 
 | Project | Role | Notes |
 | :--- | :--- | :--- |
 | [**OpenWrt Nikki**](https://github.com/nikkinikki-org/OpenWrt-nikki) | Service scripts and LuCI base | v1.26.2 source and license retained in this repo |
-| [**Concord**](https://github.com/Vialibrex/concord) | Rust network core | Pinned revision and patches under `core/`; third-party licenses retained |
+| [**Concord**](https://github.com/concord-net/concord) | Rust network core | Pinned revision and patches under `core/`; third-party licenses retained |
 | [**Zashboard v3.30.0**](https://github.com/Zephyruso/zashboard/releases/tag/v3.30.0) | Bundled web dashboard | Original license and notices retained |
