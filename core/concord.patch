@@ -7423,7 +7423,7 @@ index 423ac4a..5c50f51 100644
              let forgotten = batch.forgotten;
              (flow, RoundLease { forgotten })
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index c361046..37a39ce 100644
+index c361046..e37994c 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
 @@ -1,12 +1,12 @@
@@ -7606,7 +7606,7 @@ index c361046..37a39ce 100644
                      src: SocketAddr::from(([10, 0, 0, 2], port)),
                      conn: 0,
                      dst: target(),
-@@ -694,9 +753,16 @@ mod tests {
+@@ -694,13 +753,61 @@ mod tests {
          let (_tunnel, inner) = inner();
          let old = session(&inner, Arc::default(), Arc::default(), 1);
          let new = session(&inner, Arc::default(), Arc::default(), 1);
@@ -7623,7 +7623,52 @@ index c361046..37a39ce 100644
          let slot = inner.nat.slots.get(&new.key).unwrap();
          assert!(Arc::ptr_eq(slot.get().unwrap(), &new));
      }
-@@ -733,6 +799,7 @@ mod tests {
+ 
++    #[tokio::test]
++    async fn replies_from_an_old_session_do_not_extend_the_replacement_flow() {
++        let (_tunnel, inner) = inner();
++        let old_wire = Arc::new(Wire::default());
++        let other_target = Address::Socket("127.0.0.1:5354".parse().unwrap());
++        lock(&old_wire.incoming).extend([target(), other_target.clone()]);
++        let old_client = Arc::new(Client::default());
++        let old = session(&inner, old_wire, old_client.clone(), 1);
++        let new_wire = Arc::new(Wire::default());
++        lock(&new_wire.incoming).push_back(other_target);
++        let new_client = Arc::new(Client::default());
++        let new = session(&inner, new_wire, new_client.clone(), 1);
++        let id = lock(&new.flows).keys().next().unwrap().clone();
++        let replacement = inner.nat.flows.get(&id).unwrap().clone();
++        inner.nat.clock.store(42, Ordering::Relaxed);
++
++        let reader = tokio::spawn(receive_loop(inner.clone(), old.clone()));
++        timeout(Duration::from_secs(5), async {
++            while old_client.written.load(Ordering::Relaxed) < 2 {
++                sleep(Duration::from_millis(1)).await;
++            }
++        })
++        .await
++        .unwrap();
++        old.close();
++        reader.await.unwrap();
++        assert_eq!(replacement.last_active.load(Ordering::Relaxed), 0);
++
++        let reader = tokio::spawn(receive_loop(inner.clone(), new.clone()));
++        timeout(Duration::from_secs(5), async {
++            while new_client.written.load(Ordering::Relaxed) == 0 {
++                sleep(Duration::from_millis(1)).await;
++            }
++        })
++        .await
++        .unwrap();
++        new.close();
++        reader.await.unwrap();
++        assert_eq!(replacement.last_active.load(Ordering::Relaxed), 42);
++    }
++
+     async fn run_replies(failure: io::ErrorKind) -> (Arc<Client>, bool, Arc<Inner>) {
+         let (tunnel, inner) = inner();
+         let wire = Arc::new(Wire::default());
+@@ -733,6 +840,7 @@ mod tests {
          let session = session(&inner, wire, client.clone(), 1);
          inner.nat.clock.store(42, Ordering::Relaxed);
          let id = FlowId {
@@ -7631,7 +7676,7 @@ index c361046..37a39ce 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1103,44 +1170,45 @@ mod tests {
+@@ -1103,44 +1211,45 @@ mod tests {
          let (_tunnel, inner) = inner();
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -7686,7 +7731,7 @@ index c361046..37a39ce 100644
              "a new round starts empty"
          );
      }
-@@ -1155,17 +1223,18 @@ mod tests {
+@@ -1155,17 +1264,18 @@ mod tests {
          });
          let session = session(&inner, wire, Arc::default(), 1);
          let id = FlowId {
@@ -7844,10 +7889,10 @@ index f155c6e..e3e441a 100644
      flush_pending(inner, flow, session, target).await;
      Ok(())
 diff --git a/crates/tunnel/src/udp/recv.rs b/crates/tunnel/src/udp/recv.rs
-index 45ee637..9b433d3 100644
+index 45ee637..083bf19 100644
 --- a/crates/tunnel/src/udp/recv.rs
 +++ b/crates/tunnel/src/udp/recv.rs
-@@ -191,6 +191,7 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
+@@ -191,19 +191,32 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
  /// name, so a session with one flow stands in for it.
  pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) -> Option<Arc<Flow>> {
      let id = FlowId {
@@ -7855,8 +7900,12 @@ index 45ee637..9b433d3 100644
          src: session.key.src,
          conn: session.key.conn,
          dst: from.clone(),
-@@ -198,12 +199,14 @@ pub(super) fn answered_flow(nat: &UdpNat, session: &Session, from: &Address) ->
-     if let Some(flow) = nat.flows.get(&id) {
+     };
+-    if let Some(flow) = nat.flows.get(&id) {
++    if let Some(flow) = nat.flows.get(&id)
++        && let Some(ready) = flow.ready.get()
++        && std::ptr::eq(ready.session.as_ref(), session)
++    {
          return Some(flow.clone());
      }
 -    let flows = lock(&session.flows);
@@ -7865,14 +7914,21 @@ index 45ee637..9b433d3 100644
 -        (Some(id), None) => nat.flows.get(id).map(|flow| flow.clone()),
 -        _ => None,
 -    }
-+    let only = {
++
++    let (key, owned) = {
 +        let flows = lock(&session.flows);
-+        if flows.len() != 1 {
++        if let Some(flow) = flows.get(&id) {
++            (id, flow.clone())
++        } else if flows.len() == 1 {
++            let (key, flow) = flows.iter().next()?;
++            (key.clone(), flow.clone())
++        } else {
 +            return None;
 +        }
-+        flows.keys().next().cloned()?
 +    };
-+    nat.flows.get(&only).map(|flow| flow.clone())
++    // Eviction may hold the NAT shard while detaching a flow from the session.
++    let current = nat.flows.get(&key)?;
++    std::ptr::eq(owned.as_ptr(), Arc::as_ptr(&current)).then(|| current.clone())
  }
  
  /// Hands the session's receiving to its reply writer when the session receives in batches and
