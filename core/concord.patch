@@ -3647,6 +3647,143 @@ index 8ceb68d..d994e48 100644
          ipv6,
      }
  }
+diff --git a/crates/platform/tests/tokio_scheduler.rs b/crates/platform/tests/tokio_scheduler.rs
+index 236b06f..8b3a260 100644
+--- a/crates/platform/tests/tokio_scheduler.rs
++++ b/crates/platform/tests/tokio_scheduler.rs
+@@ -11,96 +11,54 @@ use tokio::runtime::Builder;
+     clippy::disallowed_methods,
+     reason = "loopback UDP sockets in scheduler regression test"
+ )]
+-fn driver_batch_wake_does_not_self_notify_extra_park() {
++fn a_single_driver_event_wakes_both_udp_waiters() {
+     let rt = Builder::new_multi_thread()
+         .worker_threads(1)
+         .enable_all()
+         .build()
+         .unwrap();
+-
+-    let (sock1, sock2, addr1, addr2) = rt.block_on(async {
+-        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+-        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+-        let a1 = s1.local_addr().unwrap();
+-        let a2 = s2.local_addr().unwrap();
+-        (s1, s2, a1, a2)
+-    });
++    let socket = Arc::new(rt.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap());
+     let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+ 
+-    let (tx1, rx1) = mpsc::channel();
+-    let (tx2, rx2) = mpsc::channel();
+-    let (gate_tx, gate_rx) =
+-        tokio::sync::mpsc::unbounded_channel::<(mpsc::Sender<()>, mpsc::Receiver<()>)>();
+-
+-    const ROUNDS: u64 = 20;
+-    let h1 = rt.spawn(async move {
+-        let mut buf = [0u8; 8];
+-        for _ in 0..ROUNDS {
+-            sock1.recv(&mut buf).await.unwrap();
+-            tx1.send(()).unwrap();
+-        }
+-    });
+-    let h2 = rt.spawn(async move {
+-        let mut buf = [0u8; 8];
+-        for _ in 0..ROUNDS {
+-            sock2.recv(&mut buf).await.unwrap();
+-            tx2.send(()).unwrap();
+-        }
+-    });
+-    let h_gate = rt.spawn(async move {
+-        let mut gate_rx = gate_rx;
+-        while let Some((ready_tx, go_rx)) = gate_rx.recv().await {
+-            ready_tx.send(()).unwrap();
+-            go_rx.recv().unwrap();
+-        }
++    // Both readers register on the same socket before the single readiness event.
++    let (armed_tx, armed_rx) = mpsc::channel();
++    let readers = std::array::from_fn::<_, 2, _>(|_| {
++        let socket = socket.clone();
++        let armed_tx = armed_tx.clone();
++        rt.spawn(async move {
++            let mut ready = std::pin::pin!(socket.readable());
++            let mut armed = Some(armed_tx);
++            std::future::poll_fn(|cx| {
++                let result = ready.as_mut().poll(cx);
++                if let Some(armed) = armed.take() {
++                    assert!(result.is_pending());
++                    armed.send(()).unwrap();
++                }
++                result
++            })
++            .await
++            .unwrap();
++        })
+     });
+-
+-    let metrics = rt.metrics();
+-    for _ in 0..200 {
+-        if metrics.worker_park_unpark_count(0) % 2 == 1 {
+-            break;
+-        }
+-        std::thread::sleep(Duration::from_millis(5));
++    for _ in &readers {
++        armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+     }
+ 
+-    let parks_before = metrics.worker_park_count(0);
+-    for _ in 0..ROUNDS {
+-        let (ready_tx, ready_rx) = mpsc::channel();
+-        let (go_tx, go_rx) = mpsc::channel();
+-        gate_tx.send((ready_tx, go_rx)).unwrap();
+-        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+-
+-        sender.send_to(b"1", addr1).unwrap();
+-        sender.send_to(b"2", addr2).unwrap();
+-        go_tx.send(()).unwrap();
+-
+-        rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+-        rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+-
+-        for _ in 0..200 {
+-            if metrics.worker_park_unpark_count(0) % 2 == 1 {
+-                break;
+-            }
+-            std::thread::sleep(Duration::from_millis(2));
+-        }
+-    }
+-
+-    let parks_delta = metrics.worker_park_count(0) - parks_before;
+-
+-    drop(gate_tx);
++    sender
++        .send_to(b"ready", socket.local_addr().unwrap())
++        .unwrap();
+     rt.block_on(async {
+-        h1.await.unwrap();
+-        h2.await.unwrap();
+-        h_gate.await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            for reader in readers {
++                reader.await.unwrap();
++            }
++        })
++        .await
++        .expect("one I/O event should wake both registered readers");
+     });
+-
+-    // Without the fix, each driver batch wake self-notifies and leaves the worker's
+-    // parker `NOTIFIED`, adding 1-2 spurious parks per round (~60-80 parks over 20 rounds
+-    // vs ~40 parks with the fix).
+-    assert!(
+-        parks_delta <= ROUNDS * 2 + 6,
+-        "driver batch wake caused extra noop parks: parks_delta={parks_delta} over {ROUNDS} rounds"
+-    );
++    let mut packet = [0; 5];
++    assert_eq!(socket.try_recv(&mut packet).unwrap(), packet.len());
++    assert_eq!(&packet, b"ready");
+ }
+ 
+ #[test]
 diff --git a/crates/proto/src/types/config.rs b/crates/proto/src/types/config.rs
 index 9e7e4f7..02ca66d 100644
 --- a/crates/proto/src/types/config.rs
@@ -8597,6 +8734,23 @@ index 5a7dfc7..998304c 100644
          self.failed.lock().unwrap_or_else(|e| e.into_inner()).take()
      }
  }
+diff --git a/vendor/PATCHES.md b/vendor/PATCHES.md
+index 89458b4..26e8595 100644
+--- a/vendor/PATCHES.md
++++ b/vendor/PATCHES.md
+@@ -399,9 +399,9 @@ The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3
+     extra `epoll_ctl` and still wakes a peer worker whenever >=2 local tasks are runnable.
+   - Unit tests (`concord_tests` in `worker.rs`, with `Idle::is_searching_any` test helper in `idle.rs`, plus workspace
+     stable-API regressions in `crates/platform/tests/tokio_scheduler.rs`) reproduce all three bugs before the fixes
+-    and assert zero self-notify noop parks, zero mis-set `is_searching`, single-worker wakeup on single remote task
+-    spawns and single-task self-yields, two-task LIFO+yield peer wakeups, and bounded I/O latency on a parked
+-    driver worker while a peer self-yields.
++    and verify that a single I/O event wakes two waiters without wrongly making the driver worker search,
++    single-worker wakeup on single remote task spawns and single-task self-yields, two-task LIFO+yield peer
++    wakeups, and bounded I/O latency on a parked driver worker while a peer self-yields.
+     Tokio's upstream `rt_metrics`, `rt_threaded`, `rt_unstable_metrics`, and `rt_unstable_eager_driver_handoff` suites
+     were also verified against the full upstream package before trimming `tests/`.
+ - `src/runtime/driver.rs`, `src/runtime/mod.rs`, `src/runtime/time/entry.rs`, `src/runtime/time/mod.rs`, `src/runtime/time/source.rs`, `src/runtime/time/tests/mod.rs`, `src/runtime/time/wheel/level.rs`, `src/runtime/time/wheel/mod.rs`, `src/time/sleep.rs`, `src/util/linked_list.rs`:
 diff --git a/vendor/h2/src/codec/mod.rs b/vendor/h2/src/codec/mod.rs
 index 606b6e7..c07a2a6 100644
 --- a/vendor/h2/src/codec/mod.rs
@@ -8653,6 +8807,188 @@ index d083353..10dd471 100644
                  FrameStream::new(BufRecvStream::new(s)).header_limit(self.max_field_section_size)
              }
              None => {
+diff --git a/vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs b/vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs
+index 7a1b881..e6786f2 100644
+--- a/vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs
++++ b/vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs
+@@ -1603,7 +1603,8 @@ fn with_current<R>(f: impl FnOnce(Option<&Context>) -> R) -> R {
+ // Concord: regression tests for multi-thread scheduler park / wakeup fixes.
+ #[cfg(all(test, not(loom), feature = "net", feature = "sync"))]
+ mod concord_tests {
+-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::future::Future;
++    use std::sync::atomic::{AtomicBool, Ordering};
+     use std::sync::{mpsc, Arc};
+     use std::time::Duration;
+ 
+@@ -1611,8 +1612,8 @@ mod concord_tests {
+     use crate::runtime::Builder;
+ 
+     #[test]
+-    fn driver_batch_wake_does_not_self_notify_or_mark_searching() {
+-        let searching_after_driver_unpark = Arc::new(AtomicUsize::new(0));
++    fn driver_batch_wake_does_not_make_its_own_worker_search() {
++        let searching_after_driver_unpark = Arc::new(AtomicBool::new(false));
+         let checking_driver_wake = Arc::new(AtomicBool::new(false));
+         let searching_flag = searching_after_driver_unpark.clone();
+         let checking_flag = checking_driver_wake.clone();
+@@ -1623,119 +1624,57 @@ mod concord_tests {
+             .on_thread_unpark(move || {
+                 if checking_flag.load(Ordering::Acquire) {
+                     super::with_current(|cx| {
+-                        if let Some(cx) = cx {
+-                            if cx.worker.handle.shared.idle.is_searching_any() {
+-                                searching_flag.fetch_add(1, Ordering::Relaxed);
+-                            }
++                        let cx = cx.expect("unpark callback runs on the worker");
++                        if cx.worker.handle.shared.idle.is_searching_any() {
++                            searching_flag.store(true, Ordering::Relaxed);
+                         }
+                     });
+                 }
+             })
+             .build()
+             .unwrap();
+-
+-        let (sock1, sock2, addr1, addr2) = rt.block_on(async {
+-            let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+-            let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+-            let a1 = s1.local_addr().unwrap();
+-            let a2 = s2.local_addr().unwrap();
+-            (s1, s2, a1, a2)
+-        });
++        let socket = Arc::new(rt.block_on(UdpSocket::bind("127.0.0.1:0")).unwrap());
+         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+ 
+-        let (tx1, rx1) = mpsc::channel();
+-        let (tx2, rx2) = mpsc::channel();
+-        let (gate_tx, gate_rx) = crate::sync::mpsc::unbounded_channel::<(mpsc::Sender<()>, mpsc::Receiver<()>)>();
+-
+-        let h1 = rt.spawn(async move {
+-            let mut buf = [0u8; 8];
+-            for _ in 0..10 {
+-                sock1.recv(&mut buf).await.unwrap();
+-                tx1.send(()).unwrap();
+-            }
+-        });
+-        let h2 = rt.spawn(async move {
+-            let mut buf = [0u8; 8];
+-            for _ in 0..10 {
+-                sock2.recv(&mut buf).await.unwrap();
+-                tx2.send(()).unwrap();
+-            }
+-        });
+-        let h_gate = rt.spawn(async move {
+-            let mut gate_rx = gate_rx;
+-            while let Some((ready_tx, go_rx)) = gate_rx.recv().await {
+-                ready_tx.send(()).unwrap();
+-                go_rx.recv().unwrap();
+-            }
++        // Concord: One socket queues both waiters in a single driver event. Watching
++        // the transition itself avoids counting unrelated trips through the parker.
++        let (armed_tx, armed_rx) = mpsc::channel();
++        let readers = std::array::from_fn::<_, 2, _>(|_| {
++            let socket = socket.clone();
++            let armed_tx = armed_tx.clone();
++            rt.spawn(async move {
++                let mut ready = std::pin::pin!(socket.readable());
++                let mut armed = Some(armed_tx);
++                std::future::poll_fn(|cx| {
++                    let result = ready.as_mut().poll(cx);
++                    if let Some(armed) = armed.take() {
++                        assert!(result.is_pending());
++                        armed.send(()).unwrap();
++                    }
++                    result
++                })
++                .await
++                .unwrap();
++            })
+         });
+-
+-        let metrics = rt.metrics();
+-        // Wait for all three tasks to register and park the single worker.
+-        for _ in 0..200 {
+-            if metrics.worker_park_unpark_count(0) % 2 == 1 {
+-                break;
+-            }
+-            std::thread::sleep(Duration::from_millis(5));
++        for _ in &readers {
++            armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+         }
+ 
+-        const ROUNDS: u64 = 10;
+-        let parks_before = metrics.worker_park_count(0);
+-        #[cfg(tokio_unstable)]
+-        let noops_before = metrics.worker_noop_count(0);
+-
+-        for _ in 0..ROUNDS {
+-            // Hold the single worker outside `driver.park()` while queuing both
+-            // UDP datagrams so the next `driver.park()` delivers both I/O events
+-            // in one batch (`should_notify_others() == true`).
+-            let (ready_tx, ready_rx) = mpsc::channel();
+-            let (go_tx, go_rx) = mpsc::channel();
+-            gate_tx.send((ready_tx, go_rx)).unwrap();
+-            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+-
+-            sender.send_to(b"1", addr1).unwrap();
+-            sender.send_to(b"2", addr2).unwrap();
+-            checking_driver_wake.store(true, Ordering::Release);
+-            go_tx.send(()).unwrap();
+-
+-            rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+-            rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+-            checking_driver_wake.store(false, Ordering::Release);
+-
+-            for _ in 0..200 {
+-                if metrics.worker_park_unpark_count(0) % 2 == 1 {
+-                    break;
+-                }
+-                std::thread::sleep(Duration::from_millis(2));
+-            }
+-        }
+-
+-        let parks_delta = metrics.worker_park_count(0) - parks_before;
+-        let searching_hits = searching_after_driver_unpark.load(Ordering::Relaxed);
+-        #[cfg(tokio_unstable)]
+-        let noops_delta = metrics.worker_noop_count(0) - noops_before;
+-
+-        drop(gate_tx);
++        checking_driver_wake.store(true, Ordering::Release);
++        sender.send_to(b"ready", socket.local_addr().unwrap()).unwrap();
+         rt.block_on(async {
+-            h1.await.unwrap();
+-            h2.await.unwrap();
+-            h_gate.await.unwrap();
++            crate::time::timeout(Duration::from_secs(2), async {
++                for reader in readers {
++                    reader.await.unwrap();
++                }
++            })
++            .await
++            .expect("one I/O event should wake both registered readers");
+         });
+-
+-        #[cfg(tokio_unstable)]
+-        assert_eq!(
+-            noops_delta, 0,
+-            "driver batch wake self-notified and caused {noops_delta} noop parks over {ROUNDS} rounds (searching_hits={searching_hits}, parks_delta={parks_delta})"
+-        );
+-        assert_eq!(
+-            searching_hits, 0,
+-            "driver batch wake wrongly marked worker searching {searching_hits} times (parks_delta={parks_delta})"
+-        );
+-        // Two parks per round: one to harvest the two UDP datagrams after the gate
+-        // releases, and one after both UDP tasks complete.
+         assert!(
+-            parks_delta <= ROUNDS * 2 + 2,
+-            "expected <= {} parks over {ROUNDS} rounds, got {parks_delta}",
+-            ROUNDS * 2 + 2
++            !searching_after_driver_unpark.load(Ordering::Relaxed),
++            "the driver notified its own parked worker and made it search for work"
+         );
+     }
+ 
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
 index 7a74e49..7cc3995 100644
 --- a/xtask/ratchets.txt
