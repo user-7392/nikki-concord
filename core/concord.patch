@@ -1987,7 +1987,7 @@ index 8bd3a00..f3e620a 100644
              return Ok(());
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
-index 0000000..eb49ac7
+index 0000000..88d6b93
 --- /dev/null
 +++ b/crates/engine/src/engine/setup.rs
 @@ -0,0 +1,244 @@
@@ -2065,10 +2065,10 @@ index 0000000..eb49ac7
 +        reload: Option<Arc<[u8]>>,
 +        committed: impl FnOnce(concord_common::LogLevel) + Send + 'static,
 +    ) -> Result<(), Failure> {
++        let state = self.state.clone().lock_owned().await;
 +        if !self.is_initialized() {
 +            return Err(Failure::core(NOT_INITIALIZED));
 +        }
-+        let state = self.state.clone().lock_owned().await;
 +        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
 +        if reload.is_none() {
 +            self.apply_options(&request.options);
@@ -2236,7 +2236,7 @@ index 0000000..eb49ac7
 +    }
 +}
 diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
-index fc724db..cf43ca2 100644
+index fc724db..1dcb223 100644
 --- a/crates/engine/src/engine/tests.rs
 +++ b/crates/engine/src/engine/tests.rs
 @@ -61,6 +61,47 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
@@ -2296,7 +2296,7 @@ index fc724db..cf43ca2 100644
          .await
          .unwrap();
      let built = apply::build(
-@@ -494,3 +535,33 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
+@@ -494,3 +535,71 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
          "the connection stayed open: {read:?}"
      );
  }
@@ -2329,6 +2329,44 @@ index fc724db..cf43ca2 100644
 +    let delay = started.elapsed();
 +    assert!(delay < SHUTDOWN_GRACE, "{delay:?}");
 +    assert!(named_tun.await.is_err());
++}
++
++#[tokio::test]
++async fn an_apply_queued_behind_shutdown_leaves_the_engine_stopped() {
++    use std::pin::pin;
++
++    let engine = bare_engine();
++    let home = tempfile::tempdir().unwrap();
++    let path = home.path().join("config.yaml");
++    std::fs::write(&path, "mode: direct\n").unwrap();
++    engine.init(home.path().to_str().unwrap(), 0).unwrap();
++
++    let state = engine.state.lock().await;
++    let mut shutdown = pin!(engine.shutdown());
++    assert!(futures_util::poll!(&mut shutdown).is_pending());
++    let request = || SetupRequest {
++        base: None,
++        selected: BTreeMap::new(),
++        options: CoreOptions::default(),
++    };
++    let mut apply = pin!(engine.setup(request()));
++    assert!(futures_util::poll!(&mut apply).is_pending());
++    let mut reload =
++        pin!(engine.reload_as(Origin::Host, b"mode: rule\n".to_vec(), BTreeMap::new(),));
++    assert!(futures_util::poll!(&mut reload).is_pending());
++    drop(state);
++
++    shutdown.await;
++    assert!(matches!(apply.await, Err(error) if error.to_string().contains(NOT_INITIALIZED)));
++    assert!(matches!(reload.await, Err(error) if error.to_string().contains(NOT_INITIALIZED)));
++    assert!(!engine.is_initialized());
++    assert!(engine.runtime().is_none());
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mode: direct\n");
++
++    engine.init(home.path().to_str().unwrap(), 0).unwrap();
++    engine.setup(request()).await.unwrap();
++    assert!(engine.runtime().is_some());
++    engine.shutdown().await;
 +}
 diff --git a/crates/engine/src/engine/tun.rs b/crates/engine/src/engine/tun.rs
 index f9f31cd..0fbadcc 100644

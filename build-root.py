@@ -251,23 +251,57 @@ generate = replace_once(
 )
 
 generate = re.sub(r"(?m)^(\t+)(cp -f .*|yq -M -i .*|ucode -S .*)$", r"\1\2 || return 1", generate)
-prepare = """prepare_service_profile() (
+prepare = """publish_service_profile() (
+    local candidate="$1" run="$2" file published="" rollback_failed=0
+    exec 9>"$run/.profile.lock" || return 1
+    flock -x 9 || return 1
+
+    mkdir -p "$candidate/previous/core" || return 1
+    for file in core/config.yaml controller.json config.yaml; do
+        [ -f "$candidate/$file" ] || return 1
+        if [ -e "$run/$file" ] || [ -L "$run/$file" ]; then
+            [ -f "$run/$file" ] || return 1
+            cp -pP "$run/$file" "$candidate/previous/$file" || return 1
+        fi
+    done
+
+    for file in core/config.yaml controller.json config.yaml; do
+        if mv -f "$candidate/$file" "$run/$file"; then
+            published="$file $published"
+            continue
+        fi
+        for file in $published; do
+            if [ -e "$candidate/previous/$file" ] || [ -L "$candidate/previous/$file" ]; then
+                mv -f "$candidate/previous/$file" "$run/$file" || rollback_failed=1
+            else
+                rm -f "$run/$file" || rollback_failed=1
+            fi
+        done
+        [ "$rollback_failed" = 0 ] || return 2
+        return 1
+    done
+)
+
+prepare_service_profile() (
     set -o pipefail
-    local candidate live_profile
+    local candidate
     candidate=$(mktemp -d "$RUN_DIR/.candidate.XXXXXX") || return 1
     reject_profile() {
         log "Profile" "$1"
         NIKKIC_CONFIG_ERROR="$1" yq -n -o=json '{"error": strenv(NIKKIC_CONFIG_ERROR)}' > "$candidate/config-check.json"
     }
     publish_config_check() {
-        local result=$?
+        local result=$? keep_candidate=0
+        [ "$result" != 2 ] || keep_candidate=1
         if [ ! -s "$candidate/config-check.json" ] && [ "$result" != 0 ]; then
             reject_profile "Could not prepare the Concord configuration. Check the application and core logs."
         fi
         if [ -s "$candidate/config-check.json" ]; then
             mv -f "$candidate/config-check.json" "$RUN_DIR/config-check.json" || result=1
         fi
-        rm -rf "$candidate"
+        if [ "$keep_candidate" = 0 ]; then
+            rm -rf "$candidate"
+        fi
         exit "$result"
     }
     trap publish_config_check EXIT
@@ -282,7 +316,6 @@ prepare = """prepare_service_profile() (
         reject_profile "Disable the existing Nikki before enabling transparent proxying."
         return 1
     fi
-    live_profile=$RUN_PROFILE_PATH
     RUN_PROFILE_PATH="$candidate/config.yaml"
 """ + generate + """
     local parallel=0
@@ -317,9 +350,13 @@ prepare = """prepare_service_profile() (
         fi
     fi
     mkdir -p "$RUN_DIR/core/providers/rule" "$RUN_DIR/core/providers/proxy" || return 1
-    mv -f "$candidate/core/config.yaml" "$RUN_DIR/core/config.yaml" &&
-        mv -f "$candidate/controller.json" "$RUN_DIR/controller.json" &&
-        mv -f "$RUN_PROFILE_PATH" "$live_profile"
+    local publish_status=0
+    publish_service_profile "$candidate" "$RUN_DIR" || publish_status=$?
+    case "$publish_status" in
+        1) reject_profile "Could not publish the Concord configuration. Previous configuration kept." || : ;;
+        2) reject_profile "Could not restore the previous Concord configuration. Backups kept in $candidate." || : ;;
+    esac
+    return "$publish_status"
 )
 
 """
