@@ -2245,7 +2245,7 @@ index 63fc7f0..36a6562 100644
  }
  
 diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
-index 8bd3a00..a126598 100644
+index 8bd3a00..9f48664 100644
 --- a/crates/engine/src/engine/providers.rs
 +++ b/crates/engine/src/engine/providers.rs
 @@ -60,16 +60,36 @@ impl Providers<'_> {
@@ -2278,13 +2278,13 @@ index 8bd3a00..a126598 100644
 +    async fn refresh_rule(
 +        &self,
 +        name: &str,
-+        rules: &RuleProviders,
++        rules: &Arc<RuleProviders>,
 +        provider: &Arc<RuleProvider>,
 +    ) -> Result<(), Failure> {
-+        let _claim = rules
++        let claimed = rules
 +            .claim(provider)
 +            .ok_or_else(|| updating_failure(name))?;
-+        let outcome = rules.reported(provider, rules.pull(provider)).await;
++        let outcome = rules.refresh(provider, claimed).await;
 +        outcome.map_err(|err| request_failure(err, Some(name)))?;
 +        self.refresh_route();
 +        Ok(())
@@ -2301,11 +2301,12 @@ index 8bd3a00..a126598 100644
 -            if !rules.claim(&provider) {
 -                return Err(updating_failure(name));
 -            }
-+            let _claim = rules
+-            let outcome = rules.side_load(&provider, data.into_bytes()).await;
+-            rules.release(&provider);
++            let claimed = rules
 +                .claim(&provider)
 +                .ok_or_else(|| updating_failure(name))?;
-             let outcome = rules.side_load(&provider, data.into_bytes()).await;
--            rules.release(&provider);
++            let outcome = rules.side_load(&provider, data.into_bytes(), claimed).await;
              outcome.map_err(|err| update_failure(name, err))?;
              self.refresh_route();
              return Ok(());
@@ -3325,7 +3326,7 @@ index b2873cc..663c1a5 100644
      fn a_missing_file_reads_like_the_other_core() {
          let failure = read_file("/definitely/not/here").unwrap_err();
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..3a8c400 100644
+index 5e69820..29266f8 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
 @@ -1,5 +1,5 @@
@@ -3335,6 +3336,15 @@ index 5e69820..3a8c400 100644
  use std::sync::{Arc, Mutex};
  use std::time::{Duration, SystemTime};
  
+@@ -9,7 +9,7 @@ use concord_common::{
+     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
+ };
+ use concord_config::provider::{RuleBehavior, RuleProviderDef, RuleSource};
+-use concord_group::{FetchRequest, Fetcher};
++use concord_group::{FetchRequest, Fetcher, ProviderRefresh};
+ use concord_platform::HomeDir;
+ use concord_rules::{
+     Behavior, CompileEnv, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
 @@ -28,6 +28,11 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
  
  type Hash = [u8; 16];
@@ -3353,7 +3363,7 @@ index 5e69820..3a8c400 100644
      hash: Mutex<Option<Hash>>,
 -    updating: AtomicBool,
 -    gate: tokio::sync::Mutex<()>,
-+    updating: tokio::sync::Mutex<()>,
++    updating: Arc<tokio::sync::Mutex<()>>,
 +    gate: Arc<tokio::sync::Mutex<()>>,
  }
  
@@ -3372,7 +3382,7 @@ index 5e69820..3a8c400 100644
                  hash: Mutex::new(None),
 -                updating: AtomicBool::new(false),
 -                gate: tokio::sync::Mutex::new(()),
-+                updating: tokio::sync::Mutex::new(()),
++                updating: Arc::new(tokio::sync::Mutex::new(())),
 +                gate: Arc::new(tokio::sync::Mutex::new(())),
              }));
          }
@@ -3400,7 +3410,7 @@ index 5e69820..3a8c400 100644
          let behavior = behavior_of(provider.def.behavior);
          let format = Format::from(provider.def.format);
          let mut bytes = bytes;
-@@ -242,40 +249,74 @@ impl RuleProviders {
+@@ -242,40 +249,79 @@ impl RuleProviders {
          for warning in &parsed.warnings {
              tracing::warn!("[Provider] {}: {warning}", provider.def.name);
          }
@@ -3422,6 +3432,7 @@ index 5e69820..3a8c400 100644
          bytes: Vec<u8>,
 -        update_file: bool,
 +        publication: Publication,
++        report: &mut Option<ProviderRefresh>,
      ) -> Result<Refresh, RuleLoadError> {
 -        let _gate = provider.gate.lock().await;
 -        let hash = md5_of(&bytes);
@@ -3461,24 +3472,28 @@ index 5e69820..3a8c400 100644
 +        let path = path.map(|path| (self.home.clone(), path));
 +        let provider = provider.clone();
 +        let route = self.route.clone();
++        let committed_report = if writes_cache { report.take() } else { None };
 +        let commit = move || {
 +            // Keep both locks until publication, even if the requester is cancelled.
 +            let (_gate, _generation) = (gate, generation);
-+            let Some((bytes, set)) = update else {
-+                if let Some((_, path)) = path.as_ref() {
-+                    touch(path);
++            let outcome = (|| {
++                let Some((bytes, set)) = update else {
++                    if let Some((_, path)) = path.as_ref() {
++                        touch(path);
++                    }
++                    provider.remember(None, at.unwrap_or_else(SystemTime::now));
++                    return Ok(Refresh::Unchanged);
++                };
++                if let Some((home, path)) = path {
++                    home.write_atomic(&path, &bytes)
++                        .map_err(RuleLoadError::Write)?;
 +                }
-+                provider.remember(None, at.unwrap_or_else(SystemTime::now));
-+                return Ok(Refresh::Unchanged);
-+            };
-+            if let Some((home, path)) = path {
-+                home.write_atomic(&path, &bytes)
-+                    .map_err(RuleLoadError::Write)?;
-+            }
-+            provider.handle.store(set);
-+            provider.remember(Some(hash), at.unwrap_or_else(SystemTime::now));
-+            route.moved();
-+            Ok(Refresh::Updated)
++                provider.handle.store(set);
++                provider.remember(Some(hash), at.unwrap_or_else(SystemTime::now));
++                route.moved();
++                Ok(Refresh::Updated)
++            })();
++            ProviderRefresh::finish(committed_report, outcome)
 +        };
 +        if writes_cache {
 +            tokio::task::spawn_blocking(commit).await?
@@ -3496,7 +3511,7 @@ index 5e69820..3a8c400 100644
          if let RuleSource::Inline { payload } = &provider.def.source {
              let parsed = self.parse_entries(provider, payload).await;
              for warning in &parsed.warnings {
-@@ -290,7 +331,10 @@ impl RuleProviders {
+@@ -290,7 +336,10 @@ impl RuleProviders {
              for warning in &parsed.warnings {
                  tracing::warn!("[Provider] {}: {warning}", provider.def.name);
              }
@@ -3508,7 +3523,7 @@ index 5e69820..3a8c400 100644
          }
          if let Some(path) = &provider.path
              && let Ok(bytes) = tokio::fs::read(path).await
-@@ -299,11 +343,10 @@ impl RuleProviders {
+@@ -299,11 +348,10 @@ impl RuleProviders {
                  .await
                  .and_then(|meta| meta.modified())
                  .ok();
@@ -3518,16 +3533,17 @@ index 5e69820..3a8c400 100644
 -            }
 -            match loaded {
 +            match self
-+                .load_buf(provider, bytes, Publication::Initial(modified))
++                .load_buf(provider, bytes, Publication::Initial(modified), &mut None)
 +                .await
 +            {
                  Ok(_) => {
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
-@@ -313,11 +356,18 @@ impl RuleProviders {
+@@ -313,11 +361,22 @@ impl RuleProviders {
                  }
              }
          }
+-        Ok(self.pull(provider).await.map(|_| false)?)
 +        let _claim = provider.updating.lock().await;
 +        {
 +            let _gate = provider.gate.lock().await;
@@ -3535,23 +3551,34 @@ index 5e69820..3a8c400 100644
 +                return Ok(false);
 +            }
 +        }
-         Ok(self.pull(provider).await.map(|_| false)?)
++        Ok(self.pull(provider, &mut None).await.map(|_| false)?)
      }
  
      /// mihomo's `Fetcher.Update`.
 -    pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
-+    pub async fn pull(&self, provider: &Arc<RuleProvider>) -> Result<Refresh, ResourceError> {
++    async fn pull(
++        &self,
++        provider: &Arc<RuleProvider>,
++        report: &mut Option<ProviderRefresh>,
++    ) -> Result<Refresh, ResourceError> {
          let (bytes, update_file) = match &provider.def.source {
              RuleSource::Inline { .. } => {
                  provider.remember(None, SystemTime::now());
-@@ -359,19 +409,22 @@ impl RuleProviders {
+@@ -359,19 +418,32 @@ impl RuleProviders {
                  (bytes, true)
              }
          };
 -        self.load_buf(provider, bytes, update_file)
-+        self.load_buf(provider, bytes, Publication::Refresh { cache: update_file })
-             .await
-             .map_err(|err| ResourceError::Load(Box::new(err)))
+-            .await
+-            .map_err(|err| ResourceError::Load(Box::new(err)))
++        self.load_buf(
++            provider,
++            bytes,
++            Publication::Refresh { cache: update_file },
++            report,
++        )
++        .await
++        .map_err(|err| ResourceError::Load(Box::new(err)))
      }
  
      pub async fn side_load(
@@ -3559,21 +3586,44 @@ index 5e69820..3a8c400 100644
 -        provider: &RuleProvider,
 +        provider: &Arc<RuleProvider>,
          bytes: Vec<u8>,
++        claimed: ProviderRefresh,
      ) -> Result<(), RuleLoadError> {
 -        self.reported(provider, self.load_buf(provider, bytes, true))
 -            .await
 -            .map(|_| ())
-+        self.reported(
-+            provider,
-+            self.load_buf(provider, bytes, Publication::Refresh { cache: true }),
-+        )
-+        .await
-+        .map(|_| ())
++        let mut report = Some(claimed);
++        let outcome = self
++            .load_buf(
++                provider,
++                bytes,
++                Publication::Refresh { cache: true },
++                &mut report,
++            )
++            .await;
++        ProviderRefresh::finish(report, outcome).map(|_| ())
      }
  
      fn report(&self, provider: &RuleProvider, phase: ResourcePhase) {
-@@ -395,12 +448,8 @@ impl RuleProviders {
-         outcome
+@@ -384,23 +456,23 @@ impl RuleProviders {
+         }
+     }
+ 
+-    pub async fn reported<E: std::fmt::Display>(
++    pub async fn refresh(
+         &self,
+-        provider: &RuleProvider,
+-        work: impl Future<Output = Result<Refresh, E>>,
+-    ) -> Result<Refresh, E> {
+-        let fetch = Fetch::start(|phase| self.report(provider, phase));
+-        let outcome = work.await;
+-        fetch.finish(ResourcePhase::of(&outcome));
+-        outcome
++        provider: &Arc<RuleProvider>,
++        claimed: ProviderRefresh,
++    ) -> Result<Refresh, ResourceError> {
++        let mut report = Some(claimed);
++        let outcome = self.pull(provider, &mut report).await;
++        ProviderRefresh::finish(report, outcome)
      }
  
 -    pub fn claim(&self, provider: &RuleProvider) -> bool {
@@ -3582,32 +3632,40 @@ index 5e69820..3a8c400 100644
 -
 -    pub fn release(&self, provider: &RuleProvider) {
 -        provider.updating.store(false, Ordering::Release);
-+    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<tokio::sync::MutexGuard<'a, ()>> {
-+        provider.updating.try_lock().ok()
++    pub fn claim(self: &Arc<Self>, provider: &Arc<RuleProvider>) -> Option<ProviderRefresh> {
++        let claim = provider.updating.clone().try_lock_owned().ok()?;
++        let providers = self.clone();
++        let provider = provider.clone();
++        Some(ProviderRefresh::start(claim, move |phase| {
++            providers.report(&provider, phase)
++        }))
      }
  
      /// `answered` holds back every step of each first load, as
-@@ -428,7 +477,7 @@ impl RuleProviders {
+@@ -427,8 +499,8 @@ impl RuleProviders {
+     }
  
      async fn run(
-         &self,
+-        &self,
 -        provider: &RuleProvider,
++        self: &Arc<Self>,
 +        provider: &Arc<RuleProvider>,
          answered: &CancellationToken,
          loading: &AtomicUsize,
          stop: &CancellationToken,
-@@ -500,15 +549,14 @@ impl RuleProviders {
+@@ -500,15 +572,14 @@ impl RuleProviders {
          }
      }
  
 -    async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
 -        if !self.claim(provider) {
-+    async fn pull_with_log(&self, provider: &Arc<RuleProvider>) -> bool {
-+        let Some(_claim) = self.claim(provider) else {
++    async fn pull_with_log(self: &Arc<Self>, provider: &Arc<RuleProvider>) -> bool {
++        let Some(claimed) = self.claim(provider) else {
              return false;
 -        }
+-        let pulled = self.reported(provider, self.pull(provider)).await;
 +        };
-         let pulled = self.reported(provider, self.pull(provider)).await;
++        let pulled = self.refresh(provider, claimed).await;
          if let Err(err) = &pulled {
              tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
          }
@@ -3679,10 +3737,45 @@ index 0f29ac2..2c21f5e 100644
  
  #[derive(Clone, Debug, Serialize)]
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 86d72a9..2b0c7f5 100644
+index 86d72a9..16034e8 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
-@@ -973,7 +973,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -16,6 +16,7 @@ use concord_engine::{
+ };
+ use concord_platform::{NativePlatform, Platform};
+ use concord_test_support::{eventually, port_to_bind_later, tcp_echo, udp_echo};
++use futures_util::FutureExt;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::{TcpListener, TcpStream, UdpSocket};
+ use tokio::time::timeout;
+@@ -60,6 +61,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
+ #[derive(Default)]
+ struct Events {
+     seen: Mutex<Vec<CoreEvent>>,
++    pause_route: Mutex<Option<RoutePause>>,
++}
++
++struct RoutePause {
++    entered: tokio::sync::oneshot::Sender<()>,
++    resume: std::sync::mpsc::Receiver<()>,
+ }
+ 
+ impl EventSink for Events {
+@@ -68,6 +75,13 @@ impl EventSink for Events {
+     }
+ 
+     fn publish(&self, event: CoreEvent) {
++        if matches!(event, CoreEvent::RouteChanged(_)) {
++            let pause = lock(&self.pause_route).take();
++            if let Some(pause) = pause {
++                let _ = pause.entered.send(());
++                pause.resume.recv_timeout(PATIENCE).unwrap();
++            }
++        }
+         lock(&self.seen).push(event);
+     }
+ }
+@@ -973,7 +987,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
      let rig = Rig::new();
      let config = format!(
          "hosts:\n  a.test: 1.2.3.4\n\
@@ -3691,7 +3784,7 @@ index 86d72a9..2b0c7f5 100644
           rules:\n  - MATCH,DIRECT\n"
      );
      rig.apply(&config).await.unwrap();
-@@ -991,6 +991,29 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -991,6 +1005,29 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
          .unwrap();
      assert_eq!(last_a_record(&buf[..len]), [1, 2, 3, 4]);
  
@@ -3721,7 +3814,7 @@ index 86d72a9..2b0c7f5 100644
      let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
          .await
          .unwrap();
-@@ -1022,6 +1045,24 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -1022,6 +1059,24 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
          .expect("no answer after a reapply")
          .unwrap();
      assert_eq!(last_a_record(&buf[..len]), [5, 6, 7, 8]);
@@ -3746,7 +3839,7 @@ index 86d72a9..2b0c7f5 100644
      rig.engine.shutdown().await;
  }
  
-@@ -2054,6 +2095,57 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
+@@ -2054,6 +2109,61 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
      rig.engine.shutdown().await;
  }
  
@@ -3763,7 +3856,7 @@ index 86d72a9..2b0c7f5 100644
 +    .unwrap();
 +    let providers = rig.engine.providers();
 +    let rules = || providers.get("local").unwrap().count;
-+    assert!(eventually(|| rules() == 1).await);
++    assert!(eventually(|| rules() == 1 && rig.events.phases("local").len() == 2).await);
 +
 +    std::fs::remove_file(&cache).unwrap();
 +    std::fs::create_dir(&cache).unwrap();
@@ -3772,6 +3865,10 @@ index 86d72a9..2b0c7f5 100644
 +        Err(concord_engine::Failure::ProviderUpdate { .. })
 +    ));
 +    assert_eq!(rules(), 1);
++    assert!(matches!(
++        rig.events.phases("local").last(),
++        Some(ResourcePhase::Failed(error)) if error != concord_common::SUPERSEDED
++    ));
 +
 +    std::fs::remove_dir(&cache).unwrap();
 +    providers.update_rule("local").await.unwrap();
@@ -3804,6 +3901,70 @@ index 86d72a9..2b0c7f5 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
+@@ -2085,3 +2195,63 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
+     );
+     rig.engine.shutdown().await;
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn cancelling_a_provider_caller_after_publication_preserves_its_terminal_event() {
++    for (config, old, new) in [
++        (
++            "rule-providers:\n  tested: {type: http, behavior: ipcidr, format: text, path: cache, interval: 0, url: 'http://127.0.0.1:1/rules'}\nrules: ['RULE-SET,tested,REJECT', 'MATCH,DIRECT']\n",
++            "10.0.0.0/8\n",
++            "192.168.0.0/16\n",
++        ),
++        (
++            "proxy-providers:\n  tested: {type: http, path: cache, interval: 0, url: 'http://127.0.0.1:1/proxies'}\nproxy-groups:\n  - {name: group, type: select, use: [tested]}\nrules: ['MATCH,group']\n",
++            "proxies: [{name: old, type: direct}]\n",
++            "proxies: [{name: new, type: direct}]\n",
++        ),
++    ] {
++        let rig = Rig::new();
++        let path = rig.home.path().join("cache");
++        std::fs::write(&path, old).unwrap();
++        rig.apply(config).await.unwrap();
++        assert!(eventually(|| rig.events.phases("tested").len() == 2).await);
++        rig.engine.watch_route(true);
++        let (entered, publishing) = tokio::sync::oneshot::channel();
++        let (release, resume) = std::sync::mpsc::channel();
++        *lock(&rig.events.pause_route) = Some(RoutePause { entered, resume });
++
++        let refresh = tokio::spawn({
++            let engine = rig.engine.clone();
++            async move { engine.providers().side_load("tested", new.to_owned()).await }
++        });
++        timeout(PATIENCE, publishing).await.unwrap().unwrap();
++        refresh.abort();
++        assert!(refresh.await.unwrap_err().is_cancelled());
++        let phases_while_paused = rig.events.phases("tested");
++        let second = rig
++            .engine
++            .providers()
++            .side_load("tested", new.to_owned())
++            .now_or_never();
++        release.send(()).unwrap();
++
++        assert_eq!(std::fs::read_to_string(path).unwrap(), new);
++        assert_eq!(phases_while_paused.len(), 3, "{phases_while_paused:?}");
++        assert!(matches!(
++            second,
++            Some(Err(Failure::ProviderUpdating { .. }))
++        ));
++        let expected = [
++            ResourcePhase::Updating,
++            ResourcePhase::Updated,
++            ResourcePhase::Updating,
++            ResourcePhase::Updated,
++        ];
++        assert!(
++            eventually(|| rig.events.phases("tested") == expected).await,
++            "{:?}",
++            rig.events.phases("tested")
++        );
++        rig.engine.shutdown().await;
++    }
++}
 diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
 index 0073e0b..2ef8d05 100644
 --- a/crates/engine/tests/e2e/inbounds.rs
@@ -4213,6 +4374,21 @@ index f62140d..434f567 100644
  }
  
  impl ProviderError {
+diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
+index 3a3d2d2..089dcd9 100644
+--- a/crates/group/src/lib.rs
++++ b/crates/group/src/lib.rs
+@@ -37,7 +37,9 @@ pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
+ pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
+ pub use node::{Ghost, Item, Leaf, Node};
+ pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
+-pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
++pub use provider::{
++    ProviderNodes, ProviderRefresh, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType,
++};
+ pub use selection::SelectionStore;
+ pub use smart::{FlowEnd, SmartFlow};
+ pub use strategy::Strategy;
 diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
 index a5ca840..e9b29e1 100644
 --- a/crates/group/src/outbounds.rs
@@ -4230,40 +4406,55 @@ index a5ca840..e9b29e1 100644
      /// `provider::run`.
      pub fn start_background(
 diff --git a/crates/group/src/provider/mod.rs b/crates/group/src/provider/mod.rs
-index d6572c5..e9dc15b 100644
+index d6572c5..cccbbbc 100644
 --- a/crates/group/src/provider/mod.rs
 +++ b/crates/group/src/provider/mod.rs
-@@ -2,7 +2,6 @@ mod info;
+@@ -1,8 +1,8 @@
+ mod info;
  mod nodes;
++mod refresh;
  
  use std::path::PathBuf;
 -use std::sync::atomic::{AtomicBool, Ordering};
  use std::sync::{Arc, Mutex, Weak};
  use std::time::{Duration, SystemTime};
  
-@@ -88,8 +87,8 @@ pub struct ProxyProvider {
+@@ -13,10 +13,12 @@ use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, Res
+ use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content};
+ use md5::{Digest, Md5};
+ use serde_json::{Map, Value};
++use tokio::sync::OwnedMutexGuard;
+ use tokio_util::sync::CancellationToken;
+ 
+ pub use info::SubscriptionInfo;
+ pub use nodes::ProviderNodes;
++pub use refresh::ProviderRefresh;
+ 
+ use crate::check::{Check, CheckParams, Source};
+ use crate::deps::{Built, NodeFactory};
+@@ -88,8 +90,8 @@ pub struct ProxyProvider {
      vehicle: Vehicle,
      nodes: ArcSwap<ProviderNodes>,
      state: Mutex<State>,
 -    gate: tokio::sync::Mutex<()>,
 -    updating: AtomicBool,
 +    gate: Arc<tokio::sync::Mutex<()>>,
-+    updating: tokio::sync::Mutex<()>,
++    updating: Arc<tokio::sync::Mutex<()>>,
      check: Arc<Check>,
      shared: Arc<Shared>,
  }
-@@ -225,8 +224,8 @@ impl ProxyProvider {
+@@ -225,8 +227,8 @@ impl ProxyProvider {
                          .then(SystemTime::now),
                      ..State::default()
                  }),
 -                gate: tokio::sync::Mutex::new(()),
 -                updating: AtomicBool::new(false),
 +                gate: Arc::new(tokio::sync::Mutex::new(())),
-+                updating: tokio::sync::Mutex::new(()),
++                updating: Arc::new(tokio::sync::Mutex::new(())),
                  check: Check::new(params, Source::Provider(weak.clone())),
                  shared,
              }
-@@ -317,7 +316,7 @@ impl ProxyProvider {
+@@ -317,7 +319,7 @@ impl ProxyProvider {
          }
      }
  
@@ -4272,7 +4463,7 @@ index d6572c5..e9dc15b 100644
          let (url, proxy, headers, size_limit) = match &self.vehicle {
              Vehicle::File { path } => {
                  let (home, path) = (self.shared.home.clone(), path.clone());
-@@ -356,8 +355,15 @@ impl ProxyProvider {
+@@ -356,8 +358,15 @@ impl ProxyProvider {
              .header("subscription-userinfo")
              .filter(|text| !text.is_empty())
          {
@@ -4290,7 +4481,7 @@ index d6572c5..e9dc15b 100644
          }
          if !(200..=299).contains(&response.status) {
              return Err(ProviderError::status(response.status));
-@@ -418,59 +424,75 @@ impl ProxyProvider {
+@@ -418,59 +427,96 @@ impl ProxyProvider {
          self.shared.request_refresh();
      }
  
@@ -4308,6 +4499,7 @@ index d6572c5..e9dc15b 100644
          bytes: Vec<u8>,
          hash: Hash,
          update_file: bool,
++        report: &mut Option<ProviderRefresh>,
      ) -> Result<Refresh, ProviderError> {
 -        let _gate = self.gate.lock().await;
 -        if self.state().hash == Some(hash) {
@@ -4329,41 +4521,8 @@ index d6572c5..e9dc15b 100644
 +            Some(self.parse(bytes.clone()).await.inspect_err(|_| {
                  self.state().failures += 1;
 -                return Err(err);
+-            }
 +            })?)
-+        };
-+        let generation = self.publication().await?;
-+        let provider = self.clone();
-+        let path = self.file_path().filter(|_| update_file).cloned();
-+        let writes_file = path.is_some();
-+        let commit = move || {
-+            // The blocking commit must finish even if its caller stops waiting.
-+            let (_gate, _generation) = (gate, generation);
-+            if let Some(path) = path {
-+                if items.is_some() {
-+                    provider
-+                        .shared
-+                        .home
-+                        .write_atomic(&path, &bytes)
-+                        .map_err(|err| ProviderError::Io(err.to_string()))?;
-+                } else {
-+                    let _ = std::fs::OpenOptions::new()
-+                        .write(true)
-+                        .open(path)
-+                        .and_then(|file| file.set_modified(SystemTime::now()));
-+                }
-+            }
-+            {
-+                let mut state = provider.state();
-+                state.updated_at = Some(SystemTime::now());
-+                state.hash = Some(hash);
-+                state.failures = 0;
-+            }
-+            if let Some(items) = items {
-+                provider.apply(items);
-+                Ok(Refresh::Updated)
-+            } else {
-+                Ok(Refresh::Unchanged)
-             }
          };
 -        self.state().failures = 0;
 -        if update_file && let Some(path) = self.file_path().cloned() {
@@ -4376,6 +4535,44 @@ index d6572c5..e9dc15b 100644
 -            let mut state = self.state();
 -            state.updated_at = Some(SystemTime::now());
 -            state.hash = Some(hash);
++        let generation = self.publication().await?;
++        let provider = self.clone();
++        let path = self.file_path().filter(|_| update_file).cloned();
++        let writes_file = path.is_some();
++        let committed_report = if writes_file { report.take() } else { None };
++        let commit = move || {
++            // The blocking commit must finish even if its caller stops waiting.
++            let (_gate, _generation) = (gate, generation);
++            let outcome = (|| {
++                if let Some(path) = path {
++                    if items.is_some() {
++                        provider
++                            .shared
++                            .home
++                            .write_atomic(&path, &bytes)
++                            .map_err(|err| ProviderError::Io(err.to_string()))?;
++                    } else {
++                        let _ = std::fs::OpenOptions::new()
++                            .write(true)
++                            .open(path)
++                            .and_then(|file| file.set_modified(SystemTime::now()));
++                    }
++                }
++                {
++                    let mut state = provider.state();
++                    state.updated_at = Some(SystemTime::now());
++                    state.hash = Some(hash);
++                    state.failures = 0;
++                }
++                if let Some(items) = items {
++                    provider.apply(items);
++                    Ok(Refresh::Updated)
++                } else {
++                    Ok(Refresh::Unchanged)
++                }
++            })();
++            ProviderRefresh::finish(committed_report, outcome)
++        };
 +        if writes_file {
 +            blocking(commit).await?
 +        } else {
@@ -4397,16 +4594,38 @@ index d6572c5..e9dc15b 100644
 -        })
 -        .await;
 +    async fn pull(self: &Arc<Self>) -> Result<Refresh, ProviderError> {
-+        let _claim = self.updating.lock().await;
-+        self.pull_claimed().await
++        let claim = self.updating.clone().lock_owned().await;
++        self.pull_reported(claim).await
++    }
++
++    async fn pull_reported(
++        self: &Arc<Self>,
++        claim: OwnedMutexGuard<()>,
++    ) -> Result<Refresh, ProviderError> {
++        let mut report = Some(self.start_report(claim));
++        let outcome = self.pull_claimed(&mut report).await;
++        ProviderRefresh::finish(report, outcome)
      }
  
 -    async fn pull(&self) -> Result<Refresh, ProviderError> {
-+    async fn pull_claimed(self: &Arc<Self>) -> Result<Refresh, ProviderError> {
++    async fn pull_claimed(
++        self: &Arc<Self>,
++        report: &mut Option<ProviderRefresh>,
++    ) -> Result<Refresh, ProviderError> {
++        if let Vehicle::Inline { .. } = self.vehicle {
++            self.state().updated_at = Some(SystemTime::now());
++            return Ok(Refresh::Unchanged);
++        }
          let (bytes, hash) = match self.read_vehicle().await {
              Ok(read) => read,
              Err(err) => {
-@@ -484,7 +506,8 @@ impl ProxyProvider {
+@@ -479,12 +525,13 @@ impl ProxyProvider {
+             }
+         };
+         let update_file = !matches!(self.vehicle, Vehicle::File { .. });
+-        self.load_buf(bytes, hash, update_file).await
++        self.load_buf(bytes, hash, update_file, report).await
+     }
  
      /// Loads what is on disk, then the network if there is nothing usable.
      /// True means the file is older than the update interval.
@@ -4416,65 +4635,99 @@ index d6572c5..e9dc15b 100644
          if matches!(self.vehicle, Vehicle::Inline { .. }) {
              return Ok(false);
          }
-@@ -514,7 +537,7 @@ impl ProxyProvider {
+@@ -501,7 +548,7 @@ impl ProxyProvider {
+             .await?;
+             if let Some((bytes, modified)) = local {
+                 let hash = md5(&bytes);
+-                let loaded = self.load_buf(bytes, hash, false).await;
++                let loaded = self.load_buf(bytes, hash, false, &mut None).await;
+                 if modified.is_some() {
+                     self.state().updated_at = modified;
+                 }
+@@ -514,7 +561,7 @@ impl ProxyProvider {
                  }
              }
          }
 -        self.pull().await.map(|_| false)
-+        self.pull_claimed().await.map(|_| false)
++        self.pull_claimed(&mut None).await.map(|_| false)
      }
  
      pub fn interval(&self) -> Duration {
-@@ -522,20 +545,20 @@ impl ProxyProvider {
+@@ -522,29 +569,22 @@ impl ProxyProvider {
      }
  
      /// The manual update the host asks for. Two at once are refused.
 -    pub async fn update(&self) -> Result<(), ProviderError> {
-+    pub async fn update(self: &Arc<Self>) -> Result<(), ProviderError> {
-         let _claim = self.claim()?;
-         self.reported(async {
-             if let Vehicle::Inline { .. } = self.vehicle {
-                 self.state().updated_at = Some(SystemTime::now());
-                 return Ok(Refresh::Unchanged);
-             }
+-        let _claim = self.claim()?;
+-        self.reported(async {
+-            if let Vehicle::Inline { .. } = self.vehicle {
+-                self.state().updated_at = Some(SystemTime::now());
+-                return Ok(Refresh::Unchanged);
+-            }
 -            self.pull().await
-+            self.pull_claimed().await
-         })
-         .await
-         .map(|_| ())
+-        })
+-        .await
+-        .map(|_| ())
++    pub async fn update(self: &Arc<Self>) -> Result<(), ProviderError> {
++        self.pull_reported(self.claim()?).await.map(|_| ())
      }
  
 -    pub async fn side_load(&self, data: &[u8]) -> Result<(), ProviderError> {
+-        let _claim = self.claim()?;
 +    pub async fn side_load(self: &Arc<Self>, data: &[u8]) -> Result<(), ProviderError> {
-         let _claim = self.claim()?;
++        let claim = self.claim()?;
          if let Vehicle::Inline { .. } = self.vehicle {
              return Err(ProviderError::Io(
-@@ -567,11 +590,10 @@ impl ProxyProvider {
-         outcome
+                 "an inline provider takes no side load".into(),
+             ));
+         }
+-        self.reported(self.load_buf(data.to_vec(), md5(data), true))
+-            .await
+-            .map(|_| ())
++        let mut report = Some(self.start_report(claim));
++        let outcome = self
++            .load_buf(data.to_vec(), md5(data), true, &mut report)
++            .await;
++        ProviderRefresh::finish(report, outcome).map(|_| ())
      }
  
+     fn report(&self, phase: ResourcePhase) {
+@@ -557,23 +597,6 @@ impl ProxyProvider {
+         });
+     }
+ 
+-    async fn reported(
+-        &self,
+-        work: impl Future<Output = Result<Refresh, ProviderError>>,
+-    ) -> Result<Refresh, ProviderError> {
+-        let fetch = Fetch::start(|phase| self.report(phase));
+-        let outcome = work.await;
+-        fetch.finish(ResourcePhase::of(&outcome));
+-        outcome
+-    }
+-
 -    fn claim(&self) -> Result<Claim<'_>, ProviderError> {
 -        if self.updating.swap(true, Ordering::AcqRel) {
 -            return Err(ProviderError::Updating);
 -        }
 -        Ok(Claim(&self.updating))
-+    fn claim(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ProviderError> {
-+        self.updating
-+            .try_lock()
-+            .map_err(|_| ProviderError::Updating)
-     }
- 
+-    }
+-
      /// The mapping a node of this provider was built from, with the provider's
-@@ -615,7 +637,7 @@ impl ProxyProvider {
+     /// `dialer-proxy` and `override` applied. Reads the content again, because
+     /// positions are not kept.
+@@ -615,8 +638,8 @@ impl ProxyProvider {
          .await?
      }
  
 -    async fn update_with_log(&self) {
+-        match self.reported(self.pull()).await {
 +    async fn update_with_log(self: &Arc<Self>) {
-         match self.reported(self.pull()).await {
++        match self.pull().await {
              Ok(Refresh::Unchanged) => {
                  tracing::debug!("[Provider] {}'s content doesn't change", self.name);
-@@ -642,14 +664,6 @@ impl ProxyProvider {
+             }
+@@ -642,14 +665,6 @@ impl ProxyProvider {
      }
  }
  
@@ -4489,6 +4742,70 @@ index d6572c5..e9dc15b 100644
  /// Loads the provider, then keeps it fresh on its interval. The loader
  /// slot is held for the load only. Every step of the first load waits for
  /// `answered`, so a host hears of the provider only once the apply that made it
+@@ -713,7 +728,7 @@ pub(crate) async fn run(
+             let Some(strong) = provider.upgrade() else {
+                 return Attempt::Gone;
+             };
+-            match strong.reported(strong.pull()).await {
++            match strong.pull().await {
+                 Ok(_) => Attempt::Loaded,
+                 Err(err) => {
+                     tracing::warn!("[Provider] {} pull error: {err}", strong.name);
+diff --git a/crates/group/src/provider/refresh.rs b/crates/group/src/provider/refresh.rs
+new file mode 100644
+index 0000000..a1982a9
+--- /dev/null
++++ b/crates/group/src/provider/refresh.rs
+@@ -0,0 +1,49 @@
++use std::sync::Arc;
++
++use concord_common::{Fetch, Refresh, ResourcePhase};
++use tokio::sync::OwnedMutexGuard;
++
++use super::ProxyProvider;
++use crate::error::ProviderError;
++
++/// A provider's update claim and its matching resource event.
++pub struct ProviderRefresh {
++    event: Fetch<Box<dyn Fn(ResourcePhase) + Send>>,
++    _claim: OwnedMutexGuard<()>,
++}
++
++impl ProviderRefresh {
++    pub fn start(
++        claim: OwnedMutexGuard<()>,
++        report: impl Fn(ResourcePhase) + Send + 'static,
++    ) -> Self {
++        Self {
++            event: Fetch::start(Box::new(report)),
++            _claim: claim,
++        }
++    }
++
++    pub fn finish<E: std::fmt::Display>(
++        refresh: Option<Self>,
++        outcome: Result<Refresh, E>,
++    ) -> Result<Refresh, E> {
++        if let Some(refresh) = refresh {
++            refresh.event.finish(ResourcePhase::of(&outcome));
++        }
++        outcome
++    }
++}
++
++impl ProxyProvider {
++    pub(super) fn start_report(self: &Arc<Self>, claim: OwnedMutexGuard<()>) -> ProviderRefresh {
++        let provider = self.clone();
++        ProviderRefresh::start(claim, move |phase| provider.report(phase))
++    }
++
++    pub(super) fn claim(&self) -> Result<OwnedMutexGuard<()>, ProviderError> {
++        self.updating
++            .clone()
++            .try_lock_owned()
++            .map_err(|_| ProviderError::Updating)
++    }
++}
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
 index 3271eb4..ab3d265 100644
 --- a/crates/group/src/shared.rs
