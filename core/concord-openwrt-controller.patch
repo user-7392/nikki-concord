@@ -5370,6 +5370,24 @@ index 402d240..1ac78b0 100644
  
  ## Deliberate Differences
  
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+index 72b62b8..6ed4629 100644
+--- a/fuzz/Cargo.lock
++++ b/fuzz/Cargo.lock
+@@ -498,10 +498,13 @@ name = "concord-platform"
+ version = "0.1.0"
+ dependencies = [
+  "async-trait",
++ "bytes",
+  "concord-common",
++ "crc32fast",
+  "libc",
+  "rustls-native-certs",
+  "rustls-pki-types",
++ "serde_json",
+  "socket2",
+  "tokio",
+  "tracing",
 diff --git a/tools/bench/src/cases.rs b/tools/bench/src/cases.rs
 index a49f3fd..49bc244 100644
 --- a/tools/bench/src/cases.rs
