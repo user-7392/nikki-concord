@@ -966,7 +966,7 @@ index 6f05f9c..1ba1c0e 100644
      pub local: SocketAddr,
  }
 diff --git a/crates/config/src/dns.rs b/crates/config/src/dns.rs
-index 44a82fa..cfe8ed5 100644
+index 44a82fa..edfa782 100644
 --- a/crates/config/src/dns.rs
 +++ b/crates/config/src/dns.rs
 @@ -448,6 +448,7 @@ pub struct DnsConfig {
@@ -977,20 +977,33 @@ index 44a82fa..cfe8ed5 100644
      pub proxy_server_nameserver_policy: Vec<PolicyEntry>,
      pub listen: String,
      pub listen_routing_mark: u32,
-@@ -571,9 +572,9 @@ impl DnsConfig {
+@@ -571,9 +572,22 @@ impl DnsConfig {
          Ok(DnsConfig::read(map, ipv6)?.0)
      }
  
 -    /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
 -    /// out of range takes its default, returned as a note. `append-system`, a key a host sets
 -    /// for its user, puts `system://` last in `nameserver`, as the modules left it.
++    fn read_ipv6_fake_range(&mut self, text: &str, ipv6: bool) -> Result<()> {
++        self.fake_ip_range6 = match fake_ip_range(text, "fake-ip-range6", false) {
++            Ok(range) if ipv6 || self.ipv6 => range,
++            Ok(_) => None,
++            Err(error) if ipv6 => return Err(error),
++            Err(error) => {
++                self.fake_ip_range6_error = Some(error);
++                None
++            }
++        };
++        Ok(())
++    }
++
 +    /// With global IPv6 disabled, defer malformed range errors until the host enables IPv6.
 +    /// Keep the parsed range when DNS IPv6 is enabled so activation can reuse it.
 +    /// `append-system` puts `system://` last in `nameserver`.
      pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
          let defaults = dns_defaults();
          let mut notes = Vec::new();
-@@ -654,16 +655,22 @@ impl DnsConfig {
+@@ -654,16 +668,13 @@ impl DnsConfig {
              }
          }
          dns.fake_ip_range = fake_ip_range(&f.string("fake-ip-range")?, "fake-ip-range", true)?;
@@ -998,16 +1011,7 @@ index 44a82fa..cfe8ed5 100644
 -        if ipv6 {
 -            dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
 -        }
-+        let range6 = fake_ip_range(&f.string("fake-ip-range6")?, "fake-ip-range6", false);
-+        dns.fake_ip_range6 = match range6 {
-+            Ok(range) if ipv6 || dns.ipv6 => range,
-+            Ok(_) => None,
-+            Err(error) if ipv6 => return Err(error),
-+            Err(error) => {
-+                dns.fake_ip_range6_error = Some(error);
-+                None
-+            }
-+        };
++        dns.read_ipv6_fake_range(&f.string("fake-ip-range6")?, ipv6)?;
          dns.fake_ip_filter = f.strings("fake-ip-filter")?;
          if dns.enhanced_mode == EnhancedMode::FakeIp {
              if dns.fake_ip_filter_mode == FakeIpFilterMode::Rule {
@@ -1018,7 +1022,7 @@ index 44a82fa..cfe8ed5 100644
                  return Err(ConfigError::new(
                      "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode",
                  ));
-@@ -754,6 +761,17 @@ mod tests {
+@@ -754,6 +765,17 @@ mod tests {
          assert!(DnsConfig::from_map(&map, true).is_err());
      }
  
@@ -1418,10 +1422,10 @@ index 21f8344..1abe100 100644
      let connections = rig.call("GET", "/connections", None).await.json();
      for key in ["downloadTotal", "uploadTotal", "connections", "memory"] {
 diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
-index f7e857c..8cd5f77 100644
+index f7e857c..b1af835 100644
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
-@@ -244,12 +244,12 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
+@@ -244,12 +244,18 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
  
  fn enhancer(
      config: &DnsConfig,
@@ -1433,10 +1437,16 @@ index f7e857c..8cd5f77 100644
      let pool = |range| FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE });
 -    let mut enhancer = Enhancer::plain(config.use_hosts, ipv6);
 +    let mut enhancer = Enhancer::plain(config.use_hosts, config.ipv6);
++    if let Some(error) = &config.fake_ip_range6_error {
++        enhancer.pool6_error = Some(DnsError::config(error.to_string()));
++    }
++    if !config.enable {
++        return Ok(enhancer);
++    }
      match config.enhanced_mode {
          EnhancedMode::Normal => return Ok(enhancer),
          EnhancedMode::RedirHost => enhancer.mode = DnsMode::RedirHost,
-@@ -258,8 +258,12 @@ fn enhancer(
+@@ -258,8 +264,12 @@ fn enhancer(
              enhancer.skipper = Some(skipper(config, rules)?);
              enhancer.fake_ttl = config.fake_ip_ttl.max(1);
              enhancer.pool4 = config.fake_ip_range.map(pool).transpose()?;
@@ -1451,22 +1461,17 @@ index f7e857c..8cd5f77 100644
              }
              if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
                  return Err(DnsError::config(
-@@ -335,12 +339,14 @@ impl Resolver {
+@@ -335,12 +345,7 @@ impl Resolver {
              Group::new(parts, Arc::clone(events))
          };
  
 -        let ipv6 = config.ipv6 && deps.ipv6;
 -        let enhancer = if config.enable {
 -            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
-+        let mut enhancer = if config.enable {
-+            enhancer(config, deps.ipv6, deps.store_fake_ip, deps.rules.as_ref())?
-         } else {
+-        } else {
 -            Enhancer::plain(config.use_hosts, ipv6)
-+            Enhancer::plain(config.use_hosts, config.ipv6)
-         };
-+        if let Some(error) = &config.fake_ip_range6_error {
-+            enhancer.pool6_error = Some(DnsError::config(error.to_string()));
-+        }
+-        };
++        let enhancer = enhancer(config, deps.ipv6, deps.store_fake_ip, deps.rules.as_ref())?;
          let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
  
          if !config.enable {
@@ -10113,7 +10118,7 @@ index 7a1b881..e6786f2 100644
      }
  
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 7a74e49..7cc3995 100644
+index 7a74e49..bdaffea 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
 @@ -2,14 +2,15 @@
@@ -10130,7 +10135,7 @@ index 7a74e49..7cc3995 100644
  fn-lines crates/config/src/share_link/decode.rs::decode_vmess 172
  fn-lines crates/config/src/share_link/decode.rs::v_share_link 148
 -fn-lines crates/dns/src/build.rs::Resolver::new 149
-+fn-lines crates/dns/src/build.rs::Resolver::new 148
++fn-lines crates/dns/src/build.rs::Resolver::new 144
  fn-lines crates/proxy/src/link.rs::build_link 150
  fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
  fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
