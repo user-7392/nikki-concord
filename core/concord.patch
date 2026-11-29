@@ -1851,7 +1851,7 @@ index 53c2c58..66794aa 100644
              Err(err) => {
                  tracing::debug!("[DNS] accept: {err}");
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 63fc7f0..4f093e5 100644
+index 63fc7f0..81131e3 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -22,7 +22,7 @@ use concord_platform::{HomeDir, Platform, mmap};
@@ -2115,16 +2115,20 @@ index 63fc7f0..4f093e5 100644
              }
          };
          self.own.spawn_to_end(update);
-@@ -688,7 +549,7 @@ impl Engine {
+@@ -688,8 +549,11 @@ impl Engine {
              let mut slot = self.tun.lock().await;
              self.close_tun(&mut slot).await;
          }
 -        *self.dns_server.lock().await = None;
 +        self.stop_dns_server().await;
          self.shared.geo.close();
++        if let Some(previous) = self.shared.rule_providers.load_full() {
++            previous.retire().await;
++        }
          self.shared.rule_providers.store(None);
          if let Some(applied) = state.take() {
-@@ -709,7 +570,11 @@ impl Engine {
+             applied.stop.cancel();
+@@ -709,7 +573,11 @@ impl Engine {
              );
          }
          self.tasks.reopen();
@@ -2277,10 +2281,10 @@ index c1fb42a..82d8eda 100644
              self.close_tun(&mut slot).await;
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
-index 0000000..1c62ae1
+index 0000000..7d59e5a
 --- /dev/null
 +++ b/crates/engine/src/engine/setup.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,248 @@
 +use std::collections::BTreeMap;
 +use std::sync::Arc;
 +use std::sync::atomic::Ordering;
@@ -2427,6 +2431,9 @@ index 0000000..1c62ae1
 +            host_owns_controller(&mut applied.general, &mut warnings);
 +        }
 +
++        if let Some(previous) = self.shared.rule_providers.load_full() {
++            previous.retire().await;
++        }
 +        if let Some(old) = state.take() {
 +            old.stop.cancel();
 +        }
@@ -2907,6 +2914,19 @@ index 4de5520..622ecd0 100644
      pub fn warnings(&self) -> Vec<WarningView> {
          (**self.warnings.load()).clone()
      }
+diff --git a/crates/engine/src/error.rs b/crates/engine/src/error.rs
+index 1db9e30..bbe63e1 100644
+--- a/crates/engine/src/error.rs
++++ b/crates/engine/src/error.rs
+@@ -104,6 +104,8 @@ pub(crate) enum RuleLoadError {
+     Parse(#[from] RuleSetError),
+     #[error(transparent)]
+     Write(std::io::Error),
++    #[error("rule provider belongs to a replaced configuration")]
++    Retired,
+     #[error(transparent)]
+     Pull(#[from] ResourceError),
+     #[error(transparent)]
 diff --git a/crates/engine/src/fake_ip_store.rs b/crates/engine/src/fake_ip_store.rs
 index 2e2cd8d..b8ee93d 100644
 --- a/crates/engine/src/fake_ip_store.rs
@@ -3079,7 +3099,7 @@ index b2873cc..7197cc4 100644
      })
      .await?
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..b0319a4 100644
+index 5e69820..4fa7f8f 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
 @@ -57,7 +57,15 @@ pub(crate) struct RuleProvider {
@@ -3099,7 +3119,15 @@ index 5e69820..b0319a4 100644
  }
  
  pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
-@@ -159,7 +167,7 @@ impl RuleProviders {
+@@ -124,6 +132,7 @@ pub(crate) struct RuleProviders {
+     fetcher: Arc<dyn Fetcher>,
+     events: Arc<dyn EventSink>,
+     route: Arc<RouteCounters>,
++    retired: Arc<tokio::sync::Mutex<bool>>,
+ }
+ 
+ impl RuleProviders {
+@@ -159,7 +168,7 @@ impl RuleProviders {
                  updated_at: Mutex::new(None),
                  hash: Mutex::new(None),
                  updating: AtomicBool::new(false),
@@ -3108,7 +3136,15 @@ index 5e69820..b0319a4 100644
              }));
          }
          Ok(RuleProviders {
-@@ -214,12 +222,12 @@ impl RuleProviders {
+@@ -170,6 +179,7 @@ impl RuleProviders {
+             fetcher,
+             events,
+             route,
++            retired: Arc::new(tokio::sync::Mutex::new(false)),
+         })
+     }
+ 
+@@ -214,12 +224,12 @@ impl RuleProviders {
          }
      }
  
@@ -3123,13 +3159,18 @@ index 5e69820..b0319a4 100644
          let behavior = behavior_of(provider.def.behavior);
          let format = Format::from(provider.def.format);
          let mut bytes = bytes;
-@@ -242,18 +250,17 @@ impl RuleProviders {
+@@ -242,40 +252,65 @@ impl RuleProviders {
          for warning in &parsed.warnings {
              tracing::warn!("[Provider] {}: {warning}", provider.def.name);
          }
 -        provider.handle.store(parsed.set);
 -        Ok(bytes)
 +        Ok((bytes, parsed.set))
++    }
++
++    /// Stop new publications and wait for any filesystem commit already in progress.
++    pub async fn retire(&self) {
++        *self.retired.lock().await = true;
      }
  
      /// mihomo's `Fetcher.loadBuf`.
@@ -3143,39 +3184,55 @@ index 5e69820..b0319a4 100644
 -        let _gate = provider.gate.lock().await;
 +        let gate = provider.gate.clone().lock_owned().await;
          let hash = md5_of(&bytes);
-         if provider.holds(hash) {
-             if let (true, Some(path)) = (update_file, provider.path.clone()) {
-@@ -262,20 +269,33 @@ impl RuleProviders {
-             provider.remember(None, SystemTime::now());
-             return Ok(Refresh::Unchanged);
+-        if provider.holds(hash) {
+-            if let (true, Some(path)) = (update_file, provider.path.clone()) {
+-                let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
+-            }
+-            provider.remember(None, SystemTime::now());
+-            return Ok(Refresh::Unchanged);
++        let update = if provider.holds(hash) {
++            None
++        } else {
++            Some(self.parse(provider, bytes).await?)
++        };
++        let generation = self.retired.clone().lock_owned().await;
++        if *generation {
++            return Err(RuleLoadError::Retired);
          }
 -        let bytes = self.parse(provider, bytes).await?;
 -        if let (true, Some(path)) = (update_file, provider.path.clone()) {
-+        let (bytes, set) = self.parse(provider, bytes).await?;
-+        let path = provider.path.clone().filter(|_| update_file);
-+        let provider = provider.clone();
-+        let route = self.route.clone();
-+        let publish = move || {
-+            let _gate = gate;
-+            provider.handle.store(set);
-+            provider.remember(Some(hash), SystemTime::now());
-+            route.moved();
-+            Refresh::Updated
-+        };
-+        if let Some(path) = path {
-             let home = self.home.clone();
+-            let home = self.home.clone();
 -            tokio::task::spawn_blocking(move || home.write_atomic(&path, &bytes))
 -                .await?
 -                .map_err(RuleLoadError::Write)?;
-+            // Keep the gate through publication if the requester stops waiting for the write.
-+            tokio::task::spawn_blocking(move || {
++        let path = provider.path.clone().filter(|_| update_file);
++        let writes_cache = path.is_some();
++        let path = path.map(|path| (self.home.clone(), path));
++        let provider = provider.clone();
++        let route = self.route.clone();
++        let commit = move || {
++            // Keep both locks until publication, even if the requester is cancelled.
++            let (_gate, _generation) = (gate, generation);
++            let Some((bytes, set)) = update else {
++                if let Some((_, path)) = path.as_ref() {
++                    touch(path);
++                }
++                provider.remember(None, SystemTime::now());
++                return Ok(Refresh::Unchanged);
++            };
++            if let Some((home, path)) = path {
 +                home.write_atomic(&path, &bytes)
 +                    .map_err(RuleLoadError::Write)?;
-+                Ok(publish())
-+            })
-+            .await?
++            }
++            provider.handle.store(set);
++            provider.remember(Some(hash), SystemTime::now());
++            route.moved();
++            Ok(Refresh::Updated)
++        };
++        if writes_cache {
++            tokio::task::spawn_blocking(commit).await?
 +        } else {
-+            Ok(publish())
++            commit()
          }
 -        provider.remember(Some(hash), SystemTime::now());
 -        self.route.moved();
@@ -3188,7 +3245,7 @@ index 5e69820..b0319a4 100644
          if let RuleSource::Inline { payload } = &provider.def.source {
              let parsed = self.parse_entries(provider, payload).await;
              for warning in &parsed.warnings {
-@@ -299,12 +319,11 @@ impl RuleProviders {
+@@ -299,12 +334,11 @@ impl RuleProviders {
                  .await
                  .and_then(|meta| meta.modified())
                  .ok();
@@ -3205,7 +3262,7 @@ index 5e69820..b0319a4 100644
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
                  }
-@@ -317,7 +336,7 @@ impl RuleProviders {
+@@ -317,7 +351,7 @@ impl RuleProviders {
      }
  
      /// mihomo's `Fetcher.Update`.
@@ -3214,7 +3271,7 @@ index 5e69820..b0319a4 100644
          let (bytes, update_file) = match &provider.def.source {
              RuleSource::Inline { .. } => {
                  provider.remember(None, SystemTime::now());
-@@ -366,7 +385,7 @@ impl RuleProviders {
+@@ -366,7 +400,7 @@ impl RuleProviders {
  
      pub async fn side_load(
          &self,
@@ -3223,7 +3280,7 @@ index 5e69820..b0319a4 100644
          bytes: Vec<u8>,
      ) -> Result<(), RuleLoadError> {
          self.reported(provider, self.load_buf(provider, bytes, true))
-@@ -395,12 +414,11 @@ impl RuleProviders {
+@@ -395,12 +429,11 @@ impl RuleProviders {
          outcome
      }
  
@@ -3241,7 +3298,7 @@ index 5e69820..b0319a4 100644
      }
  
      /// `answered` holds back every step of each first load, as
-@@ -428,7 +446,7 @@ impl RuleProviders {
+@@ -428,7 +461,7 @@ impl RuleProviders {
  
      async fn run(
          &self,
@@ -3250,7 +3307,7 @@ index 5e69820..b0319a4 100644
          answered: &CancellationToken,
          loading: &AtomicUsize,
          stop: &CancellationToken,
-@@ -500,15 +518,14 @@ impl RuleProviders {
+@@ -500,15 +533,14 @@ impl RuleProviders {
          }
      }
  

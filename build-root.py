@@ -427,6 +427,20 @@ init = replace_once(
     NIKKIC_PROFILE_PREPARED=1 start
 }""",
 )
+init = replace_once(
+    init,
+    '\t\tif [ "$tun_enable" = 1 ]; then\n\t\t\tlog "Proxy" "Waiting for tun device',
+    '\t\tif [ "$tun_enable" = 1 ]; then\n'
+    '\t\t\ttun_interval=$(printf "%s" "$tun_interval" | sed "s/^0*//")\n'
+    '\t\t\tcase "$tun_interval" in\n'
+    '\t\t\t\t""|*[!0-9]*) log "Proxy" "TUN interval must be a positive integer."; return 1 ;;\n'
+    '\t\t\tesac\n'
+    '\t\t\tif ! [ "$tun_interval" -gt 0 ] 2>/dev/null; then\n'
+    '\t\t\t\tlog "Proxy" "TUN interval must be a positive integer."\n'
+    '\t\t\t\treturn 1\n'
+    '\t\t\tfi\n'
+    '\t\t\tlog "Proxy" "Waiting for tun device',
+)
 # Only successful additions belong to this instance. Route tables can be shared with Nikki.
 init = replace_once(
     init,
@@ -602,6 +616,7 @@ put(
     keep + "/etc/nikkic/run/core/rules/\n/etc/nikkic/run/core/proxies/\n/etc/nikkic/run/selections.json\n",
 )
 put("etc/nikkic/scripts/core.sh", project / "files/core.sh", 0o755)
+put("etc/nikkic/scripts/commit-editor-profile.sh", project / "files/commit-editor-profile.sh", 0o755)
 put("etc/nikkic/scripts/health.sh", project / "files/health.sh", 0o755)
 put("etc/nikkic/scripts/update-dashboard.sh", project / "files/update-dashboard.sh", 0o755)
 put("etc/nikkic/scripts/upgrade.sh", project / "files/upgrade.sh", 0o755)
@@ -772,7 +787,7 @@ for tree, prefix in ((luci / "root", ""), (luci / "htdocs", "www/")):
             text = text.replace("command -v apk", "command -v apk >/dev/null 2>&1")
             text = text.replace("['service', 'nikkic', 'update_subscription', section_id]", "['/etc/init.d/nikkic', 'update_subscription', section_id]")
             text = text.replace("import { access", "import { connect } from 'ubus';\nimport { access")
-            text = replace_once(text, "popen, writefile", "lsdir, open, popen, readfile, stat, unlink, writefile")
+            text = replace_once(text, "popen, writefile", "basename, chmod, chown, dirname, lsdir, lstat, mkdir, open, popen, readfile, realpath, rename, stat, unlink, writefile")
             text = replace_once(text, "const methods = {", """const UI_CACHE_PATH = '/tmp/nikkic_ui_cache.json';
 
 function load_ui_cache() {
@@ -1098,6 +1113,17 @@ const methods = {
 
 return { 'luci.nikkic': methods };""",
             )
+            text = replace_once(
+                text,
+                "return { 'luci.nikkic': methods };",
+                (project / "files/editor-write.uc").read_text() + """
+methods.editor_write = {
+    args: { op: '', id: '', path: '', data: '', offset: 0 },
+    call: editor_write
+};
+
+return { 'luci.nikkic': methods };""",
+            )
             profile_start = text.index("\tprofile: {")
             profile_end = text.index("\tupdate_subscription: {", profile_start)
             text = text[:profile_start] + """    profile: {
@@ -1211,6 +1237,40 @@ const callDeleteProfile = rpc.declare({
         return this.action('restart');
     },
 """ + text[stop:]
+            first = text.index("const callFileWrite")
+            last = text.index("const callNikkiVersion", first)
+            text = text[:first] + """const callEditorWrite = rpc.declare({
+    object: 'luci.nikkic', method: 'editor_write', params: ['op', 'id', 'path', 'data', 'offset'], expect: { '': {} }
+});
+""" + text[last:]
+            first = text.index("    writefile:")
+            last = text.index("    version:", first)
+            text = text[:first] + """    writefile: async function(path, data) {
+        const started = await callEditorWrite('begin', '', path, '', 0);
+        if (!started.ok || !started.id) throw new Error(_('Could not start saving the file'));
+        const id = started.id;
+        try {
+            const bytes = new TextEncoder().encode(data == null ? '' : String(data));
+            const decoder = new TextDecoder();
+            const chunkSize = 8 * 1024;
+            let offset = 0;
+            for (let start = 0; start < bytes.length; start += chunkSize) {
+                const end = Math.min(start + chunkSize, bytes.length);
+                const chunk = decoder.decode(bytes.subarray(start, end), { stream: end < bytes.length });
+                if (!chunk) continue;
+                const result = await callEditorWrite('append', id, '', chunk, offset);
+                if (!result.ok) throw new Error(_('Could not save the file'));
+                offset += new TextEncoder().encode(chunk).length;
+            }
+            const result = await callEditorWrite('commit', id, '', '', offset);
+            if (!result.ok) throw new Error(_('Could not publish the saved file'));
+        } catch (error) {
+            await callEditorWrite('abort', id, '', '', 0).catch(function () {});
+            throw error;
+        }
+    },
+
+""" + text[last:]
             text = replace_once(
                 text,
                 "return callNikkiAPI('POST', '/upgrade/ui');",
@@ -1228,7 +1288,7 @@ const callDeleteProfile = rpc.declare({
         elif source.name == "luci-app-nikki.json" and "acl.d" in dest:
             acl = json.loads(text)["luci-app-nikkic"]
             acl["read"]["ubus"] = {"luci.nikkic": ["version", "status", "profile", "get_identifiers", "config_warnings", "check_update", "upgrade_status", "overview", "profile_stats", "yaml_defaults"]}
-            acl["write"]["ubus"] = {"luci.nikkic": ["action", "api", "debug", "update_subscription", "upgrade_app", "delete_profile"]}
+            acl["write"]["ubus"] = {"luci.nikkic": ["action", "api", "debug", "update_subscription", "upgrade_app", "delete_profile", "editor_write"]}
             text = json.dumps({"luci-app-nikkic": acl}, indent=4) + "\n"
         elif source.name == "mixin.js":
             text = replace_once(
