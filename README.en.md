@@ -17,7 +17,7 @@
 > - **Intended use & compliance**: This repository only contains open-source integration, build, and packaging scripts. It **does not** include, provide, host, or endorse any proxy nodes, subscriptions, or third-party network services. All code and prebuilt artifacts are provided **"AS IS"** without warranty of any kind, strictly for lawful technical learning, benchmarking, and research. Users assume all risks and responsibility for complying with applicable local laws and regulations.
 > - **No affiliation**: This project is independent and not affiliated with or endorsed by OpenWrt, OpenWrt Nikki, Concord, or Zashboard. All upstream copyrights and licenses remain with their respective authors.
 
-This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki)'s service scripts and LuCI UI into a separate namespace (**Services → Nikki Concord**, isolated UCI config and nftables table) bundled with the [Concord](https://github.com/Vialibrex/concord) core and [Zashboard](https://github.com/Zephyruso/zashboard) for side-by-side evaluation.
+This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki)'s service scripts and LuCI UI into a separate namespace (**Services → Nikki Concord**, isolated UCI config and nftables table) bundled with the [Concord](https://github.com/concord-net/concord) core and [Zashboard](https://github.com/Zephyruso/zashboard) for side-by-side evaluation.
 
 ---
 
@@ -55,9 +55,9 @@ The comparison below records RSS, request completion, and throughput for both de
 
 ## Notes
 
-Full protocol and field list: [Concord compatibility](https://github.com/Vialibrex/concord/blob/bd0feabdd668c0dda64c2b9634684f8b21bdbb2a/docs/compatibility.md).
+Full protocol and field list: [Concord compatibility](https://github.com/concord-net/concord/blob/0a3bd247f9f82188a1069ca13d54ffefd8635901/docs/compatibility.md).
 
-- **Tailscale outbound**: Both LuCI settings views can download and enable Tailscale. The component is a separate download and uses the same package variant. Toggling the setting restarts a running service. Enabling Tailscale preloads the verified library when Concord starts. A YAML `type: tailscale` node starts on first use. If an upgrade changes the component checksum, download the matching component from the same settings panel. Build the component with a musl C compiler and `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh`. Build a dynamic musl core with the component hash pinned using `CONCORD_TSNET_SHA256`. Use `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` to generate the download asset and its package manifest. Attach the asset to the same GitHub Release as the regular packages.
+- **Tailscale outbound**: Both LuCI settings views can download and enable Tailscale. The component is a separate download and uses the same package variant. Toggling the setting restarts a running service. Enabling Tailscale preloads the verified library when Concord starts. A YAML `type: tailscale` node starts on first use. If an upgrade changes the component checksum, download the matching component from the same settings panel. Build the component with a musl C compiler and `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh`. Build a dynamic musl core with `--features jemalloc` and the component hash pinned using `CONCORD_TSNET_SHA256`. Use `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` to generate the download asset and its package manifest. Attach the asset to the same GitHub Release as the regular packages.
 - **Mainland China IP bypass**: Both LuCI views show the CNIP and CNIPv6 sources under Proxy Config → Bypass and can refresh the lists daily at a chosen router-local time. Both sets use the same upstream list, split by address family.
 - **Dashboard & Fast Reload**: Non-loopback controllers require an API secret. Zashboard updates are checked for Concord compatibility, and a rejected update leaves the current dashboard in place. With Fast Reload enabled, click **Restart Service** after changing the controller address, secret, TLS, or dashboard URL.
 
@@ -68,5 +68,5 @@ Full protocol and field list: [Concord compatibility](https://github.com/Vialibr
 | Project | Role | Notes |
 | :--- | :--- | :--- |
 | [**OpenWrt Nikki**](https://github.com/nikkinikki-org/OpenWrt-nikki) | Service scripts and LuCI base | v1.26.2 source and license retained in this repo |
-| [**Concord**](https://github.com/Vialibrex/concord) | Rust network core | Pinned revision and patches under `core/`; third-party licenses retained |
+| [**Concord**](https://github.com/concord-net/concord) | Rust network core | Pinned revision and patches under `core/`; third-party licenses retained |
 | [**Zashboard v3.30.0**](https://github.com/Zephyruso/zashboard/releases/tag/v3.30.0) | Bundled web dashboard | Original license and notices retained |

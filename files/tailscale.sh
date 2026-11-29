@@ -111,9 +111,13 @@ download() {
     fi
     if [ -f "$pending" ]; then
         IFS= read -r pending_sha < "$pending" || :
-        if [ "$pending_sha" = "$sha" ] && enabled && "$service" running nikkic && ! "$service" restart; then
-            set_state restart_failed
-            return 1
+        if [ "$pending_sha" = "$sha" ] && enabled; then
+            local action=start
+            if "$service" running nikkic; then action=restart; fi
+            if ! "$service" "$action"; then
+                set_state restart_failed
+                return 1
+            fi
         fi
         rm -f "$pending" || { set_state storage_failed; return 1; }
     fi

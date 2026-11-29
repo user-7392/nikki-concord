@@ -16,10 +16,10 @@ index 99af46b..d45d5c1 100644
  shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
  nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index be91853..b33947a 100644
+index 0800f1c..a0f8041 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -590,7 +590,7 @@ Concord already takes these from the references; keep them unless the reference
+@@ -597,7 +597,7 @@ Concord already takes these from the references; keep them unless the reference
  | TCP-carried UDP loopback check | language-neutral | mihomo `v1.19.33` stamps a UDP flow carried over a TCP server connection—VMess, VLESS, Trojan, AnyTLS, and Shadowsocks over UoT, sing-mux or mux.cool—with the client's TCP peer address (`listener/trojan/server.go:332`, `:346`, `:352`; `listener/sing/sing.go:106-121`, `:198`, `:206`) and passes it to `CheckPacketConn` (`adapter/outbound/direct.go:39`), which compares that TCP port against the UDP port table of open DIRECT sockets when the source IP is local to the machine (`component/loopback/detector.go:90-111`). TCP and UDP port numbers are independent, so any client on this machine (loopback, unspecified, or a local interface address) whose TCP ephemeral port happens to equal an active DIRECT UDP socket port is rejected as a loopback. Concord marks stream-carried UDP flows at the producer via `InboundInfo::tcp_carried` (`crates/proxy/src/server/packets.rs` (`serve`), `crates/proxy/src/server/vmess.rs`) and checks them against the TCP loopback table (`crates/tunnel/src/udp/session.rs` (`check_loopback`)) while keeping UDP-source port checks for UDP-carried inbounds (including native Shadowsocks UDP, TUIC and Hysteria2). `ss_uot_and_mux_mark_udp_flows_as_tcp_carried`, `tcp_carried_udp_ignores_direct_udp_port_collision` and `tcp_carried_udp_still_rejects_true_tcp_loopback` hold it. | None (behaviour, no performance effect) |
  | .mrs IP-CIDR range normalization | language-neutral | mihomo `v1.19.33` stores each range decoded from a binary `.mrs` IP-CIDR set as read (`component/cidr/ipcidr_set_bin.go:60-76`), without sorting or coalescing. Concord feeds decoded ranges through `IpCidrSet::from_ranges` (`crates/rules/src/cidr_set.rs` (`read_bin`), `crates/common/src/cidr.rs`), which sorts and merges overlapping or adjacent ranges; well-formed `.mrs` files produce the same set, while unsorted or overlapping inputs normalize their range count and re-exported prefixes. `read_bin_sorts_and_merges_unsorted_or_overlapping_ranges` holds it. | None (behaviour, no performance effect) |
  | Hysteria2 and Hysteria v1 port-hopping local socket | language-neutral | mihomo `v1.19.33` Hysteria2 keeps one local UDP socket and only updates the server port via `SetRemoteAddr` (`metacubex/sing-quic` `hysteria2/client.go:178-203`, `metacubex/quic-go` `send_conn.go:124-133`), whereas the official apernet/hysteria `7040c167` client (`extras/transport/udphop/conn.go:148-225`), sing-box's `sing-quic` (`hysteria/hop.go:39-188`, `hysteria2/client.go:304`) and mihomo's own Hysteria v1 (`transport/hysteria/conns/udp/hop.go:131-181`) open a fresh local UDP socket on each hop, keep the previous socket readable until the next hop, skip a hop if binding fails and keep the hop timer running while the connection is alive (so if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet). Concord follows that socket rotation for direct Hysteria2 and Hysteria v1 connections and alternates reads between the current and previous sockets (`crates/quic/src/socket.rs::WrappedSocket`). Nikki Concord requires a send attempt between hop ticks so repeated idle intervals keep the port reached by the server, and picks a different destination port when the list provides an alternative. Over `dialer-proxy`, mihomo Hysteria v1 opens a new UDP association per hop (`adapter/outbound/hysteria.go:73-79`, `:261`), whereas Concord keeps `SessionSocket` and hops only the destination port (`crates/proxy/src/quic.rs` (`QuicLink::open`)). Client Quinn RTT and congestion state stay intact and answer server `PATH_CHALLENGE` frames automatically (`vendor/quinn-proto/src/connection/mod.rs:2846-2856`). On the server side, `quic-go` Hysteria2 servers disable path validation (`DisablePathManager`, `hysteria2/service.go:85`, `connection.go:1276-1280`) and switch peer addresses directly (and `MigratedPath` keeps injected controllers and their state while resetting `RTTStats` to `DefaultInitialRTT = 100 ms` in `metacubex/quic-go` `internal/ackhandler/sent_packet_handler.go:1177-1201`, `internal/utils/rtt_stats.go:141-148`, and `sagernet/quic-go` `internal/ackhandler/sent_packet_handler.go:1288-1301`); Quinn servers (`vendor/quinn-proto/src/connection/mod.rs:3068-3129`) handle IPv4 same-IP port changes via `PathData::from_previous` (`vendor/quinn-proto/src/connection/paths.rs:155-182`, cloning an independent `SwitchState` in `crates/quic/src/congestion.rs:375-395`), keeping the congestion controller and RTT while starting unvalidated (`:171`) under the 3x anti-amplification limit (`:205`) until `PATH_RESPONSE`, and take `PathData::migrated` on IPv6 or an IPv4 IP change (`mod.rs:3101-3109`, `paths.rs:83-105`), which calls `SwitchFactory::build_migrated` (`crates/quic/src/congestion.rs:517-525`) to clone the active Brutal/BBR controller state from the latest live path, reset Brutal's cached RTT to `INITIAL_RTT` (100 ms) and update MTU to the new path's initial MTU so the controller chosen at auth (`crates/proxy/src/server/hysteria2/mod.rs:334-343`) and its loss/bandwidth state survive migration without restarting, while `PathData::reset` (`paths.rs:187-200`) still calls `SwitchFactory::build` (`crates/quic/src/congestion.rs:510-515`) to restart fresh from the negotiated policy. `datagrams_follow_the_hop_schedule_but_replies_keep_the_base_port`, `idle_hop_intervals_keep_the_last_advertised_source_port`, `hop_skips_when_socket_opener_fails`, `poll_recv_does_not_starve_current_while_prev_is_busy`, `prev_socket_ignores_connection_reset_and_keeps_receiving`, `hop_poller_switches_to_new_socket_and_releases_old_one`, `client_port_hopping_rotates_source_port_across_two_hops`, `migration_preserves_brutal_loss_state_and_bbr_state_without_sharing_prev_path`, `path_reset_build_starts_fresh_without_inheriting_prior_state`, `ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr` and `ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr` hold it. | Unmeasured on Linux, macOS, Windows and Android (behavioural alignment with official Hysteria2, sing-box and direct mihomo Hysteria v1; non-hopping path stays on `SocketTransport::Fixed` with no lock). Known server-side downstream impact against Quinn servers: IPv4 same-IP hops and IPv6/IP-change migrations start unvalidated under the 3x anti-amplification cap for ~1 RTT until `PATH_RESPONSE`, while retaining the auth-negotiated Brutal/BBR controller and its state. |
@@ -28,7 +28,7 @@ index be91853..b33947a 100644
  | Group delay concurrency and per-probe timeout | language-neutral | mihomo `v1.19.33` `GET /group/:name/delay` probes every member concurrently under one request-wide timeout (`hub/route/groups.go:83-86`, `adapter/outboundgroup/groupbase.go:237-263`). sing-box `v1.15.0-alpha.13` caps concurrency at 10 via `batch.WithConcurrencyNum[any](10)` (`experimental/clashapi/api_meta_group.go:78-89`, `protocol/group/urltest.go:415-416`), also under one request-wide timeout so 10 leading dead members starve every queued live member until the deadline. Concord adopts sing-box's per-request cap of 10 (`crates/controller/src/routes.rs` (`GROUP_DELAY_CONCURRENCY`), matching mihomo's health-check `SetLimit(10)` at `adapter/provider/healthcheck.go:131-132` and `group::urltest::ROUND_CONCURRENCY`) while keeping `timeout` per probe (`crates/engine/src/engine/proxies.rs` (`test_delay_expecting`), preferring the longest matching health-check timeout in `crates/group/src/urltest.rs` (`configured_timeout`)): live members queued behind 10 timing-out members are still tested and report delays, at the cost that total request duration can exceed `timeout` (roughly timeouts / 10 × timeout). `group_delay_caps_concurrent_probes` and `group_delay_timeout_applies_per_probe_after_queueing` hold it. | macOS loopback (TLS HTTP proxies, `unified-delay: true`, 25 ms RTT, 2 s timeout): single 500-node group (100 timeouts) peak phys_footprint delta +2.23 MiB at cap 10 vs +38.02 MiB unbounded (24.5 s vs 2.0 s); single 100-node group (20 timeouts) +1.66 vs +7.63 MiB (5.5 s vs 2.0 s); 6 concurrent 50-node groups (10 timeouts/group) +6.05 MiB with 240/240 healthy probes succeeding vs +25.19 MiB and 204/240 unbounded (3.0 s vs 2.0 s). |
  | `simple-obfs` server streaming, `Date`, and long TLS SNI | language-neutral | mihomo `v1.19.33` reads the obfuscated HTTP request with `http.ReadRequest` and `io.ReadAll(req.Body)` (`transport/simple-obfs/http_server.go:42-65`), buffering the full `Content-Length` or decoding `Transfer-Encoding: chunked` before handing off the raw stream, and formats the 101 response `Date` with `time.Now().Format(time.RFC1123)` (`:83`, emitting the host's local timezone abbreviation). Concord matches `http.ReadRequest` request-line and header syntax in `crates/transport/src/go_request.rs` (including multi-colon host parsing under mihomo `go.mod`'s `go 1.20` where Go 1.26+ `urlstrictcolons` defaults to `0`), streams everything past the validated HTTP head directly without allocating for `Content-Length`—preventing unbounded memory growth on a forged large `Content-Length`—and rejects `Transfer-Encoding: chunked` (`crates/transport/src/simple_obfs_server.rs` (`validate_http_head`)), which real `simple-obfs` clients never send (`transport/simple-obfs/http.go:81-82`). Its 101 response `Date` always uses UTC `GMT` (RFC 9110 §5.6.7) so the server does not leak its local timezone (`rfc1123_utc`). For TLS mode, mihomo skips the SNI extension through a fixed 256-byte buffer (`transport/simple-obfs/tls_server.go:54-64`), so an SNI longer than 256 bytes leaves trailing bytes unskipped and misaligns the stream; Concord stream-skips the full 16-bit SNI length (`TlsRead::server()`). `http_server_matches_mihomo_header_validation_and_bounds_head_size`, `http_server_streams_without_buffering_huge_content_length`, `http_server_keeps_one_nginx_version_and_formats_fixed_dates` and `tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length` hold it. | None (behaviour, no performance effect) |
  | Hysteria2 stale session `open_bi` retry | language-neutral | Both Hysteria2 references return any `OpenStream()` error without clearing the cached session or retrying: `mihomo` `v1.19.33` (`adapter/outbound/hysteria2.go:92-98`) delegates to `sing-quic 20260904234848` (`hysteria2/client.go:581-594`), and `sing-box` `v1.15.0-alpha.13` delegates to `sagernet/sing-quic` (`hysteria2/client.go:627-643`). Concord intentionally retries once via the helper `crates/proxy/src/quic.rs` (`open_bi`) shared with Hysteria v1: quinn's `open_bi` waits for stream credit and errors only once the connection has terminated (`vendor/quinn/src/connection.rs:724-748`), so a request parked on or handed a closing cached session fails before any request bytes are written; forgetting only that session by pointer identity and retrying once within the remaining dial deadline recovers transparently with no duplicate application request and no wire change, matching `mihomo` Hysteria v1's permanent-error reconnect (`transport/hysteria/core/client.go:155-185`). If the retry fails or the dial deadline is already spent after the first `open_bi` error, that underlying `open_bi` error is returned; if the caller's deadline expires while waiting for stream credit on a live session, `TimedOut` is returned without forgetting it. Other QUIC outbounds without a retry in their reference do not share this helper (for example, ShadowQUIC follows `mihomo` `transport/shadowquic/client.go:97-138` and does not retry). `connect_retries_once_when_cached_session_closes_before_open_bi`, `connect_retry_does_not_evict_concurrently_replaced_session`, `connect_preserves_error_when_retry_open_bi_also_fails` and `connect_respects_dial_deadline_on_open_bi_retry_and_wait` hold it. | None (behaviour, no performance effect) |
-@@ -619,6 +619,8 @@ each row's value to the code.
+@@ -628,6 +628,8 @@ each row's value to the code.
  
  | Item | Value | Basis | Citation or derivation |
  |---|---|---|---|
@@ -38,7 +38,7 @@ index be91853..b33947a 100644
  | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
  | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
 diff --git a/Cargo.lock b/Cargo.lock
-index 4f583a2..3522aef 100644
+index fedb298..543c011 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -553,7 +553,7 @@ dependencies = [
@@ -79,15 +79,7 @@ index 4f583a2..3522aef 100644
  ]
  
  [[package]]
-@@ -1053,6 +1061,7 @@ dependencies = [
-  "log",
-  "serde_json",
-  "tempfile",
-+ "tikv-jemallocator",
-  "tokio",
-  "tokio-util",
-  "tracing",
-@@ -1613,6 +1622,15 @@ version = "0.4.2"
+@@ -1615,6 +1623,15 @@ version = "0.4.2"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
  
@@ -103,7 +95,7 @@ index 4f583a2..3522aef 100644
  [[package]]
  name = "convert_case"
  version = "0.12.0"
-@@ -2183,6 +2201,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+@@ -2185,6 +2202,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -111,7 +103,7 @@ index 4f583a2..3522aef 100644
  ]
  
  [[package]]
-@@ -2506,7 +2525,7 @@ dependencies = [
+@@ -2508,7 +2526,7 @@ dependencies = [
   "blake2 0.10.6",
   "bytes",
   "chacha20poly1305 0.10.1",
@@ -120,7 +112,7 @@ index 4f583a2..3522aef 100644
   "duplicate",
   "either",
   "eyre",
-@@ -5249,8 +5268,6 @@ dependencies = [
+@@ -5251,8 +5269,6 @@ dependencies = [
  [[package]]
  name = "ssh-key"
  version = "0.7.0-rc.11"
@@ -129,34 +121,7 @@ index 4f583a2..3522aef 100644
  dependencies = [
   "argon2",
   "bcrypt-pbkdf",
-@@ -5401,6 +5418,26 @@ dependencies = [
-  "cfg-if",
- ]
- 
-+[[package]]
-+name = "tikv-jemalloc-sys"
-+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
-+dependencies = [
-+ "cc",
-+ "libc",
-+]
-+
-+[[package]]
-+name = "tikv-jemallocator"
-+version = "0.6.1"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
-+dependencies = [
-+ "libc",
-+ "tikv-jemalloc-sys",
-+]
-+
- [[package]]
- name = "time"
- version = "0.3.55"
-@@ -5716,6 +5753,12 @@ dependencies = [
+@@ -5738,6 +5754,12 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -169,7 +134,7 @@ index 4f583a2..3522aef 100644
  [[package]]
  name = "typenum"
  version = "1.20.1"
-@@ -6477,6 +6520,31 @@ dependencies = [
+@@ -6499,6 +6521,31 @@ dependencies = [
   "syn 3.0.9",
  ]
  
@@ -202,36 +167,23 @@ index 4f583a2..3522aef 100644
  name = "zmij"
  version = "1.0.23"
 diff --git a/bins/desktop/Cargo.toml b/bins/desktop/Cargo.toml
-index 5c6988e..0cc9951 100644
+index a46cba7..97ce4bd 100644
 --- a/bins/desktop/Cargo.toml
 +++ b/bins/desktop/Cargo.toml
-@@ -38,6 +38,10 @@ concord-test-support = { workspace = true }
- tokio = { workspace = true, features = ["test-util"] }
- tempfile = { workspace = true }
- 
-+
-+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
-+tikv-jemallocator = { version = "0.6", default-features = false, features = ["disable_initial_exec_tls"] }
-+
- [target.'cfg(unix)'.dependencies]
+@@ -43,7 +43,7 @@ tempfile = { workspace = true }
  libc = { workspace = true }
  
+ [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+-tikv-jemallocator = { workspace = true, optional = true }
++tikv-jemallocator = { workspace = true, optional = true, features = ["disable_initial_exec_tls"] }
+ 
+ [lints]
+ workspace = true
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
-index 183f25f..b34cbca 100644
+index 68a6668..5b73b61 100644
 --- a/bins/desktop/src/main.rs
 +++ b/bins/desktop/src/main.rs
-@@ -20,6 +20,10 @@ use tokio::runtime::Builder;
- use tokio_util::sync::CancellationToken;
- use tracing_subscriber::layer::SubscriberExt;
- 
-+#[cfg(all(target_os = "linux", target_env = "musl"))]
-+#[global_allocator]
-+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-+
- const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
- /// The token and its line end, which the host writes with `writeln`.
- const TOKEN_LINE_LIMIT: u64 = concord_ipc::TOKEN_LEN as u64 + 2;
-@@ -30,10 +34,26 @@ fn main() -> ExitCode {
+@@ -47,10 +47,26 @@ fn main() -> ExitCode {
          eprintln!("Arguments error");
          return ExitCode::FAILURE;
      };
@@ -3888,39 +3840,233 @@ index 9d5633e..4af2cc2 100644
  }
  
  pub fn append_file(base: &Path, names: &[OsString], owner: Owner, bytes: &[u8]) -> io::Result<()> {
-diff --git a/crates/platform/src/mem.rs b/crates/platform/src/mem.rs
-index 14f72b1..55746d0 100644
---- a/crates/platform/src/mem.rs
-+++ b/crates/platform/src/mem.rs
-@@ -63,6 +63,28 @@ pub fn resident_memory() -> u64 {
+diff --git a/crates/platform/src/watch.rs b/crates/platform/src/watch.rs
+index ec5352e..d5af05f 100644
+--- a/crates/platform/src/watch.rs
++++ b/crates/platform/src/watch.rs
+@@ -6,18 +6,35 @@ use tokio::time::sleep;
+ const POLL: Duration = Duration::from_secs(2);
+ const SETTLE: Duration = Duration::from_millis(100);
+ 
+-type Stamp = Option<(SystemTime, u64)>;
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Stamp {
++    modified: SystemTime,
++    size: u64,
++    #[cfg(unix)]
++    identity: (u64, u64, i64, i64),
++    #[cfg(not(unix))]
++    created: Option<SystemTime>,
++}
++
++fn stamp(path: &std::path::Path) -> Option<Stamp> {
++    #[cfg(unix)]
++    use std::os::unix::fs::MetadataExt;
+ 
+-fn stamp(path: &std::path::Path) -> Stamp {
+     let meta = std::fs::metadata(path).ok()?;
+-    Some((meta.modified().ok()?, meta.len()))
++    Some(Stamp {
++        modified: meta.modified().ok()?,
++        size: meta.len(),
++        #[cfg(unix)]
++        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
++        #[cfg(not(unix))]
++        created: meta.created().ok(),
++    })
  }
  
- pub fn release_free_memory() {
-+    #[cfg(all(target_os = "linux", target_env = "musl"))]
-+    {
-+        unsafe extern "C" {
-+            fn _rjem_mallctl(
-+                name: *const libc::c_char,
-+                oldp: *mut libc::c_void,
-+                oldlenp: *mut libc::size_t,
-+                newp: *mut libc::c_void,
-+                newlen: libc::size_t,
-+            ) -> libc::c_int;
-+        }
-+        // SAFETY: `arena.4096.purge` (`MALLCTL_ARENAS_ALL`) purges all arenas without output pointers.
-+        unsafe {
-+            _rjem_mallctl(
-+                c"arena.4096.purge".as_ptr(),
-+                std::ptr::null_mut(),
-+                std::ptr::null_mut(),
-+                std::ptr::null_mut(),
-+                0,
-+            );
-+        }
+-/// Notices a file being written or replaced by looking at its modification time and
+-/// size, which needs no per-platform watcher and no standing thread.
++/// Notices a file being written or replaced without a per-platform watcher or standing thread.
+ pub struct FileWatch {
+     path: PathBuf,
+-    seen: Stamp,
++    seen: Option<Stamp>,
+     poll: Duration,
+     settle: Duration,
+ }
+@@ -44,7 +61,11 @@ impl FileWatch {
+         loop {
+             sleep(self.poll).await;
+             let now = stamp(&self.path);
+-            if now == self.seen || now.is_none() {
++            if now.is_none() {
++                self.seen = None;
++                continue;
++            }
++            if now == self.seen {
+                 continue;
+             }
+             let mut last = now;
+@@ -57,7 +78,9 @@ impl FileWatch {
+                 last = again;
+             }
+             self.seen = last;
+-            return;
++            if last.is_some() {
++                return;
++            }
+         }
+     }
+ }
+@@ -95,6 +118,28 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn an_atomic_replacement_with_the_old_length_and_timestamp_is_noticed() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("original");
++        let replacement = dir.path().join("replacement");
++        std::fs::write(&path, "old").unwrap();
++        let old = stamp(&path).unwrap();
++        let mut watcher = watch(path.clone());
++        std::fs::write(&replacement, "new").unwrap();
++        std::fs::File::open(&replacement)
++            .unwrap()
++            .set_times(std::fs::FileTimes::new().set_modified(old.modified))
++            .unwrap();
++        std::fs::rename(&replacement, &path).unwrap();
++        let new = stamp(&path).unwrap();
++        assert_eq!((new.modified, new.size), (old.modified, old.size));
++        tokio::time::timeout(Duration::from_secs(5), watcher.changed())
++            .await
++            .expect("the replacement was not noticed");
 +    }
-     #[cfg(target_vendor = "apple")]
-     {
-         unsafe extern "C" {
++
+     #[tokio::test]
+     async fn a_file_that_goes_away_and_comes_back_counts_when_it_returns() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/proxy/src/server/mieru/mod.rs b/crates/proxy/src/server/mieru/mod.rs
+index 81bb933..57999ba 100644
+--- a/crates/proxy/src/server/mieru/mod.rs
++++ b/crates/proxy/src/server/mieru/mod.rs
+@@ -152,7 +152,7 @@ async fn accept_session(
+                 udp::Frames,
+                 dst,
+                 inbound,
+-                peer.src,
++                peer,
+                 cx,
+             )
+             .await;
+@@ -165,7 +165,7 @@ async fn accept_session(
+                 dst,
+                 &cx.tasks,
+             ));
+-            packets::serve_session(session, inbound, peer.src, cx).await;
++            packets::serve_session(session, inbound, peer, cx).await;
+         }
+         _ => {}
+     }
+diff --git a/crates/proxy/src/server/mieru/packet.rs b/crates/proxy/src/server/mieru/packet.rs
+index 537603d..14736ad 100644
+--- a/crates/proxy/src/server/mieru/packet.rs
++++ b/crates/proxy/src/server/mieru/packet.rs
+@@ -5,6 +5,7 @@ use std::net::SocketAddr;
+ use std::sync::{Arc, Mutex};
+ use std::time::Instant as StdInstant;
+ 
++use concord_common::Network;
+ use concord_common::addr::unmap;
+ use concord_common::serve::{Current, InboundCx, Peer, QuicService, ServeFuture};
+ use tokio::net::UdpSocket;
+@@ -366,6 +367,7 @@ fn open_udp_session(
+     dcx.cx.tasks.spawn(session.run());
+     let stream = ServerStream::new(id, sink, events_rx, meta::MAX_PDU);
+     let peer = Peer {
++        network: Network::Udp,
+         src: peer_src,
+         local: dcx.local,
+     };
+diff --git a/crates/proxy/src/server/mieru/stream.rs b/crates/proxy/src/server/mieru/stream.rs
+index b767509..75e1992 100644
+--- a/crates/proxy/src/server/mieru/stream.rs
++++ b/crates/proxy/src/server/mieru/stream.rs
+@@ -292,7 +292,9 @@ impl TcpUnderlay {
+     fn idle_deadline(&self) -> Option<Instant> {
+         let limit = self.idle_timeout?;
+         let last = self.last_activity_ms.load(Ordering::Relaxed);
+-        Some(self.born + Duration::from_millis(last) + limit)
++        self.born
++            .checked_add(Duration::from_millis(last))?
++            .checked_add(limit)
+     }
+ 
+     fn idle_expired(&self) -> bool {
+diff --git a/crates/proxy/src/server/mieru/tests.rs b/crates/proxy/src/server/mieru/tests.rs
+index f224ab2..dfe9351 100644
+--- a/crates/proxy/src/server/mieru/tests.rs
++++ b/crates/proxy/src/server/mieru/tests.rs
+@@ -13,8 +13,8 @@ use concord_common::addr::Address;
+ use concord_common::packet::{recv_packet, send_packet};
+ use concord_common::serve::{Current, InboundCx, OnUdp, Peer};
+ use concord_common::{
+-    BoxStream, ClockOffset, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, PacketBuf,
+-    Tasks, UdpFlow, UdpPayload, UdpReply,
++    BoxStream, ClockOffset, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, Network,
++    PacketBuf, Tasks, UdpFlow, UdpPayload, UdpReply,
+ };
+ use concord_config::listener::{MieruServer, MieruTransport};
+ use concord_config::{Capabilities, ProxyParse, parse_proxy};
+@@ -306,7 +306,11 @@ async fn start_tcp_server(
+     });
+     tasks.spawn(async move {
+         while let Ok((stream, src)) = listener.accept().await {
+-            let peer = Peer { src, local };
++            let peer = Peer {
++                network: Network::Tcp,
++                src,
++                local,
++            };
+             cx.tasks
+                 .spawn(service.clone().serve(stream, peer, cx.clone()));
+         }
+@@ -618,7 +622,11 @@ async fn tcp_idle_timeout_closes_idle_and_partial_frame_connections() {
+     });
+     tasks.spawn(async move {
+         while let Ok((stream, src)) = listener.accept().await {
+-            let peer = Peer { src, local };
++            let peer = Peer {
++                network: Network::Tcp,
++                src,
++                local,
++            };
+             cx.tasks
+                 .spawn(service.clone().serve(stream, peer, cx.clone()));
+         }
+diff --git a/crates/proxy/src/stack/egress.rs b/crates/proxy/src/stack/egress.rs
+index f9b5b72..e6ac2bf 100644
+--- a/crates/proxy/src/stack/egress.rs
++++ b/crates/proxy/src/stack/egress.rs
+@@ -176,7 +176,7 @@ impl StackRecv {
+         }
+     }
+ 
+-    /// Waits for the stack's next packet and takes up to `max` in all into `out`, for a
++    /// Waits for the stack's next packet and appends up to `max` packets to `out`, for a
+     /// carrier that seals and sends a batch at a time.
+     pub(crate) async fn recv_many(&mut self, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
+         if max == 0 {
+@@ -185,13 +185,15 @@ impl StackRecv {
+         let Some(first) = self.rx.recv().await else {
+             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+         };
++        let mut remaining = max - 1;
+         let mut freed = first.units();
+         out.push(first.packet);
+-        while out.len() < max {
++        while remaining > 0 {
+             match self.rx.try_recv() {
+                 Ok(more) => {
+                     freed += more.units();
+                     out.push(more.packet);
++                    remaining -= 1;
+                 }
+                 Err(_) => break,
+             }
 diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
 index 820a5cb..20af309 100644
 --- a/crates/quic/src/lib.rs
@@ -4266,7 +4412,7 @@ index b6e1396..a5c0ebf 100644
          socket: tokio::net::UdpSocket,
          obfs: Obfs,
 diff --git a/crates/transport/src/h2io/tests/direct_write/maturity.rs b/crates/transport/src/h2io/tests/direct_write/maturity.rs
-index 37aa13c..3ff164d 100644
+index 34cd55e..d59bca6 100644
 --- a/crates/transport/src/h2io/tests/direct_write/maturity.rs
 +++ b/crates/transport/src/h2io/tests/direct_write/maturity.rs
 @@ -527,29 +527,59 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
@@ -4476,7 +4622,7 @@ index 0000000..8555444
 +))
 +(output / "overlay.json").write_text(json.dumps({"Replace": replacements}))
 diff --git a/crates/tsnet/src/lib.rs b/crates/tsnet/src/lib.rs
-index bce4224..eefbc8e 100644
+index 9b04a00..b1344ba 100644
 --- a/crates/tsnet/src/lib.rs
 +++ b/crates/tsnet/src/lib.rs
 @@ -153,6 +153,8 @@ impl Io {
@@ -4525,7 +4671,7 @@ index bce4224..eefbc8e 100644
                      Ok(stage::Opened::Loaded(lib)) => Some(
                          kept_on_error(lib, Library::bind).map(|(fns, lib)| fns.into_library(lib)),
                      ),
-@@ -714,11 +727,11 @@ mod tests {
+@@ -727,11 +740,11 @@ mod tests {
  
      #[test]
      fn an_elevated_core_looks_for_the_library_only_beside_itself() {
@@ -5207,7 +5353,7 @@ index 5678938..45d4129 100644
              lock(&self.seen).push(("release", done));
          }
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 2ffc481..8d6fc05 100644
+index 402d240..1ac78b0 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -22,10 +22,10 @@ stable `code` and are returned by

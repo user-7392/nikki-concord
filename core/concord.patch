@@ -13,10 +13,10 @@ index 8f90576..62b26d2 100644
  The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
  (no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index 0d11f52..be91853 100644
+index 11c52c3..0800f1c 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -447,13 +447,6 @@ Concord already takes these from the references; keep them unless the reference
+@@ -453,13 +453,6 @@ Concord already takes these from the references; keep them unless the reference
    substituting the reference window factors into Quinn's default 1.25-window/RTT pacer would overrun the configured
    rate.
  
@@ -30,7 +30,7 @@ index 0d11f52..be91853 100644
  - [language-neutral] **QUIC client connection IDs** have zero length on the proxy's dedicated single-use client
    endpoints (`crates/proxy/src/quic.rs`, `client_endpoint_config`). sing-box's quic-go `v0.61.0-sing-box-mod.12` makes
    `Dial` transports single-use (`client.go:145-148`) and keeps their zero default CID length (`transport.go:395-404`).
-@@ -596,7 +589,8 @@ Concord already takes these from the references; keep them unless the reference
+@@ -603,7 +596,8 @@ Concord already takes these from the references; keep them unless the reference
  | Tailscale dialer-proxy UDP association rebuild | language-neutral | On a UDP send error matching `IsClosedPipeError` or EPERM, `tailscale 20260821153257` triggers a 5 s-throttled `Rebind()` + `ReSTUN()` (`wgengine/magicsock/magicsock.go:1626-1641`, `magicsock_notplan9.go:17-33`); if rebinding fails while the proxy is down, magicsock falls back to `blockForeverConn` until the next link change (`magicsock.go:3840-3847`, `blockforever_conn.go:17-36`), and returning errors from `ReadFromUDPAddrPort` causes `tailscale-wireguard-go 20260725073821` `RoutineReceiveIncoming` to exit permanently after 10 retries (`device/receive.go:116-132`). mihomo `3f27ef39` cannot open a UDP listener through `Base.ResolveUDP`-backed `dialer-proxy` outbounds at all (`adapter/outbound/tailscale.go:162`, `base.go:178-186`). Concord keeps the `via` UDP pipe open across a dropped session—blocking reads and silently dropping writes as `blockForeverConn` does—and rebuilds `associate_via` inside `via` with tailscale's `util/backoff` curve so recovery proceeds as soon as the proxy returns without waiting for a link change (`crates/proxy/src/tailscale/via.rs` (`pump_packets_with_backoff`)). `a_udp_carrier_rebuilds_its_session_with_backoff_and_keeps_the_pipe_open` holds it. | None (behaviour, no performance effect) |
  | TCP-carried UDP loopback check | language-neutral | mihomo `v1.19.33` stamps a UDP flow carried over a TCP server connection—VMess, VLESS, Trojan, AnyTLS, and Shadowsocks over UoT, sing-mux or mux.cool—with the client's TCP peer address (`listener/trojan/server.go:332`, `:346`, `:352`; `listener/sing/sing.go:106-121`, `:198`, `:206`) and passes it to `CheckPacketConn` (`adapter/outbound/direct.go:39`), which compares that TCP port against the UDP port table of open DIRECT sockets when the source IP is local to the machine (`component/loopback/detector.go:90-111`). TCP and UDP port numbers are independent, so any client on this machine (loopback, unspecified, or a local interface address) whose TCP ephemeral port happens to equal an active DIRECT UDP socket port is rejected as a loopback. Concord marks stream-carried UDP flows at the producer via `InboundInfo::tcp_carried` (`crates/proxy/src/server/packets.rs` (`serve`), `crates/proxy/src/server/vmess.rs`) and checks them against the TCP loopback table (`crates/tunnel/src/udp/session.rs` (`check_loopback`)) while keeping UDP-source port checks for UDP-carried inbounds (including native Shadowsocks UDP, TUIC and Hysteria2). `ss_uot_and_mux_mark_udp_flows_as_tcp_carried`, `tcp_carried_udp_ignores_direct_udp_port_collision` and `tcp_carried_udp_still_rejects_true_tcp_loopback` hold it. | None (behaviour, no performance effect) |
  | .mrs IP-CIDR range normalization | language-neutral | mihomo `v1.19.33` stores each range decoded from a binary `.mrs` IP-CIDR set as read (`component/cidr/ipcidr_set_bin.go:60-76`), without sorting or coalescing. Concord feeds decoded ranges through `IpCidrSet::from_ranges` (`crates/rules/src/cidr_set.rs` (`read_bin`), `crates/common/src/cidr.rs`), which sorts and merges overlapping or adjacent ranges; well-formed `.mrs` files produce the same set, while unsorted or overlapping inputs normalize their range count and re-exported prefixes. `read_bin_sorts_and_merges_unsorted_or_overlapping_ranges` holds it. | None (behaviour, no performance effect) |
@@ -40,7 +40,7 @@ index 0d11f52..be91853 100644
  | Group delay concurrency and per-probe timeout | language-neutral | mihomo `v1.19.33` `GET /group/:name/delay` probes every member concurrently under one request-wide timeout (`hub/route/groups.go:83-86`, `adapter/outboundgroup/groupbase.go:237-263`). sing-box `v1.15.0-alpha.13` caps concurrency at 10 via `batch.WithConcurrencyNum[any](10)` (`experimental/clashapi/api_meta_group.go:78-89`, `protocol/group/urltest.go:415-416`), also under one request-wide timeout so 10 leading dead members starve every queued live member until the deadline. Concord adopts sing-box's per-request cap of 10 (`crates/controller/src/routes.rs` (`GROUP_DELAY_CONCURRENCY`), matching mihomo's health-check `SetLimit(10)` at `adapter/provider/healthcheck.go:131-132` and `group::urltest::ROUND_CONCURRENCY`) while keeping `timeout` per probe (`crates/engine/src/engine/proxies.rs` (`test_delay_expecting`), preferring the longest matching health-check timeout in `crates/group/src/urltest.rs` (`configured_timeout`)): live members queued behind 10 timing-out members are still tested and report delays, at the cost that total request duration can exceed `timeout` (roughly timeouts / 10 × timeout). `group_delay_caps_concurrent_probes` and `group_delay_timeout_applies_per_probe_after_queueing` hold it. | macOS loopback (TLS HTTP proxies, `unified-delay: true`, 25 ms RTT, 2 s timeout): single 500-node group (100 timeouts) peak phys_footprint delta +2.23 MiB at cap 10 vs +38.02 MiB unbounded (24.5 s vs 2.0 s); single 100-node group (20 timeouts) +1.66 vs +7.63 MiB (5.5 s vs 2.0 s); 6 concurrent 50-node groups (10 timeouts/group) +6.05 MiB with 240/240 healthy probes succeeding vs +25.19 MiB and 204/240 unbounded (3.0 s vs 2.0 s). |
  | `simple-obfs` server streaming, `Date`, and long TLS SNI | language-neutral | mihomo `v1.19.33` reads the obfuscated HTTP request with `http.ReadRequest` and `io.ReadAll(req.Body)` (`transport/simple-obfs/http_server.go:42-65`), buffering the full `Content-Length` or decoding `Transfer-Encoding: chunked` before handing off the raw stream, and formats the 101 response `Date` with `time.Now().Format(time.RFC1123)` (`:83`, emitting the host's local timezone abbreviation). Concord matches `http.ReadRequest` request-line and header syntax in `crates/transport/src/go_request.rs` (including multi-colon host parsing under mihomo `go.mod`'s `go 1.20` where Go 1.26+ `urlstrictcolons` defaults to `0`), streams everything past the validated HTTP head directly without allocating for `Content-Length`—preventing unbounded memory growth on a forged large `Content-Length`—and rejects `Transfer-Encoding: chunked` (`crates/transport/src/simple_obfs_server.rs` (`validate_http_head`)), which real `simple-obfs` clients never send (`transport/simple-obfs/http.go:81-82`). Its 101 response `Date` always uses UTC `GMT` (RFC 9110 §5.6.7) so the server does not leak its local timezone (`rfc1123_utc`). For TLS mode, mihomo skips the SNI extension through a fixed 256-byte buffer (`transport/simple-obfs/tls_server.go:54-64`), so an SNI longer than 256 bytes leaves trailing bytes unskipped and misaligns the stream; Concord stream-skips the full 16-bit SNI length (`TlsRead::server()`). `http_server_matches_mihomo_header_validation_and_bounds_head_size`, `http_server_streams_without_buffering_huge_content_length`, `http_server_keeps_one_nginx_version_and_formats_fixed_dates` and `tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length` hold it. | None (behaviour, no performance effect) |
  | Hysteria2 stale session `open_bi` retry | language-neutral | Both Hysteria2 references return any `OpenStream()` error without clearing the cached session or retrying: `mihomo` `v1.19.33` (`adapter/outbound/hysteria2.go:92-98`) delegates to `sing-quic 20260904234848` (`hysteria2/client.go:581-594`), and `sing-box` `v1.15.0-alpha.13` delegates to `sagernet/sing-quic` (`hysteria2/client.go:627-643`). Concord intentionally retries once via the helper `crates/proxy/src/quic.rs` (`open_bi`) shared with Hysteria v1: quinn's `open_bi` waits for stream credit and errors only once the connection has terminated (`vendor/quinn/src/connection.rs:724-748`), so a request parked on or handed a closing cached session fails before any request bytes are written; forgetting only that session by pointer identity and retrying once within the remaining dial deadline recovers transparently with no duplicate application request and no wire change, matching `mihomo` Hysteria v1's permanent-error reconnect (`transport/hysteria/core/client.go:155-185`). If the retry fails or the dial deadline is already spent after the first `open_bi` error, that underlying `open_bi` error is returned; if the caller's deadline expires while waiting for stream credit on a live session, `TimedOut` is returned without forgetting it. Other QUIC outbounds without a retry in their reference do not share this helper (for example, ShadowQUIC follows `mihomo` `transport/shadowquic/client.go:97-138` and does not retry). `connect_retries_once_when_cached_session_closes_before_open_bi`, `connect_retry_does_not_evict_concurrently_replaced_session`, `connect_preserves_error_when_retry_open_bi_also_fails` and `connect_respects_dial_deadline_on_open_bi_retry_and_wait` hold it. | None (behaviour, no performance effect) |
-@@ -676,7 +670,7 @@ each row's value to the code.
+@@ -685,7 +679,7 @@ each row's value to the code.
  | `dns::resolver::DEFAULT_IPV6_WAIT` | 100 ms | B | mihomo waits 100 ms for AAAA (`dns/resolver.go:94`, config default IPv6Timeout 100 at `config/config.go:511`); Concord 100 ms matches. |
  | `dns::resolver::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = 5 s (`component/resolver/resolver.go:38`); Concord 5 s matches. |
  | `dns::system::REFRESH` | 300 s | B | mihomo re-reads system DNS servers after SystemDnsFlushTime = 5 min (`dns/system.go:16`); Concord 300 s matches. |
@@ -49,7 +49,7 @@ index 0d11f52..be91853 100644
  | `engine::dns_server::STREAM_IDLE` | 8 s | B | mihomo's DNS listener is a miekg/dns Server (`dns/server.go:126`) whose TCP idle timeout defaults to tcpIdleTimeout = 8 s (`miekg/dns@v1.1.63/client.go:17`, used at `server.go:572`); Concord 8 s matches. |
  | `engine::engine::SHUTDOWN_GRACE` | 5 s | B | How long shutdown waits for the background tasks it stopped before it logs how many still run and returns: sing-box's `StopTimeout` = 5 s (`824dbcf` `constant/timeout.go:17`), after which it warns about a service still closing (`adapter/lifecycle.go:104`, `common/taskmonitor/monitor.go:25`); its process gives up at `FatalStopTimeout` = 10 s (`cmd/sing-box/cmd_run.go:226`). Concord stops waiting at the first bound because the engine is restarted in place. What a stop leaves running is within it (C): a QUIC connection drains for 3 PTO after its close (RFC 9000 §10.2), PTO = smoothed RTT + 4 × RTT variance + 25 ms max ack delay (RFC 9002 §6.2.1), about 1 s at the 100 ms initial RTT `quic::transport_config` sets and under 5 s while RTT plus four variances stays below 1.6 s; gotatun 0.10.2's `Device::stop` aborts and joins its tasks (`device/mod.rs:279`). |
  | `engine::engine::proxies::DEFAULT_DELAY_TIMEOUT` | 5 s | B | Delay test timeout when none is given: mihomo's health check defaults timeout to 5000 ms (`adapter/provider/healthcheck.go:200-201`); Concord 5 s matches. |
-@@ -913,6 +907,7 @@ each row's value to the code.
+@@ -936,6 +930,7 @@ each row's value to the code.
  | `proxy::anytls::session::CHUNK_QUEUE` | 1 | B | sing-anytls holds one pending read buffer per stream and blocks the session reader until the stream takes it (`stream.go:24`, `:59-83`); mihomo uses an unbuffered pipe (`transport/anytls/pipe/io_pipe.go:209-210`). Same depth, same blocking. |
  | `proxy::anytls::session::OUT_QUEUE` | 1 | B | sing-anytls writes a frame synchronously under the session's one-slot write lock (`session.go:78`, `:446`, `:477`), as mihomo writes under connLock (`transport/anytls/session/session.go:445-447`): a writer waits for the frame before it. One queued frame, with the writer waiting for a slot, is the same back-pressure. |
  | `proxy::anytls::session::SYNACK_DEADLINE` | 3 s | B | SYNACK wait 3 s for peer version >= 2: mihomo `transport/anytls/session/session.go:148` (`util.NewDeadlineWatcher(time.Second*3, ...)`), same value and condition. |
@@ -58,7 +58,7 @@ index 0d11f52..be91853 100644
  | `proxy::dgram::stream::MAX_QUEUED` | 65536 | C | sing writes each frame synchronously (`common/uot/conn.go::WritePacket`), a backlog of one frame; one frame is at most its 2-byte length, 65535 bytes (`common/uot/conn.go:138`), so a send waits once a frame's worth is queued. |
  | `proxy::dgram::stream::MAX_READ_BUFFER` | 131072 | C | A frame carries a 2-byte length (sing `common/uot/conn.go:138`), so it is at most 65535 bytes plus its header; the read buffer doubles from INITIAL_READ_BUFFER until one fits, and the first power of two above that is 2 x 65536. |
 diff --git a/Cargo.toml b/Cargo.toml
-index 627fb60..cbb1e1d 100644
+index 5185090..ceb79bb 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -32,7 +32,7 @@ members = [
@@ -70,7 +70,7 @@ index 627fb60..cbb1e1d 100644
  
  [workspace.package]
  version = "0.1.0"
-@@ -311,6 +311,7 @@ tun-rs = { path = "vendor/tun-rs" }
+@@ -313,6 +313,7 @@ tun-rs = { path = "vendor/tun-rs" }
  quinn = { path = "vendor/quinn" }
  quinn-proto = { path = "vendor/quinn-proto" }
  shadowsocks = { path = "vendor/shadowsocks" }
@@ -280,29 +280,34 @@ index 6c08408..0e350e5 100644
      fn help_wins_and_unknown_or_dangling_arguments_are_refused() {
          assert_eq!(parse_args(&["-c", "a.yaml", "-h"]), Ok(Command::Help));
 diff --git a/bins/desktop/tests/controller.rs b/bins/desktop/tests/controller.rs
-index c7166a3..e3ac64e 100644
+index 7b1394b..ca32c23 100644
 --- a/bins/desktop/tests/controller.rs
 +++ b/bins/desktop/tests/controller.rs
-@@ -191,10 +191,17 @@ fn compare(path: &str, theirs: &Value, ours: &Value, out: &mut Vec<String>) {
+@@ -191,19 +191,21 @@ fn compare(path: &str, theirs: &Value, ours: &Value, out: &mut Vec<String>) {
  
  /// Differences `docs/compatibility.md` lists. A list mihomo leaves `null` where
  /// Concord writes `[]` is not compared.
--const ACCEPTED: [&str; 7] = [
+-const ACCEPTED: [&str; 12] = [
 +const ACCEPTED: &[&str] = &[
-     "/rules/rules/0/extra: only mihomo",
+     "/configs/etag-support: only mihomo",
+     "/configs/geodata-loader: only mihomo",
+     "/configs/geodata-mode: only mihomo",
+     "/configs/geosite-matcher: only mihomo",
+     "/configs/geox-url/geo-ip: only mihomo",
++    "/rules/rules/0/extra: only mihomo",
 +    "/version/implementation: only Concord",
      "/configs/lan-allowed-ips: mihomo array Concord null",
      "/configs/lan-disallowed-ips: mihomo array Concord null",
-+    "/configs/etag-support: only mihomo",
-+    "/configs/geodata-loader: only mihomo",
-+    "/configs/geodata-mode: only mihomo",
-+    "/configs/geosite-matcher: only mihomo",
-+    "/configs/geox-url/geo-ip: only mihomo",
 +    "/configs/tun/stack: only mihomo",
      "/configs/tun/inet4-address: only mihomo",
      "/configs/tun/inet6-address: only mihomo",
+     "/configs/tun/processors-per-channel: only mihomo",
      "/configs/tun/recvmsgx: only mihomo",
-@@ -234,6 +241,9 @@ fn the_controller_answers_in_mihomos_shapes() {
+-    "/configs/tun/stack: only mihomo",
+ ];
+ 
+ #[test]
+@@ -239,6 +241,9 @@ fn the_controller_answers_in_mihomos_shapes() {
      ] {
          let (their_status, theirs) = get(their_port, path);
          let (our_status, ours) = get(our_port, path);
@@ -4068,7 +4073,7 @@ index b2873cc..663c1a5 100644
      fn a_missing_file_reads_like_the_other_core() {
          let failure = read_file("/definitely/not/here").unwrap_err();
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..29266f8 100644
+index 2c42582..c7d0fc9 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
 @@ -1,5 +1,5 @@
@@ -4395,7 +4400,7 @@ index 5e69820..29266f8 100644
          answered: &CancellationToken,
          loading: &AtomicUsize,
          stop: &CancellationToken,
-@@ -500,15 +572,14 @@ impl RuleProviders {
+@@ -505,15 +577,14 @@ impl RuleProviders {
          }
      }
  
@@ -4471,21 +4476,21 @@ index 9777b82..5bca3ad 100644
  pub struct MemoryStats {
      pub rss: u64,
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 46f17f0..79419b2 100644
+index b576576..75dbc48 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
 @@ -16,6 +16,7 @@ use concord_engine::{
  };
  use concord_platform::{NativePlatform, Platform};
- use concord_test_support::{eventually, port_to_bind_later, tcp_echo, udp_echo};
+ use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
 +use futures_util::FutureExt;
  use tokio::io::{AsyncReadExt, AsyncWriteExt};
  use tokio::net::{TcpListener, TcpStream, UdpSocket};
  use tokio::time::timeout;
-@@ -60,6 +61,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
- #[derive(Default)]
+@@ -61,6 +62,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
  struct Events {
      seen: Mutex<Vec<CoreEvent>>,
+     changed: tokio::sync::Notify,
 +    pause_route: Mutex<Option<RoutePause>>,
 +}
 +
@@ -4495,7 +4500,7 @@ index 46f17f0..79419b2 100644
  }
  
  impl EventSink for Events {
-@@ -68,6 +75,13 @@ impl EventSink for Events {
+@@ -69,6 +76,13 @@ impl EventSink for Events {
      }
  
      fn publish(&self, event: CoreEvent) {
@@ -4507,9 +4512,9 @@ index 46f17f0..79419b2 100644
 +            }
 +        }
          lock(&self.seen).push(event);
+         self.changed.notify_waiters();
      }
- }
-@@ -973,7 +987,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -999,7 +1013,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
      let rig = Rig::new();
      let config = format!(
          "hosts:\n  a.test: 1.2.3.4\n\
@@ -4518,7 +4523,7 @@ index 46f17f0..79419b2 100644
           rules:\n  - MATCH,DIRECT\n"
      );
      rig.apply(&config).await.unwrap();
-@@ -991,6 +1005,29 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -1017,6 +1031,29 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
          .unwrap();
      assert_eq!(last_a_record(&buf[..len]), [1, 2, 3, 4]);
  
@@ -4548,7 +4553,7 @@ index 46f17f0..79419b2 100644
      let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
          .await
          .unwrap();
-@@ -1022,6 +1059,24 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+@@ -1048,6 +1085,24 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
          .expect("no answer after a reapply")
          .unwrap();
      assert_eq!(last_a_record(&buf[..len]), [5, 6, 7, 8]);
@@ -4573,7 +4578,7 @@ index 46f17f0..79419b2 100644
      rig.engine.shutdown().await;
  }
  
-@@ -2087,6 +2142,61 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
+@@ -2108,6 +2163,61 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
      rig.engine.shutdown().await;
  }
  
@@ -4635,7 +4640,7 @@ index 46f17f0..79419b2 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      let rig = Rig::new();
-@@ -2118,3 +2228,63 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
+@@ -2139,3 +2249,63 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
      );
      rig.engine.shutdown().await;
  }
@@ -4700,7 +4705,7 @@ index 46f17f0..79419b2 100644
 +    }
 +}
 diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
-index b497d95..5555b14 100644
+index 004efb3..76923bf 100644
 --- a/crates/engine/tests/e2e/inbounds.rs
 +++ b/crates/engine/tests/e2e/inbounds.rs
 @@ -6,6 +6,34 @@ async fn closed(port: u16) -> bool {
@@ -4738,7 +4743,7 @@ index b497d95..5555b14 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn profile_listeners_and_tunnels_open_and_close_with_the_listeners() {
      let echo = tcp_echo().await;
-@@ -1076,3 +1104,45 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
+@@ -1102,3 +1130,45 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
      stun_task.abort();
      rig.engine.shutdown().await;
  }
@@ -4785,7 +4790,7 @@ index b497d95..5555b14 100644
 +    rig.engine.shutdown().await;
 +}
 diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
-index 5f69899..81ad274 100644
+index cf16039..ea9eac4 100644
 --- a/crates/engine/tests/server_interop.rs
 +++ b/crates/engine/tests/server_interop.rs
 @@ -23,7 +23,7 @@ use concord_test_support::tap::{Recorded, Seen, carries, tap};
@@ -4797,7 +4802,7 @@ index 5f69899..81ad274 100644
  use tokio::time::timeout;
  
  const PATIENCE: Duration = Duration::from_secs(10);
-@@ -581,7 +581,7 @@ impl Mihomo {
+@@ -605,7 +605,7 @@ impl Mihomo {
      }
  }
  
@@ -4806,7 +4811,7 @@ index 5f69899..81ad274 100644
      let mut config = format!(
          "log-level: {}\nipv6: false\nproxies:\n",
          std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned())
-@@ -601,6 +601,11 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
+@@ -625,6 +625,11 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
              case.name, case.name
          );
      }
@@ -4818,7 +4823,7 @@ index 5f69899..81ad274 100644
      config.push_str("rules:\n  - MATCH,DIRECT\n");
      std::fs::write(dir.join("config.yaml"), config).unwrap();
      let log = dir.join("mihomo.log");
-@@ -615,10 +620,10 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
+@@ -639,10 +644,10 @@ fn start_mihomo(binary: &str, dir: &Path, cases: &[Case], ports: &[(u16, u16)])
          .stderr(Stdio::from(out))
          .spawn()
          .unwrap();
@@ -4831,7 +4836,7 @@ index 5f69899..81ad274 100644
  async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
      for port in ports {
          let mut listening = false;
-@@ -643,6 +648,34 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
+@@ -667,6 +672,34 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
      }
  }
  
@@ -4866,7 +4871,7 @@ index 5f69899..81ad274 100644
  /// What the engine logs at warning level and above: a listener that cannot be built or
  /// bound is logged only, as mihomo logs it, and the cases would then fail with no reason.
  #[derive(Clone, Default)]
-@@ -701,7 +734,7 @@ async fn start_concord(
+@@ -725,7 +758,7 @@ async fn start_concord(
      }
      config.push_str("rules:\n  - MATCH,DIRECT\n");
      std::fs::write(home.join("config.yaml"), config).unwrap();
@@ -4875,7 +4880,7 @@ index 5f69899..81ad274 100644
          sink: Arc::new(Quiet),
          android: false,
          platform: Arc::new(NativePlatform::new()),
-@@ -892,7 +925,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
+@@ -916,7 +949,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
          Ipv4Addr::LOCALHOST,
          u16::from_be_bytes([reply[8], reply[9]]),
      ));
@@ -4886,7 +4891,7 @@ index 5f69899..81ad274 100644
      Ok(Association {
          _control: control,
          socket,
-@@ -933,6 +968,81 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
+@@ -957,6 +992,81 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
      Err(std::io::Error::other("no UDP echo"))
  }
  
@@ -4968,7 +4973,7 @@ index 5f69899..81ad274 100644
  /// Two associations at once, which mihomo carries over one connection to the server when
  /// the transport multiplexes, each to `targets` in turn: every reply must come back to the
  /// association that sent its datagram.
-@@ -950,21 +1060,20 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -974,21 +1084,20 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
                  .await?;
          }
          for (index, association) in pair.iter().enumerate() {
@@ -4999,7 +5004,7 @@ index 5f69899..81ad274 100644
                  answered[index] = true;
              }
          }
-@@ -977,6 +1086,73 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -1001,6 +1110,73 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
      )))
  }
  
@@ -5073,7 +5078,7 @@ index 5f69899..81ad274 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
  #[ignore = "needs CONCORD_MIHOMO"]
  async fn mihomo_clients_reach_every_concord_server() {
-@@ -1015,8 +1191,13 @@ async fn mihomo_clients_reach_every_concord_server() {
+@@ -1039,8 +1215,13 @@ async fn mihomo_clients_reach_every_concord_server() {
              dials.push((*server, *client));
          }
      }
@@ -5090,10 +5095,10 @@ index 5f69899..81ad274 100644
  
      let tcp = tcp_echo().await;
 diff --git a/crates/engine/tests/state_changes.rs b/crates/engine/tests/state_changes.rs
-index 24eb89c..9bbcd2a 100644
+index 37f131b..6fbb055 100644
 --- a/crates/engine/tests/state_changes.rs
 +++ b/crates/engine/tests/state_changes.rs
-@@ -326,7 +326,7 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
+@@ -352,7 +352,7 @@ async fn every_setting_the_general_view_reports_is_part_of_a_change() {
      rig.taken();
      let mut request = mode("rule");
      request.tun = Some(TunPatch {
@@ -5147,7 +5152,7 @@ index a5ca840..e9b29e1 100644
      /// `provider::run`.
      pub fn start_background(
 diff --git a/crates/group/src/provider/mod.rs b/crates/group/src/provider/mod.rs
-index d6572c5..cccbbbc 100644
+index 3a899d1..2d75b40 100644
 --- a/crates/group/src/provider/mod.rs
 +++ b/crates/group/src/provider/mod.rs
 @@ -1,8 +1,8 @@
@@ -5483,7 +5488,7 @@ index d6572c5..cccbbbc 100644
  /// Loads the provider, then keeps it fresh on its interval. The loader
  /// slot is held for the load only. Every step of the first load waits for
  /// `answered`, so a host hears of the provider only once the apply that made it
-@@ -713,7 +728,7 @@ pub(crate) async fn run(
+@@ -716,7 +731,7 @@ pub(crate) async fn run(
              let Some(strong) = provider.upgrade() else {
                  return Attempt::Gone;
              };
@@ -5568,10 +5573,10 @@ index 3271eb4..ab3d265 100644
              missing_reported: AtomicBool::new(false),
          })
 diff --git a/crates/group/src/tests/mod.rs b/crates/group/src/tests/mod.rs
-index 4644074..b80b39d 100644
+index 5f7e056..9208df2 100644
 --- a/crates/group/src/tests/mod.rs
 +++ b/crates/group/src/tests/mod.rs
-@@ -418,6 +418,7 @@ impl Rig {
+@@ -430,6 +430,7 @@ impl Rig {
                  events: env_events.clone(),
                  sock_opts: SockOpts::default(),
                  tcp_concurrent: false,
@@ -7158,10 +7163,10 @@ index 2046e3c..079ef7d 100644
              dst,
              dscp: 0,
 diff --git a/crates/proxy/src/server/quic.rs b/crates/proxy/src/server/quic.rs
-index 8515b6a..565118f 100644
+index 685902d..b292423 100644
 --- a/crates/proxy/src/server/quic.rs
 +++ b/crates/proxy/src/server/quic.rs
-@@ -123,6 +123,7 @@ async fn serve<S: QuicServer>(
+@@ -124,6 +124,7 @@ async fn serve<S: QuicServer>(
                  let src = incoming.remote_address();
                  let local = incoming.local_ip().unwrap_or(bound.ip());
                  let peer = Peer {
@@ -7455,7 +7460,7 @@ index f6760fa..cc7d06a 100644
 +    }
  }
 diff --git a/crates/proxy/src/tailscale/launch.rs b/crates/proxy/src/tailscale/launch.rs
-index 79d6577..ef64ace 100644
+index 2d9b359..4bebac6 100644
 --- a/crates/proxy/src/tailscale/launch.rs
 +++ b/crates/proxy/src/tailscale/launch.rs
 @@ -164,7 +164,7 @@ impl<N: NodeOps> Launch<N> {
@@ -7561,10 +7566,10 @@ index 79d6577..ef64ace 100644
              &launch.stop,
          );
 diff --git a/crates/proxy/src/tailscale/tunnel.rs b/crates/proxy/src/tailscale/tunnel.rs
-index e35ecc8..4eaffe1 100644
+index 13540af..655fe7e 100644
 --- a/crates/proxy/src/tailscale/tunnel.rs
 +++ b/crates/proxy/src/tailscale/tunnel.rs
-@@ -33,11 +33,20 @@ const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
+@@ -32,11 +32,20 @@ const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
  pub(super) enum Phase {
      #[default]
      Starting,
@@ -7587,7 +7592,7 @@ index e35ecc8..4eaffe1 100644
  /// Where the node's answer to one DNS query goes.
  type DnsAnswer = oneshot::Sender<io::Result<Vec<u8>>>;
  
-@@ -139,7 +148,12 @@ impl Host for Bridge {
+@@ -138,7 +147,12 @@ impl Host for Bridge {
                          url: url.to_string(),
                      });
                  }
@@ -7601,7 +7606,7 @@ index e35ecc8..4eaffe1 100644
              }
              Event::State(state) => {
                  tracing::info!("[Tailscale]({}) state: {state}", self.name);
-@@ -147,7 +161,9 @@ impl Host for Bridge {
+@@ -146,7 +160,9 @@ impl Host for Bridge {
              Event::Addrs(json) => {
                  let addrs = parse_addrs(json);
                  *lock(&self.complaint) = None;
@@ -7612,7 +7617,7 @@ index e35ecc8..4eaffe1 100644
              }
              Event::Log(line) => tracing::info!("[Tailscale]({}) {line}", self.name),
              Event::Debug(line) => tracing::debug!("[Tailscale]({}) {line}", self.name),
-@@ -208,6 +224,7 @@ pub(super) struct Tunnel<N: NodeOps = Node> {
+@@ -207,6 +223,7 @@ pub(super) struct Tunnel<N: NodeOps = Node> {
      node: Arc<NodeSlot<N>>,
      bridge: Arc<Bridge>,
      addrs: Vec<IpAddr>,
@@ -7620,7 +7625,7 @@ index e35ecc8..4eaffe1 100644
      stop: CancellationToken,
      driver: StackDriver,
  }
-@@ -227,6 +244,7 @@ impl<N: NodeOps> Tunnel<N> {
+@@ -226,6 +243,7 @@ impl<N: NodeOps> Tunnel<N> {
          bridge: Arc<Bridge>,
          node: Arc<NodeSlot<N>>,
          addrs: Vec<IpAddr>,
@@ -7647,7 +7652,7 @@ index e35ecc8..4eaffe1 100644
      pub(super) fn addrs(&self) -> &[IpAddr] {
          &self.addrs
      }
-@@ -407,7 +430,7 @@ mod tests {
+@@ -406,7 +429,7 @@ mod tests {
          );
          assert_eq!(
              *phase.borrow(),
@@ -9503,7 +9508,7 @@ index 2c35aaa..f28ef1b 100644
          conn: 0,
          dst: target(),
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 76e3588..2ffc481 100644
+index b461f6b..402d240 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -10,7 +10,7 @@ deliberate differences, what is left out, and what is supported only in part.
@@ -9813,7 +9818,7 @@ index 5a7dfc7..998304c 100644
      }
  }
 diff --git a/vendor/PATCHES.md b/vendor/PATCHES.md
-index bb1e9a4..d131673 100644
+index 9873ce9..1851abd 100644
 --- a/vendor/PATCHES.md
 +++ b/vendor/PATCHES.md
 @@ -448,9 +448,9 @@ The package archive checksum is `b52fd3255258d26fac7264ab5a76b53c13367136dc011d3
