@@ -166,12 +166,12 @@ function bindPopstate() {
             if (!a || (activeRoot.contains && activeRoot.contains(a))) return;
             const href = a.getAttribute('href') || '';
             const m = href.match(/\/admin\/services\/nikkic(?:\/(config|profile|mixin|proxy|editor|log))?\/?(?:[?#].*)?$/);
-            if (!m) return;
+            if (!m || !m[1] || m[1] === activeTabId) return;
             ev.preventDefault();
             if (a.blur) a.blur();
             const openMenu = a.closest && a.closest('.dropdown.open');
             if (openMenu && openMenu.classList) openMenu.classList.remove('open');
-            navigateTo(m[1] || 'config', true);
+            navigateTo(m[1], true);
         });
     }
 }

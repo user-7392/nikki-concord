@@ -430,6 +430,39 @@ assert.ok(bodyClasses.has('nk-hide-cbi-actions'), 'modern mode must hide classic
 assert.ok(appendedHead.some((el) => el.id === 'nk-boot-hide'), 'modern mode must inject #nk-boot-hide early');
 assert.ok(appendedHead.some((el) => el.id === 'nk-modern-css'), 'modern mode must preload nikkic.css early');
 
+const navListeners = {};
+const navModules = [];
+const navMod = new Function('baseclass', 'poll', 'uci', 'luciUi', 'nikkic', 'localStorage', 'window', 'document', 'L', 'E', '_', uiSrc)(
+    { extend: (x) => x }, {}, {}, {}, {}, mockStorage, { addEventListener() {} },
+    {
+        body: { classList: { contains: () => false } },
+        addEventListener: (type, listener) => { navListeners[type] = listener; },
+    },
+    { require: (view) => { navModules.push(view); return Promise.resolve({ render() {} }); } },
+    () => ({ style: {}, addEventListener() {}, appendChild() {}, querySelectorAll: () => [] }),
+    (s) => s
+);
+function clickLuCILink(href) {
+    const link = { getAttribute: () => href };
+    const event = {
+        target: { closest: () => link },
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+    };
+    navListeners.click(event);
+    return event.defaultPrevented;
+}
+const serviceHref = '/cgi-bin/luci/admin/services/nikkic';
+navMod.createShell({ activeTab: 'config' }).root.parentNode = {};
+assert.equal(clickLuCILink(serviceHref), false, 'Services menu must let the browser reload the current page');
+assert.equal(clickLuCILink(serviceHref + '/config'), false, 'resolved Services link must reload the current page too');
+navMod.createShell({ activeTab: 'profile' }).root.parentNode = {};
+assert.equal(clickLuCILink(serviceHref), false, 'Services menu must navigate to the default page from another tab');
+assert.equal(clickLuCILink(serviceHref + '/mixin'), true, 'different explicit subpages still switch in place');
+assert.deepEqual(navModules, ['view.nikkic.mixin']);
+console.log('PASS Services menu navigation and modern subpage switching');
+
 uiMod.setClassicMode(true);
 assert.equal(uiMod.isClassicMode(), true, 'switching back to classic restores classic mode');
 assert.equal(reloaded, 2);
