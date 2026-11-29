@@ -2975,7 +2975,7 @@ index 0073e0b..2ef8d05 100644
 +    rig.engine.shutdown().await;
 +}
 diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
-index 610df48..0a331d9 100644
+index 610df48..c0bba69 100644
 --- a/crates/engine/tests/server_interop.rs
 +++ b/crates/engine/tests/server_interop.rs
 @@ -23,7 +23,7 @@ use concord_test_support::tap::{Recorded, Seen, carries, tap};
@@ -3081,7 +3081,120 @@ index 610df48..0a331d9 100644
      Ok(Association {
          _control: control,
          socket,
-@@ -783,6 +823,68 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -739,6 +779,81 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
+     Err(std::io::Error::other("no UDP echo"))
+ }
+ 
++fn check_udp_pair_reply(
++    packet: &[u8],
++    source: SocketAddr,
++    relay: SocketAddr,
++    expected: usize,
++    sent_round: u8,
++    targets: [SocketAddr; 2],
++) -> std::io::Result<()> {
++    if source != relay {
++        return Err(std::io::Error::other(format!(
++            "UDP reply from {source}, expected relay {relay}"
++        )));
++    }
++    let Ok(frame) = <&[u8; 12]>::try_from(packet) else {
++        return Err(std::io::Error::other(format!(
++            "unexpected IPv4 SOCKS UDP reply length {}",
++            packet.len()
++        )));
++    };
++    if frame[..4] != [0, 0, 0, 1] {
++        return Err(std::io::Error::other(
++            "unexpected IPv4 SOCKS UDP reply header",
++        ));
++    }
++    let (mark, round) = (frame[10], frame[11]);
++    let association = match mark {
++        b'a' => 0,
++        b'b' => 1,
++        _ => {
++            return Err(std::io::Error::other(format!(
++                "unknown UDP reply marker 0x{mark:02x}"
++            )));
++        }
++    };
++    if round > sent_round {
++        return Err(std::io::Error::other(format!(
++            "UDP reply round {round} has not been sent"
++        )));
++    }
++    let target = targets[(association + usize::from(round)) % 2];
++    if frame[..10] != socks_packet(target, &[]) {
++        return Err(std::io::Error::other(format!(
++            "UDP reply header does not name the target for round {round}"
++        )));
++    }
++    if association != expected {
++        return Err(std::io::Error::other(format!(
++            "association {expected} got the reply of association {association}"
++        )));
++    }
++    Ok(())
++}
++
++#[test]
++fn an_unknown_udp_marker_is_not_another_association() {
++    let relay = "127.0.0.1:1080".parse().unwrap();
++    let targets = [
++        "127.0.0.1:8000".parse().unwrap(),
++        "127.0.0.1:8001".parse().unwrap(),
++    ];
++    let unknown = socks_packet(targets[1], &[0x0e, 0]);
++    let valid = socks_packet(targets[1], &[b'b', 0]);
++    let wrong = socks_packet(targets[0], &[b'a', 0]);
++    let check = |packet: &[u8]| check_udp_pair_reply(packet, relay, relay, 1, 0, targets);
++    assert_eq!(
++        check(&unknown).unwrap_err().to_string(),
++        "unknown UDP reply marker 0x0e"
++    );
++    assert!(check(&valid).is_ok());
++    assert_eq!(
++        check(&wrong).unwrap_err().to_string(),
++        "association 1 got the reply of association 0"
++    );
++}
++
+ /// Two associations at once, which mihomo carries over one connection to the server when
+ /// the transport multiplexes, each to `targets` in turn: every reply must come back to the
+ /// association that sent its datagram.
+@@ -756,21 +871,20 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+                 .await?;
+         }
+         for (index, association) in pair.iter().enumerate() {
+-            while let Ok(Ok((len, _))) = timeout(
++            while let Ok(Ok((len, source))) = timeout(
+                 Duration::from_millis(500),
+                 association.socket.recv_from(&mut buf),
+             )
+             .await
+             {
+-                let Some(&[mark, _]) = buf.get(..len).and_then(|got| got.last_chunk::<2>()) else {
+-                    continue;
+-                };
+-                if mark != b'a' + index as u8 {
+-                    return Err(std::io::Error::other(format!(
+-                        "association {index} got the reply of association {}",
+-                        mark.wrapping_sub(b'a')
+-                    )));
+-                }
++                check_udp_pair_reply(
++                    &buf[..len],
++                    source,
++                    association.relay,
++                    index,
++                    round,
++                    targets,
++                )?;
+                 answered[index] = true;
+             }
+         }
+@@ -783,6 +897,68 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
      )))
  }
  
@@ -3150,7 +3263,7 @@ index 610df48..0a331d9 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
  #[ignore = "needs CONCORD_MIHOMO"]
  async fn mihomo_clients_reach_every_concord_server() {
-@@ -821,7 +923,7 @@ async fn mihomo_clients_reach_every_concord_server() {
+@@ -821,7 +997,7 @@ async fn mihomo_clients_reach_every_concord_server() {
          }
      }
      let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &dials);
