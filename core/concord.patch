@@ -1691,8 +1691,158 @@ index ba4f901..e4edd06 100644
              ipv6,
          })
      };
+diff --git a/crates/engine/src/dns_server.rs b/crates/engine/src/dns_server.rs
+index 53c2c58..66794aa 100644
+--- a/crates/engine/src/dns_server.rs
++++ b/crates/engine/src/dns_server.rs
+@@ -9,17 +9,19 @@ use concord_dns::{Admission, Resolver, admit};
+ use socket2::{Domain, Protocol, Socket, Type};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::{TcpListener, TcpStream, UdpSocket};
+-use tokio_util::sync::CancellationToken;
++use tokio_util::{sync::CancellationToken, task::TaskTracker};
+ 
+ const STREAM_IDLE: Duration = Duration::from_secs(8);
+-const MAX_DATAGRAM: usize = 512;
++// The length of a UDP datagram is bounded by its 16-bit length field.
++const MAX_DATAGRAM: usize = u16::MAX as usize;
+ 
+ /// `dns.listen`: the same answers the TUN hijack gives, for clients that ask directly.
+ pub(crate) struct DnsServer {
+-    address: String,
++    address: SocketAddr,
+     mark: u32,
+     resolver: Arc<ArcSwap<Resolver>>,
+     stop: CancellationToken,
++    running: TaskTracker,
+ }
+ 
+ impl Drop for DnsServer {
+@@ -28,7 +30,7 @@ impl Drop for DnsServer {
+     }
+ }
+ 
+-fn listen_address(address: &str) -> io::Result<SocketAddr> {
++pub(crate) fn listen_address(address: &str) -> io::Result<SocketAddr> {
+     let full = match address.strip_prefix(':') {
+         Some(port) => format!("[::]:{port}"),
+         None => address.to_string(),
+@@ -60,38 +62,51 @@ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io
+ 
+ impl DnsServer {
+     pub fn start(
+-        address: &str,
++        address: SocketAddr,
+         mark: u32,
+         resolver: Arc<Resolver>,
+         tasks: &Tasks,
+     ) -> io::Result<Self> {
+-        let addr = listen_address(address)?;
+         let _runtime = tasks.enter();
+         let udp =
+-            UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?.into())?;
+-        let stream = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
++            UdpSocket::from_std(bound_socket(address, Type::DGRAM, Protocol::UDP, mark)?.into())?;
++        let stream = bound_socket(address, Type::STREAM, Protocol::TCP, mark)?;
+         stream.listen(128)?;
+         let tcp = TcpListener::from_std(stream.into())?;
+ 
+         let resolver = Arc::new(ArcSwap::new(resolver));
+         let stop = CancellationToken::new();
+         let tasks = tasks.with_stop(stop.clone());
+-        tasks.spawn(serve_udp(Arc::new(udp), resolver.clone(), tasks.clone()));
+-        tasks.spawn(serve_tcp(tcp, resolver.clone(), tasks.clone()));
++        let running = TaskTracker::new();
++        tasks.spawn(running.track_future(serve_udp(
++            Arc::new(udp),
++            resolver.clone(),
++            tasks.clone(),
++            running.clone(),
++        )));
++        tasks.spawn(running.track_future(serve_tcp(
++            tcp,
++            resolver.clone(),
++            tasks.clone(),
++            running.clone(),
++        )));
+         Ok(DnsServer {
+-            address: address.to_string(),
++            address,
+             mark,
+             resolver,
+             stop,
++            running,
+         })
+     }
+ 
+-    pub fn address(&self) -> &str {
+-        &self.address
++    pub fn matches(&self, address: SocketAddr, mark: u32) -> bool {
++        !self.stop.is_cancelled() && self.address == address && self.mark == mark
+     }
+ 
+-    pub fn mark(&self) -> u32 {
+-        self.mark
++    pub async fn stop(&self) {
++        self.stop.cancel();
++        self.running.close();
++        self.running.wait().await;
+     }
+ 
+     pub fn set_resolver(&self, resolver: Arc<Resolver>) {
+@@ -100,7 +115,12 @@ impl DnsServer {
+ }
+ 
+ /// Runs on `tasks`, whose stop is the server's, as are the answers it starts.
+-async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tasks: Tasks) {
++async fn serve_udp(
++    socket: Arc<UdpSocket>,
++    resolver: Arc<ArcSwap<Resolver>>,
++    tasks: Tasks,
++    running: TaskTracker,
++) {
+     let mut buf = vec![0u8; MAX_DATAGRAM];
+     loop {
+         let received = socket.recv_from(&mut buf).await;
+@@ -112,7 +132,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
+         };
+         let resolver = resolver.load_full();
+         let socket = socket.clone();
+-        tasks.spawn(async move {
++        tasks.spawn(running.track_future(async move {
+             let answer = match admit(&query) {
+                 Admission::Ignore => return,
+                 Admission::Reply(reply) => Some(reply),
+@@ -121,18 +141,23 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
+             if let Some(answer) = answer {
+                 let _ = socket.send_to(&answer, peer).await;
+             }
+-        });
++        }));
+     }
+ }
+ 
+-async fn serve_tcp(listener: TcpListener, resolver: Arc<ArcSwap<Resolver>>, tasks: Tasks) {
++async fn serve_tcp(
++    listener: TcpListener,
++    resolver: Arc<ArcSwap<Resolver>>,
++    tasks: Tasks,
++    running: TaskTracker,
++) {
+     loop {
+         match listener.accept().await {
+             Ok((stream, _)) => {
+                 let resolver = resolver.clone();
+-                tasks.spawn(async move {
++                tasks.spawn(running.track_future(async move {
+                     let _ = serve_stream(stream, &resolver).await;
+-                });
++                }));
+             }
+             Err(err) => {
+                 tracing::debug!("[DNS] accept: {err}");
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 63fc7f0..1549fdf 100644
+index 63fc7f0..4f093e5 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -22,7 +22,7 @@ use concord_platform::{HomeDir, Platform, mmap};
@@ -1956,6 +2106,15 @@ index 63fc7f0..1549fdf 100644
              }
          };
          self.own.spawn_to_end(update);
+@@ -688,7 +549,7 @@ impl Engine {
+             let mut slot = self.tun.lock().await;
+             self.close_tun(&mut slot).await;
+         }
+-        *self.dns_server.lock().await = None;
++        self.stop_dns_server().await;
+         self.shared.geo.close();
+         self.shared.rule_providers.store(None);
+         if let Some(applied) = state.take() {
 @@ -709,7 +570,11 @@ impl Engine {
              );
          }
@@ -2034,6 +2193,79 @@ index 8bd3a00..f3e620a 100644
              outcome.map_err(|err| update_failure(name, err))?;
              self.refresh_route();
              return Ok(());
+diff --git a/crates/engine/src/engine/reconcile.rs b/crates/engine/src/engine/reconcile.rs
+index c1fb42a..82d8eda 100644
+--- a/crates/engine/src/engine/reconcile.rs
++++ b/crates/engine/src/engine/reconcile.rs
+@@ -6,7 +6,7 @@ use concord_inbound::ListenSpec;
+ 
+ use super::Engine;
+ use crate::apply::{Applied, listen_spec};
+-use crate::dns_server::DnsServer;
++use crate::dns_server::{DnsServer, listen_address};
+ use crate::faults::{Service, ServiceFault};
+ 
+ impl Engine {
+@@ -17,24 +17,24 @@ impl Engine {
+             .runtime()
+             .filter(|_| self.running.load(Ordering::SeqCst))
+             .map(|runtime| runtime.dns.clone());
+-        let Some(resolver) = resolver else {
+-            *server = None;
+-            self.faults.set_dns(None);
+-            return;
+-        };
+-        let (address, mark) = (applied.dns_listen.as_str(), applied.dns_listen_mark);
++        let address = applied.dns_listen.as_str();
++        let mark = applied.dns_listen_mark;
++        let bind = (!address.is_empty()).then(|| listen_address(address));
+         if let Some(running) = server.as_ref() {
+-            if running.address() == address && running.mark() == mark {
+-                running.set_resolver(resolver);
++            if let (Some(Ok(bind)), Some(resolver)) = (&bind, &resolver)
++                && running.matches(*bind, mark)
++            {
++                running.set_resolver(resolver.clone());
+                 return;
+             }
++            running.stop().await;
+             *server = None;
+         }
+         self.faults.set_dns(None);
+-        if address.is_empty() {
++        let (Some(bind), Some(resolver)) = (bind, resolver) else {
+             return;
+-        }
+-        match DnsServer::start(address, mark, resolver, &self.own) {
++        };
++        match bind.and_then(|bind| DnsServer::start(bind, mark, resolver, &self.own)) {
+             Ok(started) => {
+                 tracing::info!("DNS server listening at: {address}");
+                 *server = Some(started);
+@@ -99,13 +99,21 @@ impl Engine {
+         self.route.reset(self.is_running());
+     }
+ 
++    pub(super) async fn stop_dns_server(&self) {
++        let mut server = self.dns_server.lock().await;
++        if let Some(running) = server.as_ref() {
++            running.stop().await;
++            *server = None;
++        }
++        self.faults.set_dns(None);
++    }
++
+     pub async fn stop_listeners(&self) {
+         let _state = self.state.lock().await;
+         self.set_running(false);
+         self.listeners.stop_all().await;
+         self.faults.set_listeners(Vec::new());
+-        *self.dns_server.lock().await = None;
+-        self.faults.set_dns(None);
++        self.stop_dns_server().await;
+         if !self.shared.android {
+             let mut slot = self.tun.lock().await;
+             self.close_tun(&mut slot).await;
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
 index 0000000..1c62ae1
@@ -2957,10 +3189,74 @@ index 0f29ac2..0023de5 100644
  
  #[derive(Clone, Debug, Serialize)]
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 86d72a9..80ccff9 100644
+index 86d72a9..e4e9284 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
-@@ -2054,6 +2054,24 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
+@@ -973,7 +973,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+     let rig = Rig::new();
+     let config = format!(
+         "hosts:\n  a.test: 1.2.3.4\n\
+-         dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:1\n\
++         dns:\n  enable: true\n  listen: localhost:{port}\n  enhanced-mode: redir-host\n  nameserver:\n    - 127.0.0.1:1\n\
+          rules:\n  - MATCH,DIRECT\n"
+     );
+     rig.apply(&config).await.unwrap();
+@@ -991,6 +991,29 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+         .unwrap();
+     assert_eq!(last_a_record(&buf[..len]), [1, 2, 3, 4]);
+ 
++    // An EDNS query with padding still fits a single UDP datagram.
++    let mut padded = dns_query("a.test");
++    padded[11] = 1; // one additional record, the EDNS OPT
++    let padding = 640 - padded.len() - 15;
++    let options_len = u16::try_from(padding + 4).unwrap().to_be_bytes();
++    let padding_len = u16::try_from(padding).unwrap().to_be_bytes();
++    padded.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0]);
++    padded.extend_from_slice(&options_len);
++    padded.extend_from_slice(&[0, 12]);
++    padded.extend_from_slice(&padding_len);
++    padded.resize(640, 0);
++    socket
++        .send_to(&padded, (Ipv4Addr::LOCALHOST, port))
++        .await
++        .unwrap();
++    let (len, _) = timeout(PATIENCE, socket.recv_from(&mut buf))
++        .await
++        .expect("no answer to a padded EDNS query")
++        .unwrap();
++    assert_eq!(buf[3] & 0x0f, 0);
++    assert_eq!(&buf[6..8], &[0, 1]);
++    assert!(buf[..len].windows(4).any(|bytes| bytes == [1, 2, 3, 4]));
++
+     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+         .await
+         .unwrap();
+@@ -1022,6 +1045,24 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
+         .expect("no answer after a reapply")
+         .unwrap();
+     assert_eq!(last_a_record(&buf[..len]), [5, 6, 7, 8]);
++
++    // The same address under a different spelling keeps the existing TCP connection.
++    stream.write_all(&framed).await.unwrap();
++    timeout(PATIENCE, stream.read_exact(&mut prefix))
++        .await
++        .expect("no TCP answer after a reapply")
++        .unwrap();
++    answer.resize(usize::from(u16::from_be_bytes(prefix)), 0);
++    stream.read_exact(&mut answer).await.unwrap();
++    assert_eq!(last_a_record(&answer), [5, 6, 7, 8]);
++
++    rig.engine.stop_listeners().await;
++    rig.engine.start_listeners().await;
++    assert!(
++        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
++            .await
++            .is_ok()
++    );
+     rig.engine.shutdown().await;
+ }
+ 
+@@ -2054,6 +2095,24 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
      rig.engine.shutdown().await;
  }
  

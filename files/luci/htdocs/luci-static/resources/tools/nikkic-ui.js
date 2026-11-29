@@ -1117,6 +1117,7 @@ async function saveWithSmartReload(shell, saveTask) {
     } catch (err) {
         const ov = await nikkic.overview('').catch(function () { return null; });
         shell.endBusy(ov && ov.status);
+        shell.saveBtn.disabled = false;
         shell.setFeed('prompt', false, [
             E('div', { style: 'color:var(--sp-danger);font-weight:600;' }, String(err && err.message ? err.message : err))
         ]);

@@ -104,14 +104,18 @@ profile_ports() {
 }
 
 add_hijack_route() {
-    if ip "$1" route add "$2" default dev "$3" table "$4"; then
-        printf "route\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"
+    ip "$1" route add "$2" default dev "$3" table "$4" || return 1
+    if ! printf "route\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"; then
+        ip "$1" route del "$2" default dev "$3" table "$4"
+        return 1
     fi
 }
 
 add_hijack_rule() {
-    if ip "$1" rule add pref "$2" fwmark "$3" table "$4"; then
-        printf "rule\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"
+    ip "$1" rule add pref "$2" fwmark "$3" table "$4" || return 1
+    if ! printf "rule\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" >> "$TEMP_DIR/hijack-entries"; then
+        ip "$1" rule del pref "$2" fwmark "$3" table "$4"
+        return 1
     fi
 }
 
@@ -442,31 +446,40 @@ for family in ("-4", "-6"):
         init = replace_once(
             init,
             f"ip {family} route add {kind} default dev {device} table {table}",
-            f"add_hijack_route {family} {kind} {device} {table}",
+            f"add_hijack_route {family} {kind} {device} {table} || {{ abort_hijack; return 1; }}",
         )
         init = replace_once(
             init,
             f"ip {family} rule add pref {pref} fwmark {mark} table {table}",
-            f"add_hijack_rule {family} {pref} {mark} {table}",
+            f"add_hijack_rule {family} {pref} {mark} {table} || {{ abort_hijack; return 1; }}",
         )
 init = replace_once(
     init,
     '\t\t\tip link add "$dummy_device" type dummy\n'
     '\t\t\tip link set dev "$dummy_device" up\n'
     '\t\t\tip -6 route add "$fake_ip6_range" dev "$dummy_device"\n',
-    '\t\t\tif ip link add "$dummy_device" type dummy; then\n'
-    '\t\t\t\tprintf "dummy\\t%s\\n" "$dummy_device" >> "$TEMP_DIR/hijack-entries"\n'
-    '\t\t\t\tip link set dev "$dummy_device" up\n'
-    '\t\t\t\tip -6 route add "$fake_ip6_range" dev "$dummy_device"\n'
-    '\t\t\tfi\n',
+    '\t\t\tip link add "$dummy_device" type dummy || { abort_hijack; return 1; }\n'
+    '\t\t\tif ! printf "dummy\\t%s\\n" "$dummy_device" >> "$TEMP_DIR/hijack-entries"; then\n'
+    '\t\t\t\tip link del dev "$dummy_device"\n'
+    '\t\t\t\tabort_hijack\n'
+    '\t\t\t\treturn 1\n'
+    '\t\t\tfi\n'
+    '\t\t\tip link set dev "$dummy_device" up && ip -6 route add "$fake_ip6_range" dev "$dummy_device" ||\n'
+    '\t\t\t\t{ abort_hijack; return 1; }\n',
 )
-# Record the TUN device once it is up so reloading fw4 and cleanup use the active interface.
-init = replace_once(
-    init,
-    '\t\t\t$FIREWALL_INCLUDE_SH',
-    '\t\t\tprintf \'%s\\n\' "$tun_device" > "$TEMP_DIR/tun-device"\n'
-    '\t\t\t$FIREWALL_INCLUDE_SH',
-)
+init = replace_once(init, '\t\t\t$FIREWALL_INCLUDE_SH\n', '')
+begin = init.index('\t\t# hijack\n')
+end = init.index('\n\tfi\n}', begin)
+init = init[:begin] + """\t\tif [ "$tun_enable" = 1 ]; then
+\t\t\tprintf '%s\\n' "$tun_device" > "$TEMP_DIR/tun-device" &&
+\t\t\t\t"$FIREWALL_INCLUDE_SH" || { abort_hijack; return 1; }
+\t\tfi
+\t\tif ! (set -o pipefail; utpl -S "$HIJACK_UT" | nft -f -) ||
+\t\t\t! nft list table inet nikkic >/dev/null 2>&1; then
+\t\t\tabort_hijack
+\t\t\treturn 1
+\t\tfi
+\t\tlog "Proxy" "Hijack successful."\n""" + init[end:]
 begin = init.index('\t\t# delete routing policy\n')
 end = init.index('\t\t# delete hijack\n', begin)
 init = init[:begin] + """\t\tlocal device shared=0 current=0 legacy_failed=0
@@ -500,6 +513,20 @@ for flag in ("BRIDGE_NF_CALL_IPTABLES_FLAG_PATH", "BRIDGE_NF_CALL_IP6TABLES_FLAG
         f'if rm "${flag}" > /dev/null 2>&1; then',
         f'if rm "${flag}" > /dev/null 2>&1 && ! host_has_nikki; then',
     )
+# Share ownership-aware cleanup between failed activation and normal teardown.
+begin = init.index('\tif [ -f "$TEMP_DIR/hijack-owned" ]', init.index('\ncleanup() {'))
+end = init.index('\t# delete cron\n', begin)
+hijack_cleanup = init[begin:end]
+init = init[:begin] + '\tcleanup_hijack\n' + init[end:]
+init = replace_once(
+    init,
+    '\ncleanup() {',
+    '\ncleanup_hijack() {\n' + hijack_cleanup + '}\n\n'
+    'abort_hijack() {\n'
+    '\tlog "Proxy" "Hijack failed. Cleaning up routing and firewall changes."\n'
+    '\tcleanup_hijack\n'
+    '}\n\ncleanup() {',
+)
 # The procd instance lives in services/nikkic even when its UCI defaults match Nikki.
 init = replace_once(
     init,
