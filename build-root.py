@@ -198,7 +198,7 @@ init = replace_once(
 init = replace_once(
     init,
     'procd_set_param file "$RUN_PROFILE_PATH"',
-    'procd_set_param file "$RUN_DIR/core/config.yaml" "$RUN_DIR/controller.json"',
+    'procd_set_param file "$RUN_DIR/.profile/core/config.yaml" "$RUN_DIR/controller.json"',
 )
 # Stop/reload only cleans shared routing resources if this service created them.
 anchor = '\t\t# fix compatible with dockerd\n'
@@ -252,34 +252,70 @@ generate = replace_once(
 
 generate = re.sub(r"(?m)^(\t+)(cp -f .*|yq -M -i .*|ucode -S .*)$", r"\1\2 || return 1", generate)
 prepare = """publish_service_profile() (
-    local candidate="$1" run="$2" file published="" rollback_failed=0
+    local candidate="$1" run="$2" file previous snapshot="" target
     exec 9>"$run/.profile.lock" || return 1
     flock -x 9 || return 1
 
-    mkdir -p "$candidate/previous/core" || return 1
+    rename_profile_link() {
+        NIKKIC_RENAME_FROM="$1" NIKKIC_RENAME_TO="$2" ucode -e '
+            import { rename } from "fs";
+            exit(rename(getenv("NIKKIC_RENAME_FROM"), getenv("NIKKIC_RENAME_TO")) ? 0 : 1);
+        '
+    }
+
+    discard_unpublished_profile() {
+        [ -n "$snapshot" ] || return 0
+        if [ "$(readlink "$run/.profile" 2>/dev/null || :)" != ".profiles/${snapshot##*/}" ]; then
+            rm -rf "$snapshot"
+        fi
+    }
+    trap discard_unpublished_profile EXIT
+
     for file in core/config.yaml controller.json config.yaml; do
         [ -f "$candidate/$file" ] || return 1
-        if [ -e "$run/$file" ] || [ -L "$run/$file" ]; then
-            [ -f "$run/$file" ] || return 1
-            cp -pP "$run/$file" "$candidate/previous/$file" || return 1
+    done
+    mkdir -p "$run/.profiles" || return 1
+    previous=$(readlink "$run/.profile" 2>/dev/null || :)
+    if [ -z "$previous" ]; then
+        [ ! -e "$run/.profile" ] || return 1
+        # The old paths must retain their contents while they are switched to aliases.
+        snapshot=$(mktemp -d "$run/.profiles/profile.XXXXXX") || return 1
+        mkdir "$snapshot/core" || return 1
+        for file in core/config.yaml controller.json config.yaml; do
+            if [ -f "$run/$file" ]; then
+                cp -p "$run/$file" "$snapshot/$file" || return 1
+            fi
+        done
+        previous=".profiles/${snapshot##*/}"
+        ln -s "$previous" "$candidate/profile-link" || return 1
+        rename_profile_link "$candidate/profile-link" "$run/.profile" || return 1
+        snapshot=""
+    fi
+
+    for file in config.yaml controller.json; do
+        if [ "$(readlink "$run/$file" 2>/dev/null || :)" != ".profile/$file" ]; then
+            ln -s ".profile/$file" "$candidate/profile-alias" || return 1
+            rename_profile_link "$candidate/profile-alias" "$run/$file" || return 1
         fi
     done
 
+    snapshot=$(mktemp -d "$run/.profiles/profile.XXXXXX") || return 1
+    mkdir "$snapshot/core" || return 1
     for file in core/config.yaml controller.json config.yaml; do
-        if mv -f "$candidate/$file" "$run/$file"; then
-            published="$file $published"
-            continue
-        fi
-        for file in $published; do
-            if [ -e "$candidate/previous/$file" ] || [ -L "$candidate/previous/$file" ]; then
-                mv -f "$candidate/previous/$file" "$run/$file" || rollback_failed=1
-            else
-                rm -f "$run/$file" || rollback_failed=1
-            fi
-        done
-        [ "$rollback_failed" = 0 ] || return 2
-        return 1
+        mv -f "$candidate/$file" "$snapshot/$file" || return 1
     done
+    target=".profiles/${snapshot##*/}"
+    ln -s "$target" "$candidate/profile-link" || return 1
+    # No reader sees any newly published file until the whole snapshot is selected.
+    rename_profile_link "$candidate/profile-link" "$run/.profile" || return 1
+    snapshot=""
+
+    for file in "$run"/.profiles/profile.*; do
+        [ -d "$file" ] || continue
+        case ".profiles/${file##*/}" in "$previous"|"$target") continue ;; esac
+        rm -rf "$file"
+    done
+    return 0
 )
 
 prepare_service_profile() (
@@ -291,17 +327,14 @@ prepare_service_profile() (
         NIKKIC_CONFIG_ERROR="$1" yq -n -o=json '{"error": strenv(NIKKIC_CONFIG_ERROR)}' > "$candidate/config-check.json"
     }
     publish_config_check() {
-        local result=$? keep_candidate=0
-        [ "$result" != 2 ] || keep_candidate=1
+        local result=$?
         if [ ! -s "$candidate/config-check.json" ] && [ "$result" != 0 ]; then
             reject_profile "Could not prepare the Concord configuration. Check the application and core logs."
         fi
         if [ -s "$candidate/config-check.json" ]; then
             mv -f "$candidate/config-check.json" "$RUN_DIR/config-check.json" || result=1
         fi
-        if [ "$keep_candidate" = 0 ]; then
-            rm -rf "$candidate"
-        fi
+        rm -rf "$candidate"
         exit "$result"
     }
     trap publish_config_check EXIT
@@ -350,13 +383,10 @@ prepare_service_profile() (
         fi
     fi
     mkdir -p "$RUN_DIR/core/providers/rule" "$RUN_DIR/core/providers/proxy" || return 1
-    local publish_status=0
-    publish_service_profile "$candidate" "$RUN_DIR" || publish_status=$?
-    case "$publish_status" in
-        1) reject_profile "Could not publish the Concord configuration. Previous configuration kept." || : ;;
-        2) reject_profile "Could not restore the previous Concord configuration. Backups kept in $candidate." || : ;;
-    esac
-    return "$publish_status"
+    if ! publish_service_profile "$candidate" "$RUN_DIR"; then
+        reject_profile "Could not publish the Concord configuration. Previous configuration kept."
+        return 1
+    fi
 )
 
 """

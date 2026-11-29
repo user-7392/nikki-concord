@@ -1692,7 +1692,7 @@ index ba4f901..e4edd06 100644
          })
      };
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 63fc7f0..0e2f700 100644
+index 63fc7f0..1549fdf 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -22,7 +22,7 @@ use concord_platform::{HomeDir, Platform, mmap};
@@ -1729,7 +1729,17 @@ index 63fc7f0..0e2f700 100644
      pub device: Option<String>,
      pub auto_route: Option<bool>,
  }
-@@ -117,7 +117,7 @@ pub struct Engine {
+@@ -109,7 +109,8 @@ pub struct UpdateRequest {
+ 
+ pub struct Engine {
+     home: ArcSwapOption<HomeDir>,
+-    initialized: AtomicBool,
++    // The low bit marks initialization, and shutdown advances the remaining bits.
++    lifecycle: AtomicU64,
+     running: AtomicBool,
+     sdk_version: AtomicI32,
+     route: Arc<RouteCounters>,
+@@ -117,7 +118,7 @@ pub struct Engine {
      table: Arc<ConnTable>,
      listeners: Listeners,
      /// `configMu`: one apply or update at a time, with what is in force.
@@ -1738,7 +1748,15 @@ index 63fc7f0..0e2f700 100644
      /// Taken after `state`, never the other way round.
      tun: AsyncMutex<Option<TunRunner>>,
      tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
-@@ -230,7 +230,7 @@ impl Engine {
+@@ -223,14 +224,14 @@ impl Engine {
+         };
+         Arc::new(Engine {
+             home: ArcSwapOption::empty(),
+-            initialized: AtomicBool::new(false),
++            lifecycle: AtomicU64::new(0),
+             running: AtomicBool::new(false),
+             sdk_version: AtomicI32::new(0),
+             route,
              shared,
              table: table.clone(),
              listeners: Listeners::native(),
@@ -1747,7 +1765,25 @@ index 63fc7f0..0e2f700 100644
              tun: AsyncMutex::new(None),
              tun_config: StdMutex::new(None),
              dns_server: AsyncMutex::new(None),
-@@ -362,143 +362,6 @@ impl Engine {
+@@ -276,7 +277,7 @@ impl Engine {
+         home.reclaim();
+         self.start_mitm(&home);
+         self.home.store(Some(home));
+-        self.initialized.store(true, Ordering::SeqCst);
++        self.lifecycle.fetch_or(1, Ordering::SeqCst);
+         Ok(())
+     }
+ 
+@@ -312,7 +313,7 @@ impl Engine {
+     }
+ 
+     pub fn is_initialized(&self) -> bool {
+-        self.initialized.load(Ordering::SeqCst)
++        self.lifecycle.load(Ordering::SeqCst) & 1 != 0
+     }
+ 
+     pub fn sdk_version(&self) -> i32 {
+@@ -362,143 +363,6 @@ impl Engine {
          Ok(())
      }
  
@@ -1891,7 +1927,7 @@ index 63fc7f0..0e2f700 100644
      fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
          let ntp = &applied.ntp;
          if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
-@@ -540,9 +403,6 @@ impl Engine {
+@@ -540,9 +404,6 @@ impl Engine {
          let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
          let engine = self.clone();
          let update = async move {
@@ -1901,7 +1937,7 @@ index 63fc7f0..0e2f700 100644
              tracing::info!("[DNS] updateDns {value}");
              let servers: Vec<SocketAddr> = value
                  .split(',')
-@@ -555,12 +415,12 @@ impl Engine {
+@@ -555,12 +416,12 @@ impl Engine {
                      parsed
                  })
                  .collect();
@@ -1920,6 +1956,19 @@ index 63fc7f0..0e2f700 100644
              }
          };
          self.own.spawn_to_end(update);
+@@ -709,7 +570,11 @@ impl Engine {
+             );
+         }
+         self.tasks.reopen();
+-        self.initialized.store(false, Ordering::SeqCst);
++        let _ = self
++            .lifecycle
++            .try_update(Ordering::SeqCst, Ordering::SeqCst, |lifecycle| {
++                Some((lifecycle | 1).wrapping_add(1))
++            });
+     }
+ }
+ 
 diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
 index 8bd3a00..f3e620a 100644
 --- a/crates/engine/src/engine/providers.rs
@@ -1987,10 +2036,10 @@ index 8bd3a00..f3e620a 100644
              return Ok(());
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
-index 0000000..88d6b93
+index 0000000..1c62ae1
 --- /dev/null
 +++ b/crates/engine/src/engine/setup.rs
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,245 @@
 +use std::collections::BTreeMap;
 +use std::sync::Arc;
 +use std::sync::atomic::Ordering;
@@ -2065,8 +2114,9 @@ index 0000000..88d6b93
 +        reload: Option<Arc<[u8]>>,
 +        committed: impl FnOnce(concord_common::LogLevel) + Send + 'static,
 +    ) -> Result<(), Failure> {
++        let lifecycle = self.lifecycle.load(Ordering::SeqCst);
 +        let state = self.state.clone().lock_owned().await;
-+        if !self.is_initialized() {
++        if lifecycle & 1 == 0 || self.lifecycle.load(Ordering::SeqCst) != lifecycle {
 +            return Err(Failure::core(NOT_INITIALIZED));
 +        }
 +        let home = self.home().ok_or_else(|| Failure::core(NOT_INITIALIZED))?;
@@ -2236,7 +2286,7 @@ index 0000000..88d6b93
 +    }
 +}
 diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
-index fc724db..1dcb223 100644
+index fc724db..442c5f2 100644
 --- a/crates/engine/src/engine/tests.rs
 +++ b/crates/engine/src/engine/tests.rs
 @@ -61,6 +61,47 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
@@ -2296,7 +2346,7 @@ index fc724db..1dcb223 100644
          .await
          .unwrap();
      let built = apply::build(
-@@ -494,3 +535,71 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
+@@ -494,3 +535,117 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
          "the connection stayed open: {read:?}"
      );
  }
@@ -2366,6 +2416,52 @@ index fc724db..1dcb223 100644
 +    engine.init(home.path().to_str().unwrap(), 0).unwrap();
 +    engine.setup(request()).await.unwrap();
 +    assert!(engine.runtime().is_some());
++    engine.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_reload_queued_before_shutdown_cannot_replace_the_new_home() {
++    use std::pin::pin;
++
++    let engine = bare_engine();
++    let original = tempfile::tempdir().unwrap();
++    let replacement = tempfile::tempdir().unwrap();
++    let new_profile = replacement.path().join("config.yaml");
++    std::fs::write(original.path().join("config.yaml"), "mode: direct\n").unwrap();
++    std::fs::write(&new_profile, "mode: rule\n").unwrap();
++    engine.init(original.path().to_str().unwrap(), 0).unwrap();
++
++    let state = engine.state.lock().await;
++    let mut shutdown = pin!(engine.shutdown());
++    assert!(futures_util::poll!(&mut shutdown).is_pending());
++    let mut reload =
++        pin!(engine.reload_as(Origin::Host, b"mode: global\n".to_vec(), BTreeMap::new()));
++    assert!(futures_util::poll!(&mut reload).is_pending());
++    drop(state);
++    shutdown.await;
++
++    engine
++        .init(replacement.path().to_str().unwrap(), 0)
++        .unwrap();
++    assert_eq!(
++        std::fs::read_to_string(&new_profile).unwrap(),
++        "mode: rule\n"
++    );
++    assert!(matches!(reload.await, Err(error) if error.to_string().contains(NOT_INITIALIZED)));
++    assert!(engine.runtime().is_none());
++    assert_eq!(
++        std::fs::read_to_string(&new_profile).unwrap(),
++        "mode: rule\n"
++    );
++    engine
++        .setup(SetupRequest {
++            base: None,
++            selected: BTreeMap::new(),
++            options: CoreOptions::default(),
++        })
++        .await
++        .unwrap();
++    assert_eq!(engine.general().await.unwrap().mode.as_str(), "rule");
 +    engine.shutdown().await;
 +}
 diff --git a/crates/engine/src/engine/tun.rs b/crates/engine/src/engine/tun.rs

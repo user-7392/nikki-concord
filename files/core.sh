@@ -119,6 +119,10 @@ if [ "${1:-}" = --prepare ]; then
     mv -f "$controller" "$controller_profile"
     exit
 fi
+# The core owns its working config under core/. Reloads read the published snapshot.
+if [ -r "$run/.profile/core/config.yaml" ]; then
+    core_profile="$run/.profile/core/config.yaml"
+fi
 if [ "${1:-}" = -t ]; then
     exec "$core_bin" -t -c "$core_profile" --home "$core_home"
 fi
