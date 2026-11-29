@@ -8,6 +8,25 @@ unavailable() {
 
 runtime=${NIKKIC_RUNTIME:-/var/run/nikkic}
 restart_marker=$runtime/upgrade-restart
+socket=$runtime/health/status.sock
+
+listener_health() {
+    curl --noproxy '*' --silent --fail --max-time 1 --unix-socket "$socket" "http://localhost/health${1:-}"
+}
+
+if [ "${1:-}" = --wait-proxy ]; then
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if state=$(listener_health '?activation=1') &&
+            [ "$(printf '%s' "$state" | jsonfilter -e '@.currentProfile')" = true ] &&
+            { [ "$2" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV4')" = true ]; } &&
+            { [ "$3" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV6')" = true ]; }; then
+            printf '%s' "$state" | jsonfilter -e '@.fakeIp6Range'
+            exit $?
+        fi
+        [ "$attempt" = 10 ] || sleep 1
+    done
+    exit 1
+fi
 
 process_identity() {
     case "$1" in ''|*[!0-9]*) return 1;; esac
@@ -41,7 +60,12 @@ if [ -r "$restart_marker" ] &&
     exit 0
 fi
 
-socket=$runtime/health/status.sock
+listeners=$(listener_health) || unavailable
+case "$(printf '%s' "$listeners" | jsonfilter -e '@.serviceFault')" in
+    true) printf '%s\n' '{"state":"listener-unavailable"}'; exit ;;
+    false) ;;
+    *) unavailable ;;
+esac
 providers=$(curl --noproxy '*' --silent --fail --max-time 2 --unix-socket "$socket" \
     http://localhost/providers/rules) || unavailable
 printf '%s' "$providers" | jsonfilter -e '@.providers' >/dev/null || unavailable

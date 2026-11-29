@@ -423,24 +423,65 @@ init = replace_once(
     if [ "$enabled" = 1 ]; then
         prepare_service_profile || return 1
     fi
-    cleanup
+    cleanup || return 1
     NIKKIC_PROFILE_PREPARED=1 start
 }""",
 )
 init = replace_once(
     init,
-    '\t\tif [ "$tun_enable" = 1 ]; then\n\t\t\tlog "Proxy" "Waiting for tun device',
-    '\t\tif [ "$tun_enable" = 1 ]; then\n'
-    '\t\t\ttun_interval=$(printf "%s" "$tun_interval" | sed "s/^0*//")\n'
-    '\t\t\tcase "$tun_interval" in\n'
-    '\t\t\t\t""|*[!0-9]*) log "Proxy" "TUN interval must be a positive integer."; return 1 ;;\n'
-    '\t\t\tesac\n'
-    '\t\t\tif ! [ "$tun_interval" -gt 0 ] 2>/dev/null; then\n'
-    '\t\t\t\tlog "Proxy" "TUN interval must be a positive integer."\n'
-    '\t\t\t\treturn 1\n'
-    '\t\t\tfi\n'
-    '\t\t\tlog "Proxy" "Waiting for tun device',
+    init[init.index("\t\t# wait for tun device online\n"):init.index("\t\t# fix compatible with dockerd\n", init.index("service_started() {"))],
+    """\t\tif [ "$tun_enable" = 1 ]; then
+\t\t\ttun_interval=$(printf "%s" "$tun_interval" | sed "s/^0*//")
+\t\t\ttun_timeout=$(printf "%s" "$tun_timeout" | sed "s/^0*//")
+\t\t\ttun_timeout=${tun_timeout:-0}
+\t\t\tcase "$tun_interval" in
+\t\t\t\t""|*[!0-9]*) log "Proxy" "TUN interval must be a positive integer."; return 1 ;;
+\t\t\tesac
+\t\t\tif ! [ "$tun_interval" -gt 0 ] 2>/dev/null; then
+\t\t\t\tlog "Proxy" "TUN interval must be a positive integer."
+\t\t\t\treturn 1
+\t\t\tfi
+\t\t\tcase "$tun_timeout" in
+\t\t\t\t*[!0-9]*) log "Proxy" "TUN timeout must be a nonnegative integer."; return 1 ;;
+\t\t\tesac
+\t\t\tif ! [ "$tun_timeout" -ge 0 ] 2>/dev/null; then
+\t\t\t\tlog "Proxy" "TUN timeout must be a nonnegative integer."
+\t\t\t\treturn 1
+\t\t\tfi
+\t\t\tlocal wait_interval
+\t\t\tlog "Proxy" "Waiting for tun device online within $tun_timeout seconds..."
+\t\t\twhile ! ip -j link show dev "$tun_device" 2>/dev/null | jsonfilter -q -e "@[@['flags'][@='UP']]" >/dev/null 2>&1; do
+\t\t\t\tif [ "$tun_timeout" -eq 0 ]; then
+\t\t\t\t\tlog "Proxy" "Timeout, TUN device is not online."
+\t\t\t\t\treturn 1
+\t\t\t\tfi
+\t\t\t\twait_interval="$tun_interval"
+\t\t\t\t[ "$wait_interval" -le "$tun_timeout" ] || wait_interval="$tun_timeout"
+\t\t\t\tsleep "$wait_interval" || return 1
+\t\t\t\ttun_timeout=$((tun_timeout - wait_interval))
+\t\t\tdone
+\t\t\tlog "Proxy" "TUN device is online."
+\t\tfi
+\t\tlocal ipv4_dns_hijack ipv6_dns_hijack
+\t\tconfig_get_bool ipv4_dns_hijack "proxy" "ipv4_dns_hijack" 0
+\t\tconfig_get_bool ipv6_dns_hijack "proxy" "ipv6_dns_hijack" 0
+\t\tlocal fake_ip6_range
+\t\tif ! fake_ip6_range=$("$SH_DIR/health.sh" --wait-proxy "$ipv4_dns_hijack" "$ipv6_dns_hijack"); then
+\t\t\tlog "Proxy" "Concord is not ready for the active profile or required DNS listeners. Interception was not installed."
+\t\t\treturn 1
+\t\tfi
+\t\ttouch "$TEMP_DIR/hijack-owned"
+""",
 )
+init = replace_once(
+    init,
+    """\tlocal dns_mode; dns_mode=$(yq -M '.dns.enhanced-mode // ""' "$RUN_PROFILE_PATH")
+\tlocal fake_ip6_range; fake_ip6_range=$(yq -M '.dns.fake-ip-range6 // ""' "$RUN_PROFILE_PATH")
+""",
+    "",
+)
+init = replace_once(init, 'if [ "$dns_mode" = "fake-ip" ] && [ -n "$fake_ip6_range" ]; then',
+    'if [ -n "$fake_ip6_range" ]; then')
 # Only successful additions belong to this instance. Route tables can be shared with Nikki.
 init = replace_once(
     init,
@@ -488,12 +529,30 @@ init = init[:begin] + """\t\tif [ "$tun_enable" = 1 ]; then
 \t\t\tprintf '%s\\n' "$tun_device" > "$TEMP_DIR/tun-device" &&
 \t\t\t\t"$FIREWALL_INCLUDE_SH" || { abort_hijack; return 1; }
 \t\tfi
-\t\tif ! (set -o pipefail; utpl -S "$HIJACK_UT" | nft -f -) ||
+\t\tif ! (set -o pipefail; NIKKIC_FAKE_IP6_RANGE="$fake_ip6_range" utpl -S "$HIJACK_UT" | nft -f -) ||
 \t\t\t! nft list table inet nikkic >/dev/null 2>&1; then
 \t\t\tabort_hijack
 \t\t\treturn 1
 \t\tfi
 \t\tlog "Proxy" "Hijack successful."\n""" + init[end:]
+init = replace_once(
+    init,
+    """service_started() {
+\t# check if started
+\tif [ ! -f "$STARTED_FLAG_PATH" ]; then
+\t\treturn
+\tfi
+""",
+    """service_started() {
+    (
+    [ -f "$STARTED_FLAG_PATH" ] || return 0
+    exec 9>"$RUN_DIR/.profile.lock" || return 1
+    flock -x 9 || return 1
+    [ -f "$STARTED_FLAG_PATH" ] || return 0
+""",
+)
+init = replace_once(init, '\n\t\tlog "Proxy" "Hijack successful."\n\n\tfi\n}',
+    '\n\t\tlog "Proxy" "Hijack successful."\n\n\tfi\n    )\n}')
 begin = init.index('\t\t# delete routing policy\n')
 end = init.index('\t\t# delete hijack\n', begin)
 init = init[:begin] + """\t\tlocal device shared=0 current=0 legacy_failed=0
@@ -541,6 +600,15 @@ init = replace_once(
     '\tcleanup_hijack\n'
     '}\n\ncleanup() {',
 )
+init = replace_once(init, '\trm -f "$STARTED_FLAG_PATH"\n\tcleanup_hijack\n', """\t(
+\t\tif [ -d "$RUN_DIR" ]; then
+\t\t\texec 9>"$RUN_DIR/.profile.lock" || exit 1
+\t\t\tflock -x 9 || exit 1
+\t\tfi
+\t\trm -f "$STARTED_FLAG_PATH"
+\t\tcleanup_hijack
+\t) || return 1
+""")
 # The procd instance lives in services/nikkic even when its UCI defaults match Nikki.
 init = replace_once(
     init,
@@ -595,6 +663,9 @@ if (index(['cubic', 'reno', 'bbr'], congestion) >= 0)
                     '',
                 )
                 content = content.replace('services/{{ cgroup_name }}', 'services/nikkic')
+                content = replace_once(content,
+                    "fake_ip6_range = profile['dns']['fake-ip-range6'];",
+                    "fake_ip6_range = getenv('NIKKIC_FAKE_IP6_RANGE') || null;")
         put(f"etc/nikkic/{directory}/{file.name}", content, 0o755)
 put("etc/nikkic/mixin.yaml", renamed((upstream / "mixin.yaml").read_text()))
 put("etc/nikkic/profiles/default.yaml", project / "files/default.yaml", 0o600)
@@ -616,7 +687,6 @@ put(
     keep + "/etc/nikkic/run/core/rules/\n/etc/nikkic/run/core/proxies/\n/etc/nikkic/run/selections.json\n",
 )
 put("etc/nikkic/scripts/core.sh", project / "files/core.sh", 0o755)
-put("etc/nikkic/scripts/commit-editor-profile.sh", project / "files/commit-editor-profile.sh", 0o755)
 put("etc/nikkic/scripts/health.sh", project / "files/health.sh", 0o755)
 put("etc/nikkic/scripts/update-dashboard.sh", project / "files/update-dashboard.sh", 0o755)
 put("etc/nikkic/scripts/upgrade.sh", project / "files/upgrade.sh", 0o755)
@@ -1289,7 +1359,39 @@ const callDeleteProfile = rpc.declare({
             acl = json.loads(text)["luci-app-nikkic"]
             acl["read"]["ubus"] = {"luci.nikkic": ["version", "status", "profile", "get_identifiers", "config_warnings", "check_update", "upgrade_status", "overview", "profile_stats", "yaml_defaults"]}
             acl["write"]["ubus"] = {"luci.nikkic": ["action", "api", "debug", "update_subscription", "upgrade_app", "delete_profile", "editor_write"]}
+            del acl["write"]["file"]["/etc/nikkic/run/config.yaml"]
             text = json.dumps({"luci-app-nikkic": acl}, indent=4) + "\n"
+        elif source.name == "editor.js":
+            text = replace_once(text, "o.value(nikkic.runProfilePath, _('Profile for Startup'));",
+                "o.value(nikkic.runProfilePath, _('Profile for Startup') + ' (' + _('Read only') + ')');")
+            text = replace_once(
+                text,
+                """            return L.resolveDefault(fs.read_direct(value), '').then(function (content) {
+                m.lookupOption('_file_content', section_id)[0].getUIElement(section_id).setValue(content);
+            });""",
+                """            loadedPath = null;
+            const editor = m.lookupOption('_file_content', section_id)[0];
+            const field = m.findElement('id', editor.cbid(section_id));
+            const textarea = field && (field.matches('textarea') ? field : field.querySelector('textarea'));
+            if (textarea) textarea.readOnly = true;
+            return L.resolveDefault(fs.read_direct(value), '').then(function (content) {
+                if (picker.formvalue(section_id) !== value) return;
+                editor.getUIElement(section_id).setValue(content);
+                if (textarea) textarea.readOnly = value === nikkic.runProfilePath;
+                loadedPath = value;
+            });""",
+            )
+            text = replace_once(text, "        o.onchange = function", """        const picker = o;
+        let loadedPath = null;
+        o.onchange = function""")
+            text = text.replace("return nikkic.writefile(path", """if (!path || path === nikkic.runProfilePath) return;
+            if (path !== loadedPath) throw new Error(_('Wait for the selected file to load.'));
+            return nikkic.writefile(path""")
+            text = replace_once(text, "return m.render();", """return m.render().then(async function (node) {
+            const path = picker.formvalue('editor');
+            if (path) await picker.onchange(null, 'editor', path);
+            return node;
+        });""")
         elif source.name == "mixin.js":
             text = replace_once(
                 text,
@@ -1645,6 +1747,8 @@ const callDeleteProfile = rpc.declare({
             } else if (running.state === 'rules-pending') {
                 element.value = _('Rule sets pending') + ' (' + running.pending + ')';
                 element.title = _('Check the core log if rule sets remain unavailable.');
+            } else if (running.state === 'listener-unavailable') {
+                element.value = _('A core listener failed to start. Check the core log.');
             } else if (running.running) {
                 element.value = _('Core API unavailable');
             } else {

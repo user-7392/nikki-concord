@@ -501,3 +501,12 @@ msgstr "显示密码"
 
 msgid "Hide Password"
 msgstr "隐藏密码"
+
+msgid "Read only"
+msgstr "只读"
+
+msgid "Wait for the selected file to load."
+msgstr "请等待所选文件加载完成。"
+
+msgid "A core listener failed to start. Check the core log."
+msgstr "核心监听启动失败，请查看核心日志。"

@@ -511,13 +511,16 @@ let completeWrite;
 let editorActions;
 let editorDirty = 0;
 let editorText;
+let failReload = false;
+let reloads = 0;
 const editorTabs = [];
 const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', editorSource)(
     { extend: (view) => view }, { sections: () => [] },
     { read_direct: (path) => new Promise((resolve) => { reads.set(path, resolve); }) },
     {
         mixinFilePath: '/mixin',
-        runProfilePath: '/running',
+        runProfilePath: '/startup',
+        profilesDir: '',
         writefile: (path, text) => new Promise((resolve) => {
             writes.push([path, text]);
             completeWrite = resolve;
@@ -533,7 +536,11 @@ const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', 
             };
         },
         attachStatusPoll() {},
-        saveWithSmartReload: (_, save) => save(),
+        saveWithSmartReload: async (_, save) => {
+            await save();
+            reloads++;
+            if (failReload) throw new Error('Reload failed');
+        },
     },
     (text) => text, { resolveDefault: (promise) => promise },
     (tag, attrs) => {
@@ -549,7 +556,7 @@ const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', 
         return element;
     },
 );
-editor.render([]);
+editor.render([null, null, [{ name: 'running' }]]);
 editorTabs[1]();
 assert.equal(editorActions.onSave(), undefined, 'Save is inactive during a file read');
 reads.get('/running')('running config');
@@ -582,6 +589,87 @@ await Promise.resolve();
 assert.equal(editorText.value, 'new mixin edits');
 assert.equal(editorDirty, 0);
 console.log('PASS editor keeps reads and saves bound to the selected file');
+editorText.value = 'test retry content';
+editorText.events.input();
+failReload = true;
+const firstReload = editorActions.onSave();
+completeWrite();
+await assert.rejects(firstReload, /Reload failed/);
+assert.equal(editorDirty, 1, 'a failed reload remains available to retry');
+const writesAfterFailure = writes.length;
+const reloadsAfterFailure = reloads;
+failReload = false;
+await editorActions.onSave();
+assert.equal(writes.length, writesAfterFailure, 'retry does not rewrite a saved file');
+assert.equal(reloads, reloadsAfterFailure + 1);
+assert.equal(editorDirty, 0);
+editorTabs[2]();
+reads.get('/startup')('generated configuration');
+await Promise.resolve();
+assert.equal(editorText.readOnly, true);
+assert.equal(editorText.value, 'generated configuration');
+editorText.value = 'generated configuration cannot be written';
+editorText.events.input();
+assert.equal(editorActions.onSave(), undefined);
+assert.equal(writes.length, writesAfterFailure);
+assert.deepEqual(acl['luci-app-nikkic'].read.file['/etc/nikkic/run/config.yaml'], ['read']);
+assert.equal(acl['luci-app-nikkic'].write.file['/etc/nikkic/run/config.yaml'], undefined);
+console.log('PASS editor retries a failed apply and keeps the generated profile read only');
+
+const classicOptions = new Map();
+const classicEditorReads = new Map();
+const classicWrites = [];
+const classicEditorTextarea = { matches: () => true };
+let classicPath = '/mixin';
+let classicText;
+const classicEditorSource = await readFile(resources + '/view/nikkic/classic/editor.js', 'utf8');
+const classicEditor = new Function('form', 'view', 'uci', 'fs', 'nikkic', '_', 'L', classicEditorSource)(
+    {
+        Map: class {
+            section() {
+                return { option: (_type, name) => {
+                    const option = {
+                        value() {}, formvalue: () => classicPath, cbid: () => 'textarea',
+                        getUIElement: () => ({ setValue: (text) => { classicText = text; } })
+                    };
+                    classicOptions.set(name, option);
+                    return option;
+                } };
+            }
+            lookupOption(name) { return [classicOptions.get(name)]; }
+            findElement() { return classicEditorTextarea; }
+            async render() { return {}; }
+        }
+    },
+    { extend: (view) => view }, { sections: () => [] },
+    { read_direct: (path) => new Promise((resolve) => { classicEditorReads.set(path, resolve); }) },
+    { mixinFilePath: '/mixin', runProfilePath: '/startup', profilesDir: '',
+        writefile: (...args) => classicWrites.push(args) },
+    (s) => s, { resolveDefault: (p) => p },
+);
+const renderingClassic = classicEditor.render([null, [{ name: 'profile-a.yaml' }], [], []]);
+await Promise.resolve();
+classicEditorReads.get('/mixin')('mixin');
+await renderingClassic;
+assert.equal(classicText, 'mixin');
+const classicPicker = classicOptions.get('_file');
+const classicField = classicOptions.get('_file_content');
+classicPath = '/profile-a.yaml';
+const readingClassic = classicPicker.onchange(null, 'editor', classicPath);
+assert.throws(() => classicField.write('editor', 'old mixin text'), /selected file to load/);
+classicEditorReads.get(classicPath)('profile a');
+await readingClassic;
+classicField.write('editor', 'edited profile a');
+assert.deepEqual(classicWrites, [['/profile-a.yaml', 'edited profile a']]);
+classicPath = '/startup';
+const readingStartup = classicPicker.onchange(null, 'editor', classicPath);
+classicEditorReads.get(classicPath)('generated profile');
+await readingStartup;
+assert.equal(classicEditorTextarea.readOnly, true);
+classicField.write('editor', 'ignored');
+classicField.remove('editor');
+assert.equal(classicWrites.length, 1);
+console.log('PASS classic editor guards file switches and keeps the generated profile read only');
 
 // Verify classic mixin view populates Unmodified placeholders from active YAML and Concord defaults
 const classicMixinOpts = new Map();

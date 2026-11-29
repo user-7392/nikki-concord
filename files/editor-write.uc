@@ -7,12 +7,6 @@ const editor_stage = "/etc/nikkic/.editor-staging";
 function editor_target(path) {
     if (type(path) != 'string' || index(path, '\0') >= 0)
         return null;
-    if (path == '/etc/nikkic/run/config.yaml') {
-        const target = realpath(path);
-        if (target == path && lstat(path)?.type == 'file') return target;
-        return target && match(target, /^\/etc\/nikkic\/run\/\.profiles\/profile\.[A-Za-z0-9]+\/config\.yaml$/)
-            && lstat(target)?.type == 'file' ? target : null;
-    }
     if (path != '/etc/nikkic/mixin.yaml' &&
         !match(path, /^\/etc\/nikkic\/(profiles|subscriptions)\/[^/]+\.(yaml|yml)$/) &&
         !match(path, /^\/etc\/nikkic\/run\/core\/providers\/(rule|proxy)\/[^/]+$/))
@@ -85,10 +79,7 @@ function apply_editor_write(args, sid) {
         if (staged?.type == 'file' && staged.size == edit.offset &&
             editor_target(edit.path) == edit.target &&
             (!previous || (chown(edit.temp, previous.uid, previous.gid) && chmod(edit.temp, previous.mode & 0777)))) {
-            const ok = edit.path == '/etc/nikkic/run/config.yaml'
-                ? system(['/etc/nikkic/scripts/commit-editor-profile.sh', edit.temp, edit.target]) == 0
-                : rename(edit.temp, edit.target);
-            if (ok) {
+            if (rename(edit.temp, edit.target)) {
                 delete editor_writes[id];
                 return { ok: true };
             }

@@ -1,8 +1,8 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index f8d2521..e534500 100644
+index d79fbcd..ca12e17 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -541,6 +541,9 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
+@@ -547,6 +547,9 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
  
  | Item | Value | Basis | Citation or derivation |
  |---|---|---|---|
@@ -13,7 +13,7 @@ index f8d2521..e534500 100644
  | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
  | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
 diff --git a/Cargo.lock b/Cargo.lock
-index 0eb5968..012499b 100644
+index 296205d..2470300 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -553,7 +553,7 @@ dependencies = [
@@ -56,7 +56,7 @@ index 0eb5968..012499b 100644
   "tokio",
   "tokio-util",
   "tracing",
-@@ -1610,6 +1617,15 @@ version = "0.4.2"
+@@ -1608,6 +1615,15 @@ version = "0.4.2"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
  
@@ -72,7 +72,7 @@ index 0eb5968..012499b 100644
  [[package]]
  name = "convert_case"
  version = "0.12.0"
-@@ -2180,6 +2196,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+@@ -2178,6 +2194,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -80,7 +80,7 @@ index 0eb5968..012499b 100644
  ]
  
  [[package]]
-@@ -2503,7 +2520,7 @@ dependencies = [
+@@ -2501,7 +2518,7 @@ dependencies = [
   "blake2 0.10.6",
   "bytes",
   "chacha20poly1305 0.10.1",
@@ -89,7 +89,7 @@ index 0eb5968..012499b 100644
   "duplicate",
   "either",
   "eyre",
-@@ -5398,6 +5415,26 @@ dependencies = [
+@@ -5396,6 +5413,26 @@ dependencies = [
   "cfg-if",
  ]
  
@@ -116,7 +116,7 @@ index 0eb5968..012499b 100644
  [[package]]
  name = "time"
  version = "0.3.55"
-@@ -5713,6 +5750,12 @@ dependencies = [
+@@ -5711,6 +5748,12 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -129,7 +129,7 @@ index 0eb5968..012499b 100644
  [[package]]
  name = "typenum"
  version = "1.20.1"
-@@ -6474,6 +6517,31 @@ dependencies = [
+@@ -6472,6 +6515,31 @@ dependencies = [
   "syn 3.0.9",
  ]
  
@@ -496,10 +496,10 @@ index cc4810c..212253f 100644
  mod stream;
 diff --git a/crates/controller/src/openwrt.rs b/crates/controller/src/openwrt.rs
 new file mode 100644
-index 0000000..a3b8b08
+index 0000000..e8ee40a
 --- /dev/null
 +++ b/crates/controller/src/openwrt.rs
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,726 @@
 +//! Dashboard and selection storage for Concord's OpenWrt standalone controller.
 +
 +use std::collections::BTreeMap;
@@ -670,7 +670,11 @@ index 0000000..a3b8b08
 +                        routes.clone(),
 +                        cors
 +                    ),
-+                    serve_status(status_socket, routes.clone()),
++                    serve_status(
++                        status_socket,
++                        routes.clone(),
++                        state.config.home.join(".profile/core/config.yaml"),
++                    ),
 +                );
 +            } => {},
 +            () = stop.cancelled() => {},
@@ -1045,7 +1049,7 @@ index 0000000..a3b8b08
 +    Ok((listener, guard))
 +}
 +
-+async fn serve_status(path: Option<PathBuf>, routes: Arc<Routes>) {
++async fn serve_status(path: Option<PathBuf>, routes: Arc<Routes>, published: PathBuf) {
 +    use hyper_util::rt::{TokioIo, TokioTimer};
 +    let Some(path) = path else { return };
 +    let (listener, _socket) = match bind_status(&path).await {
@@ -1065,16 +1069,27 @@ index 0000000..a3b8b08
 +            }
 +        };
 +        let conn_routes = routes.clone();
++        let published = published.clone();
 +        routes.sessions.spawn(async move {
 +            let service = hyper::service::service_fn(move |request: Request<Incoming>| {
 +                let routes = conn_routes.clone();
++                let published = published.clone();
 +                async move {
-+                    let response = if request.method() == Method::GET
-+                        && request.uri().path() == "/providers/rules"
-+                    {
-+                        routes.handle(request).await
-+                    } else {
-+                        reply::not_found()
++                    let response = match (request.method(), request.uri().path()) {
++                        (&Method::GET, "/providers/rules") => routes.handle(request).await,
++                        (&Method::GET, "/health") => {
++                            let active = (request.uri().query() == Some("activation=1"))
++                                .then_some(published.as_path());
++                            let state = routes.control.engine().listener_health(active).await;
++                            reply::json(&serde_json::json!({
++                                "dnsRedirectV4": state.dns_redirect_v4,
++                                "dnsRedirectV6": state.dns_redirect_v6,
++                                "serviceFault": state.service_fault,
++                                "currentProfile": state.current_profile,
++                                "fakeIp6Range": state.fake_ip6_range.map(|range| range.to_string()).unwrap_or_default()
++                            }))
++                        }
++                        _ => reply::not_found(),
 +                    };
 +                    Ok::<_, std::convert::Infallible>(response)
 +                }
@@ -1245,7 +1260,7 @@ index 14f72b1..55746d0 100644
      {
          unsafe extern "C" {
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 2fd0f50..543a887 100644
+index 3a3a0d6..c8709e3 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -22,10 +22,10 @@ stable `code` and are returned by

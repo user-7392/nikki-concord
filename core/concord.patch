@@ -966,23 +966,31 @@ index 6f05f9c..1ba1c0e 100644
      pub local: SocketAddr,
  }
 diff --git a/crates/config/src/dns.rs b/crates/config/src/dns.rs
-index 44a82fa..c5d38ca 100644
+index 44a82fa..cfe8ed5 100644
 --- a/crates/config/src/dns.rs
 +++ b/crates/config/src/dns.rs
-@@ -571,9 +571,9 @@ impl DnsConfig {
+@@ -448,6 +448,7 @@ pub struct DnsConfig {
+     pub cache_algorithm: CacheAlgorithm,
+     pub cache_max_size: i32,
+     pub fake_ip_range6: Option<IpCidr>,
++    pub fake_ip_range6_error: Option<ConfigError>,
+     pub proxy_server_nameserver_policy: Vec<PolicyEntry>,
+     pub listen: String,
+     pub listen_routing_mark: u32,
+@@ -571,9 +572,9 @@ impl DnsConfig {
          Ok(DnsConfig::read(map, ipv6)?.0)
      }
  
 -    /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
 -    /// out of range takes its default, returned as a note. `append-system`, a key a host sets
 -    /// for its user, puts `system://` last in `nameserver`, as the modules left it.
-+    /// A disabled startup tolerates an invalid `fake-ip-range6` as mihomo does. Keep a valid
-+    /// range when DNS IPv6 is enabled so the host can switch global IPv6 on without a reload.
++    /// With global IPv6 disabled, defer malformed range errors until the host enables IPv6.
++    /// Keep the parsed range when DNS IPv6 is enabled so activation can reuse it.
 +    /// `append-system` puts `system://` last in `nameserver`.
      pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
          let defaults = dns_defaults();
          let mut notes = Vec::new();
-@@ -654,16 +654,18 @@ impl DnsConfig {
+@@ -654,16 +655,22 @@ impl DnsConfig {
              }
          }
          dns.fake_ip_range = fake_ip_range(&f.string("fake-ip-range")?, "fake-ip-range", true)?;
@@ -991,10 +999,14 @@ index 44a82fa..c5d38ca 100644
 -            dns.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
 -        }
 +        let range6 = fake_ip_range(&f.string("fake-ip-range6")?, "fake-ip-range6", false);
-+        dns.fake_ip_range6 = match (ipv6, dns.ipv6) {
-+            (true, _) => range6?,
-+            (false, true) => range6.unwrap_or_default(),
-+            _ => None,
++        dns.fake_ip_range6 = match range6 {
++            Ok(range) if ipv6 || dns.ipv6 => range,
++            Ok(_) => None,
++            Err(error) if ipv6 => return Err(error),
++            Err(error) => {
++                dns.fake_ip_range6_error = Some(error);
++                None
++            }
 +        };
          dns.fake_ip_filter = f.strings("fake-ip-filter")?;
          if dns.enhanced_mode == EnhancedMode::FakeIp {
@@ -1002,11 +1014,11 @@ index 44a82fa..c5d38ca 100644
                  dns.fake_ip_filter_rules = fake_ip_rules(&dns.fake_ip_filter)?;
              }
 -            if dns.fake_ip_range.is_none() && dns.fake_ip_range6.is_none() {
-+            if dns.fake_ip_range.is_none() && (!ipv6 || dns.fake_ip_range6.is_none()) {
++            if dns.fake_ip_range.is_none() && (!ipv6 || !dns.ipv6 || dns.fake_ip_range6.is_none()) {
                  return Err(ConfigError::new(
                      "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode",
                  ));
-@@ -754,6 +756,17 @@ mod tests {
+@@ -754,6 +761,17 @@ mod tests {
          assert!(DnsConfig::from_map(&map, true).is_err());
      }
  
@@ -1406,7 +1418,7 @@ index 21f8344..1abe100 100644
      let connections = rig.call("GET", "/connections", None).await.json();
      for key in ["downloadTotal", "uploadTotal", "connections", "memory"] {
 diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
-index f7e857c..29d6f3c 100644
+index f7e857c..8cd5f77 100644
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
 @@ -244,12 +244,12 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
@@ -1439,20 +1451,25 @@ index f7e857c..29d6f3c 100644
              }
              if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
                  return Err(DnsError::config(
-@@ -335,11 +339,10 @@ impl Resolver {
+@@ -335,12 +339,14 @@ impl Resolver {
              Group::new(parts, Arc::clone(events))
          };
  
 -        let ipv6 = config.ipv6 && deps.ipv6;
-         let enhancer = if config.enable {
+-        let enhancer = if config.enable {
 -            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
++        let mut enhancer = if config.enable {
 +            enhancer(config, deps.ipv6, deps.store_fake_ip, deps.rules.as_ref())?
          } else {
 -            Enhancer::plain(config.use_hosts, ipv6)
 +            Enhancer::plain(config.use_hosts, config.ipv6)
          };
++        if let Some(error) = &config.fake_ip_range6_error {
++            enhancer.pool6_error = Some(DnsError::config(error.to_string()));
++        }
          let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
  
+         if !config.enable {
 diff --git a/crates/dns/src/engine.rs b/crates/dns/src/engine.rs
 index d89c701..29c20a6 100644
 --- a/crates/dns/src/engine.rs
@@ -1567,6 +1584,79 @@ index 56a493a..a9487ad 100644
              msg::strip_ipv6_hints(&mut resp);
          }
          Ok(resp)
+diff --git a/crates/dns/src/fakeip.rs b/crates/dns/src/fakeip.rs
+index 23fd766..f9d2544 100644
+--- a/crates/dns/src/fakeip.rs
++++ b/crates/dns/src/fakeip.rs
+@@ -57,22 +57,8 @@ impl FakeIpPool {
+     }
+ 
+     pub fn with_size(network: IpCidr, size: usize) -> Result<Self, DnsError> {
++        let (gateway, first, last) = Self::range(network)?;
+         let v6 = !network.is_ipv4();
+-        let width: u32 = if v6 { 128 } else { 32 };
+-        let prefix = u32::from(network.prefix).min(width);
+-        let host_bits = width - prefix;
+-        let span = if host_bits >= 128 {
+-            u128::MAX
+-        } else {
+-            (1u128 << host_bits) - 1
+-        };
+-        let base = to_bits(network.addr) & !span;
+-        let gateway = base.saturating_add(1);
+-        let first = gateway.saturating_add(3);
+-        let last = base | span;
+-        if first >= last {
+-            return Err(DnsError::config("ipnet don't have valid ip"));
+-        }
+         Ok(FakeIpPool {
+             v6,
+             network,
+@@ -91,6 +77,30 @@ impl FakeIpPool {
+         })
+     }
+ 
++    pub fn validate_range(network: IpCidr) -> Result<(), DnsError> {
++        Self::range(network).map(drop)
++    }
++
++    fn range(network: IpCidr) -> Result<(u128, u128, u128), DnsError> {
++        let v6 = !network.is_ipv4();
++        let width: u32 = if v6 { 128 } else { 32 };
++        let prefix = u32::from(network.prefix).min(width);
++        let host_bits = width - prefix;
++        let span = if host_bits >= 128 {
++            u128::MAX
++        } else {
++            (1u128 << host_bits) - 1
++        };
++        let base = to_bits(network.addr) & !span;
++        let gateway = base.saturating_add(1);
++        let first = gateway.saturating_add(3);
++        let last = base | span;
++        if first >= last {
++            return Err(DnsError::config("ipnet don't have valid ip"));
++        }
++        Ok((gateway, first, last))
++    }
++
+     pub fn gateway(&self) -> IpAddr {
+         from_bits(self.gateway, self.v6)
+     }
+@@ -103,6 +113,13 @@ impl FakeIpPool {
+         self.network
+     }
+ 
++    pub fn normalized_network(&self) -> IpCidr {
++        IpCidr {
++            addr: from_bits(self.first - 4, self.v6),
++            prefix: self.network.prefix,
++        }
++    }
++
+     pub fn lookup(&self, host: &str) -> Option<IpAddr> {
+         let host = host.to_ascii_lowercase();
+         let mut state = lock(&self.state);
 diff --git a/crates/dns/src/scripted.rs b/crates/dns/src/scripted.rs
 index 3728761..ea5d932 100644
 --- a/crates/dns/src/scripted.rs
@@ -1701,7 +1791,7 @@ index ba4f901..e4edd06 100644
          })
      };
 diff --git a/crates/engine/src/dns_server.rs b/crates/engine/src/dns_server.rs
-index 53c2c58..66794aa 100644
+index 53c2c58..57552fd 100644
 --- a/crates/engine/src/dns_server.rs
 +++ b/crates/engine/src/dns_server.rs
 @@ -9,17 +9,19 @@ use concord_dns::{Admission, Resolver, admit};
@@ -1736,7 +1826,7 @@ index 53c2c58..66794aa 100644
      let full = match address.strip_prefix(':') {
          Some(port) => format!("[::]:{port}"),
          None => address.to_string(),
-@@ -60,38 +62,51 @@ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io
+@@ -60,38 +62,56 @@ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io
  
  impl DnsServer {
      pub fn start(
@@ -1792,6 +1882,11 @@ index 53c2c58..66794aa 100644
  
 -    pub fn mark(&self) -> u32 {
 -        self.mark
++    pub fn redirect_families(&self) -> (bool, bool) {
++        let wildcard = self.address.ip().is_unspecified() && self.address.port() != 0;
++        (wildcard, wildcard && self.address.is_ipv6())
++    }
++
 +    pub async fn stop(&self) {
 +        self.stop.cancel();
 +        self.running.close();
@@ -1799,7 +1894,7 @@ index 53c2c58..66794aa 100644
      }
  
      pub fn set_resolver(&self, resolver: Arc<Resolver>) {
-@@ -100,7 +115,12 @@ impl DnsServer {
+@@ -100,7 +120,12 @@ impl DnsServer {
  }
  
  /// Runs on `tasks`, whose stop is the server's, as are the answers it starts.
@@ -1813,7 +1908,7 @@ index 53c2c58..66794aa 100644
      let mut buf = vec![0u8; MAX_DATAGRAM];
      loop {
          let received = socket.recv_from(&mut buf).await;
-@@ -112,7 +132,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
+@@ -112,7 +137,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
          };
          let resolver = resolver.load_full();
          let socket = socket.clone();
@@ -1822,7 +1917,7 @@ index 53c2c58..66794aa 100644
              let answer = match admit(&query) {
                  Admission::Ignore => return,
                  Admission::Reply(reply) => Some(reply),
-@@ -121,18 +141,23 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
+@@ -121,18 +146,23 @@ async fn serve_udp(socket: Arc<UdpSocket>, resolver: Arc<ArcSwap<Resolver>>, tas
              if let Some(answer) = answer {
                  let _ = socket.send_to(&answer, peer).await;
              }
@@ -1851,7 +1946,7 @@ index 53c2c58..66794aa 100644
              Err(err) => {
                  tracing::debug!("[DNS] accept: {err}");
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 63fc7f0..81131e3 100644
+index 63fc7f0..36a6562 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -22,7 +22,7 @@ use concord_platform::{HomeDir, Platform, mmap};
@@ -2115,7 +2210,7 @@ index 63fc7f0..81131e3 100644
              }
          };
          self.own.spawn_to_end(update);
-@@ -688,8 +549,11 @@ impl Engine {
+@@ -688,8 +549,14 @@ impl Engine {
              let mut slot = self.tun.lock().await;
              self.close_tun(&mut slot).await;
          }
@@ -2125,10 +2220,13 @@ index 63fc7f0..81131e3 100644
 +        if let Some(previous) = self.shared.rule_providers.load_full() {
 +            previous.retire().await;
 +        }
++        if let Some(previous) = self.runtime() {
++            previous.outbounds.retire_providers().await;
++        }
          self.shared.rule_providers.store(None);
          if let Some(applied) = state.take() {
              applied.stop.cancel();
-@@ -709,7 +573,11 @@ impl Engine {
+@@ -709,7 +576,11 @@ impl Engine {
              );
          }
          self.tasks.reopen();
@@ -2142,7 +2240,7 @@ index 63fc7f0..81131e3 100644
  }
  
 diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
-index 8bd3a00..0589d29 100644
+index 8bd3a00..a126598 100644
 --- a/crates/engine/src/engine/providers.rs
 +++ b/crates/engine/src/engine/providers.rs
 @@ -60,16 +60,36 @@ impl Providers<'_> {
@@ -2206,6 +2304,17 @@ index 8bd3a00..0589d29 100644
              outcome.map_err(|err| update_failure(name, err))?;
              self.refresh_route();
              return Ok(());
+@@ -211,7 +230,9 @@ fn proxy_update_failure(name: &str, err: ProviderError) -> Failure {
+         ProviderError::Updating => return updating_failure(name),
+         ProviderError::Status(_) => false,
+         ProviderError::Fetch(fetch) => fetch.kind == FetchErrorKind::Timeout,
+-        ProviderError::Content(_) | ProviderError::Io(_) => return update_failure(name, err),
++        ProviderError::Content(_) | ProviderError::Io(_) | ProviderError::Retired => {
++            return update_failure(name, err);
++        }
+     };
+     Failure::Request {
+         provider: Some(name.to_string()),
 diff --git a/crates/engine/src/engine/reconcile.rs b/crates/engine/src/engine/reconcile.rs
 index c1fb42a..82d8eda 100644
 --- a/crates/engine/src/engine/reconcile.rs
@@ -2281,10 +2390,10 @@ index c1fb42a..82d8eda 100644
              self.close_tun(&mut slot).await;
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
-index 0000000..7d59e5a
+index 0000000..8f40c66
 --- /dev/null
 +++ b/crates/engine/src/engine/setup.rs
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,251 @@
 +use std::collections::BTreeMap;
 +use std::sync::Arc;
 +use std::sync::atomic::Ordering;
@@ -2433,6 +2542,9 @@ index 0000000..7d59e5a
 +
 +        if let Some(previous) = self.shared.rule_providers.load_full() {
 +            previous.retire().await;
++        }
++        if let Some(previous) = self.runtime() {
++            previous.outbounds.retire_providers().await;
 +        }
 +        if let Some(old) = state.take() {
 +            old.stop.cancel();
@@ -2881,10 +2993,20 @@ index 953888e..bb686f6 100644
      mode: TunnelMode,
      log_level: LogLevel,
 diff --git a/crates/engine/src/engine/views.rs b/crates/engine/src/engine/views.rs
-index 4de5520..622ecd0 100644
+index 4de5520..0391aec 100644
 --- a/crates/engine/src/engine/views.rs
 +++ b/crates/engine/src/engine/views.rs
-@@ -129,14 +129,28 @@ impl Engine {
+@@ -7,7 +7,8 @@ use crate::apply;
+ use crate::faults::ServiceFault;
+ use crate::lan;
+ use crate::views::{
+-    Capabilities, Features, GeneralView, MemoryStats, RuleView, TunView, WarningView,
++    Capabilities, Features, GeneralView, ListenerHealth, MemoryStats, RuleView, TunView,
++    WarningView,
+ };
+ 
+ impl Engine {
+@@ -129,14 +130,28 @@ impl Engine {
          runtime
              .program
              .rules()
@@ -2914,15 +3036,62 @@ index 4de5520..622ecd0 100644
      pub fn warnings(&self) -> Vec<WarningView> {
          (**self.warnings.load()).clone()
      }
+@@ -150,6 +165,46 @@ impl Engine {
+         self.faults.list()
+     }
+ 
++    /// Waits for reconciliation before reporting whether the DNS listener accepts
++    /// IPv4 and IPv6 redirects and whether any configured listener failed.
++    pub async fn listener_health(&self, published: Option<&std::path::Path>) -> ListenerHealth {
++        let _state = self.state.lock().await;
++        let running = self.is_running();
++        let (dns_redirect_v4, dns_redirect_v6) = if running {
++            self.dns_server.lock().await.as_ref().map_or(
++                (false, false),
++                crate::dns_server::DnsServer::redirect_families,
++            )
++        } else {
++            (false, false)
++        };
++        let current_profile = running
++            && published.is_some_and(|published| {
++                self.home().is_some_and(|home| {
++                    match (home.read("config.yaml"), std::fs::read(published)) {
++                        (Ok(active), Ok(expected)) => active == expected,
++                        _ => false,
++                    }
++                })
++            });
++        let fake_ip6_range = if current_profile {
++            self.runtime().and_then(|runtime| {
++                runtime.dns.fake_ip_pools().find_map(|(_, pool)| {
++                    (!pool.network().is_ipv4()).then(|| pool.normalized_network())
++                })
++            })
++        } else {
++            None
++        };
++        ListenerHealth {
++            dns_redirect_v4,
++            dns_redirect_v6,
++            current_profile,
++            fake_ip6_range,
++            service_fault: !self.faults().is_empty(),
++        }
++    }
++
+     pub fn tun_fault(&self) -> Option<ServiceFault> {
+         self.faults.tun()
+     }
 diff --git a/crates/engine/src/error.rs b/crates/engine/src/error.rs
-index 1db9e30..bbe63e1 100644
+index 1db9e30..9bd54e7 100644
 --- a/crates/engine/src/error.rs
 +++ b/crates/engine/src/error.rs
 @@ -104,6 +104,8 @@ pub(crate) enum RuleLoadError {
      Parse(#[from] RuleSetError),
      #[error(transparent)]
      Write(std::io::Error),
-+    #[error("rule provider belongs to a replaced configuration")]
++    #[error("{}", concord_common::SUPERSEDED)]
 +    Retired,
      #[error(transparent)]
      Pull(#[from] ResourceError),
@@ -3038,7 +3207,7 @@ index 73b1ba8..571f80c 100644
          })
      }
 diff --git a/crates/engine/src/ops.rs b/crates/engine/src/ops.rs
-index b2873cc..7197cc4 100644
+index b2873cc..663c1a5 100644
 --- a/crates/engine/src/ops.rs
 +++ b/crates/engine/src/ops.rs
 @@ -2,6 +2,7 @@ use std::any::Any;
@@ -3065,10 +3234,27 @@ index b2873cc..7197cc4 100644
      on_parse_stack(move || {
          let raw = parse_raw(&read_file(&path)?).map_err(Failure::Config)?;
          let options = LoadOptions {
-@@ -84,6 +94,32 @@ pub async fn check_config(path: String, android: bool) -> Result<Vec<WarningView
+@@ -84,6 +94,49 @@ pub async fn check_config(path: String, android: bool) -> Result<Vec<WarningView
              ..LoadOptions::default()
          };
          let profile = load_raw(raw, &options).map_err(Failure::Config)?;
++        if profile.dns.enable
++            && profile.dns.enhanced_mode == concord_config::dns::EnhancedMode::FakeIp
++        {
++            let ipv6 = profile.general.ipv6 && profile.dns.ipv6;
++            for (key, range) in [
++                ("fake-ip-range", profile.dns.fake_ip_range),
++                (
++                    "fake-ip-range6",
++                    profile.dns.fake_ip_range6.filter(|_| ipv6),
++                ),
++            ] {
++                if let Some(range) = range {
++                    concord_dns::FakeIpPool::validate_range(range)
++                        .map_err(|err| Failure::ConfigRejected(format!("dns.{key}: {err}")))?;
++                }
++            }
++        }
 +        if let Some(root) = home {
 +            let home = HomeDir::new(root);
 +            let proxy_paths = profile.proxy_providers.iter().filter_map(|provider| {
@@ -3098,28 +3284,76 @@ index b2873cc..7197cc4 100644
          Ok(crate::views::warning_views(&profile, android))
      })
      .await?
+@@ -255,6 +308,34 @@ mod tests {
+         assert!(check_config(bad, false).await.is_err());
+     }
+ 
++    #[tokio::test]
++    async fn preflight_rejects_unusable_fake_ip_pools() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("config.yaml");
++        for (dns_ipv6, v4, v6, expected) in [
++            (true, "198.18.0.1/16", "fd00::/128", "dns.fake-ip-range6"),
++            (false, "", "fd00::/64", "both empty"),
++            (true, "", "fd00::/64", ""),
++        ] {
++            std::fs::write(
++                &path,
++                format!(
++                    "ipv6: true\ndns: {{enable: true, ipv6: {dns_ipv6}, enhanced-mode: fake-ip, fake-ip-range: '{v4}', fake-ip-range6: '{v6}'}}\n"
++                ),
++            )
++            .unwrap();
++            let outcome = check_config(path.to_string_lossy().into_owned(), false).await;
++            if expected.is_empty() {
++                assert!(outcome.is_ok(), "{outcome:?}");
++            } else {
++                assert!(
++                    outcome.unwrap_err().to_string().contains(expected),
++                    "{expected}"
++                );
++            }
++        }
++    }
++
+     #[test]
+     fn a_missing_file_reads_like_the_other_core() {
+         let failure = read_file("/definitely/not/here").unwrap_err();
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..4fa7f8f 100644
+index 5e69820..3a8c400 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
-@@ -57,7 +57,15 @@ pub(crate) struct RuleProvider {
-     updated_at: Mutex<Option<SystemTime>>,
-     hash: Mutex<Option<Hash>>,
-     updating: AtomicBool,
--    gate: tokio::sync::Mutex<()>,
-+    gate: Arc<tokio::sync::Mutex<()>>,
+@@ -1,5 +1,5 @@
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, SystemTime};
+ 
+@@ -28,6 +28,11 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
+ 
+ type Hash = [u8; 16];
+ 
++enum Publication {
++    Initial(Option<SystemTime>),
++    Refresh { cache: bool },
 +}
 +
-+pub(crate) struct RuleUpdate<'a>(&'a AtomicBool);
-+
-+impl Drop for RuleUpdate<'_> {
-+    fn drop(&mut self) {
-+        self.0.store(false, Ordering::Release);
-+    }
+ pub(crate) fn rule_set_request(url: &str) -> FetchRequest {
+     FetchRequest {
+         url: url.to_string(),
+@@ -56,8 +61,8 @@ pub(crate) struct RuleProvider {
+     path: Option<PathBuf>,
+     updated_at: Mutex<Option<SystemTime>>,
+     hash: Mutex<Option<Hash>>,
+-    updating: AtomicBool,
+-    gate: tokio::sync::Mutex<()>,
++    updating: tokio::sync::Mutex<()>,
++    gate: Arc<tokio::sync::Mutex<()>>,
  }
  
  pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
-@@ -124,6 +132,7 @@ pub(crate) struct RuleProviders {
+@@ -124,6 +129,7 @@ pub(crate) struct RuleProviders {
      fetcher: Arc<dyn Fetcher>,
      events: Arc<dyn EventSink>,
      route: Arc<RouteCounters>,
@@ -3127,16 +3361,18 @@ index 5e69820..4fa7f8f 100644
  }
  
  impl RuleProviders {
-@@ -159,7 +168,7 @@ impl RuleProviders {
+@@ -158,8 +164,8 @@ impl RuleProviders {
+                 path,
                  updated_at: Mutex::new(None),
                  hash: Mutex::new(None),
-                 updating: AtomicBool::new(false),
+-                updating: AtomicBool::new(false),
 -                gate: tokio::sync::Mutex::new(()),
++                updating: tokio::sync::Mutex::new(()),
 +                gate: Arc::new(tokio::sync::Mutex::new(())),
              }));
          }
          Ok(RuleProviders {
-@@ -170,6 +179,7 @@ impl RuleProviders {
+@@ -170,6 +176,7 @@ impl RuleProviders {
              fetcher,
              events,
              route,
@@ -3144,7 +3380,7 @@ index 5e69820..4fa7f8f 100644
          })
      }
  
-@@ -214,12 +224,12 @@ impl RuleProviders {
+@@ -214,12 +221,12 @@ impl RuleProviders {
          }
      }
  
@@ -3159,7 +3395,7 @@ index 5e69820..4fa7f8f 100644
          let behavior = behavior_of(provider.def.behavior);
          let format = Format::from(provider.def.format);
          let mut bytes = bytes;
-@@ -242,40 +252,65 @@ impl RuleProviders {
+@@ -242,40 +249,74 @@ impl RuleProviders {
          for warning in &parsed.warnings {
              tracing::warn!("[Provider] {}: {warning}", provider.def.name);
          }
@@ -3179,17 +3415,27 @@ index 5e69820..4fa7f8f 100644
 -        provider: &RuleProvider,
 +        provider: &Arc<RuleProvider>,
          bytes: Vec<u8>,
-         update_file: bool,
+-        update_file: bool,
++        publication: Publication,
      ) -> Result<Refresh, RuleLoadError> {
 -        let _gate = provider.gate.lock().await;
-+        let gate = provider.gate.clone().lock_owned().await;
-         let hash = md5_of(&bytes);
+-        let hash = md5_of(&bytes);
 -        if provider.holds(hash) {
 -            if let (true, Some(path)) = (update_file, provider.path.clone()) {
 -                let _ = tokio::task::spawn_blocking(move || touch(&path)).await;
--            }
++        let gate = provider.gate.clone().lock_owned().await;
++        let (at, write_cache) = match publication {
++            Publication::Initial(at) => {
++                if lock(&provider.hash).is_some() {
++                    return Ok(Refresh::Unchanged);
++                }
++                (at, false)
+             }
 -            provider.remember(None, SystemTime::now());
 -            return Ok(Refresh::Unchanged);
++            Publication::Refresh { cache } => (None, cache),
++        };
++        let hash = md5_of(&bytes);
 +        let update = if provider.holds(hash) {
 +            None
 +        } else {
@@ -3205,7 +3451,7 @@ index 5e69820..4fa7f8f 100644
 -            tokio::task::spawn_blocking(move || home.write_atomic(&path, &bytes))
 -                .await?
 -                .map_err(RuleLoadError::Write)?;
-+        let path = provider.path.clone().filter(|_| update_file);
++        let path = provider.path.clone().filter(|_| write_cache);
 +        let writes_cache = path.is_some();
 +        let path = path.map(|path| (self.home.clone(), path));
 +        let provider = provider.clone();
@@ -3217,7 +3463,7 @@ index 5e69820..4fa7f8f 100644
 +                if let Some((_, path)) = path.as_ref() {
 +                    touch(path);
 +                }
-+                provider.remember(None, SystemTime::now());
++                provider.remember(None, at.unwrap_or_else(SystemTime::now));
 +                return Ok(Refresh::Unchanged);
 +            };
 +            if let Some((home, path)) = path {
@@ -3225,7 +3471,7 @@ index 5e69820..4fa7f8f 100644
 +                    .map_err(RuleLoadError::Write)?;
 +            }
 +            provider.handle.store(set);
-+            provider.remember(Some(hash), SystemTime::now());
++            provider.remember(Some(hash), at.unwrap_or_else(SystemTime::now));
 +            route.moved();
 +            Ok(Refresh::Updated)
 +        };
@@ -3245,7 +3491,19 @@ index 5e69820..4fa7f8f 100644
          if let RuleSource::Inline { payload } = &provider.def.source {
              let parsed = self.parse_entries(provider, payload).await;
              for warning in &parsed.warnings {
-@@ -299,12 +334,11 @@ impl RuleProviders {
+@@ -290,7 +331,10 @@ impl RuleProviders {
+             for warning in &parsed.warnings {
+                 tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+             }
+-            provider.handle.store(parsed.set);
++            let _gate = provider.gate.lock().await;
++            if lock(&provider.hash).is_none() {
++                provider.handle.store(parsed.set);
++            }
+         }
+         if let Some(path) = &provider.path
+             && let Ok(bytes) = tokio::fs::read(path).await
+@@ -299,11 +343,10 @@ impl RuleProviders {
                  .await
                  .and_then(|meta| meta.modified())
                  .ok();
@@ -3254,15 +3512,25 @@ index 5e69820..4fa7f8f 100644
 -                provider.remember(None, at);
 -            }
 -            match loaded {
-+            match self.load_buf(provider, bytes, false).await {
++            match self
++                .load_buf(provider, bytes, Publication::Initial(modified))
++                .await
++            {
                  Ok(_) => {
-+                    if let Some(at) = modified {
-+                        provider.remember(None, at);
-+                    }
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
+@@ -313,11 +356,18 @@ impl RuleProviders {
                  }
-@@ -317,7 +351,7 @@ impl RuleProviders {
+             }
+         }
++        let _claim = provider.updating.lock().await;
++        {
++            let _gate = provider.gate.lock().await;
++            if lock(&provider.hash).is_some() {
++                return Ok(false);
++            }
++        }
+         Ok(self.pull(provider).await.map(|_| false)?)
      }
  
      /// mihomo's `Fetcher.Update`.
@@ -3271,7 +3539,15 @@ index 5e69820..4fa7f8f 100644
          let (bytes, update_file) = match &provider.def.source {
              RuleSource::Inline { .. } => {
                  provider.remember(None, SystemTime::now());
-@@ -366,7 +400,7 @@ impl RuleProviders {
+@@ -359,19 +409,22 @@ impl RuleProviders {
+                 (bytes, true)
+             }
+         };
+-        self.load_buf(provider, bytes, update_file)
++        self.load_buf(provider, bytes, Publication::Refresh { cache: update_file })
+             .await
+             .map_err(|err| ResourceError::Load(Box::new(err)))
+     }
  
      pub async fn side_load(
          &self,
@@ -3279,8 +3555,19 @@ index 5e69820..4fa7f8f 100644
 +        provider: &Arc<RuleProvider>,
          bytes: Vec<u8>,
      ) -> Result<(), RuleLoadError> {
-         self.reported(provider, self.load_buf(provider, bytes, true))
-@@ -395,12 +429,11 @@ impl RuleProviders {
+-        self.reported(provider, self.load_buf(provider, bytes, true))
+-            .await
+-            .map(|_| ())
++        self.reported(
++            provider,
++            self.load_buf(provider, bytes, Publication::Refresh { cache: true }),
++        )
++        .await
++        .map(|_| ())
+     }
+ 
+     fn report(&self, provider: &RuleProvider, phase: ResourcePhase) {
+@@ -395,12 +448,8 @@ impl RuleProviders {
          outcome
      }
  
@@ -3290,15 +3577,12 @@ index 5e69820..4fa7f8f 100644
 -
 -    pub fn release(&self, provider: &RuleProvider) {
 -        provider.updating.store(false, Ordering::Release);
-+    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<RuleUpdate<'a>> {
-+        if provider.updating.swap(true, Ordering::AcqRel) {
-+            return None;
-+        }
-+        Some(RuleUpdate(&provider.updating))
++    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<tokio::sync::MutexGuard<'a, ()>> {
++        provider.updating.try_lock().ok()
      }
  
      /// `answered` holds back every step of each first load, as
-@@ -428,7 +461,7 @@ impl RuleProviders {
+@@ -428,7 +477,7 @@ impl RuleProviders {
  
      async fn run(
          &self,
@@ -3307,7 +3591,7 @@ index 5e69820..4fa7f8f 100644
          answered: &CancellationToken,
          loading: &AtomicUsize,
          stop: &CancellationToken,
-@@ -500,15 +533,14 @@ impl RuleProviders {
+@@ -500,15 +549,14 @@ impl RuleProviders {
          }
      }
  
@@ -3363,10 +3647,25 @@ index f0525a7..8d25d48 100644
                  auto_route: None,
              }),
 diff --git a/crates/engine/src/views.rs b/crates/engine/src/views.rs
-index 0f29ac2..0023de5 100644
+index 0f29ac2..2c21f5e 100644
 --- a/crates/engine/src/views.rs
 +++ b/crates/engine/src/views.rs
-@@ -99,6 +99,7 @@ pub struct RuleView {
+@@ -4,6 +4,14 @@ use concord_config::tun::TunConfig;
+ use concord_tun::{Congestion, TunDevice};
+ use serde::Serialize;
+ 
++pub struct ListenerHealth {
++    pub dns_redirect_v4: bool,
++    pub dns_redirect_v6: bool,
++    pub service_fault: bool,
++    pub current_profile: bool,
++    pub fake_ip6_range: Option<concord_config::net::IpCidr>,
++}
++
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct MemoryStats {
+     pub rss: u64,
+@@ -99,6 +107,7 @@ pub struct RuleView {
      pub kind: String,
      pub payload: String,
      pub target: String,
@@ -3896,6 +4195,315 @@ index a3ff4c6..dd9cc91 100644
          device: Some("utun-k".into()),
          auto_route: Some(false),
      });
+diff --git a/crates/group/src/error.rs b/crates/group/src/error.rs
+index f62140d..434f567 100644
+--- a/crates/group/src/error.rs
++++ b/crates/group/src/error.rs
+@@ -70,6 +70,8 @@ pub enum ProviderError {
+     NotFound,
+     #[error("external provider is updating")]
+     Updating,
++    #[error("{}", concord_common::SUPERSEDED)]
++    Retired,
+ }
+ 
+ impl ProviderError {
+diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
+index a5ca840..e9b29e1 100644
+--- a/crates/group/src/outbounds.rs
++++ b/crates/group/src/outbounds.rs
+@@ -411,6 +411,11 @@ impl Outbounds {
+             .flatten()
+     }
+ 
++    /// Prevent older provider requests from replacing the next profile's cache.
++    pub async fn retire_providers(&self) {
++        *self.shared.provider_retired.lock().await = true;
++    }
++
+     /// `answered` holds back the outcome of each provider's first load; see
+     /// `provider::run`.
+     pub fn start_background(
+diff --git a/crates/group/src/provider/mod.rs b/crates/group/src/provider/mod.rs
+index d6572c5..e9dc15b 100644
+--- a/crates/group/src/provider/mod.rs
++++ b/crates/group/src/provider/mod.rs
+@@ -2,7 +2,6 @@ mod info;
+ mod nodes;
+ 
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ use std::time::{Duration, SystemTime};
+ 
+@@ -88,8 +87,8 @@ pub struct ProxyProvider {
+     vehicle: Vehicle,
+     nodes: ArcSwap<ProviderNodes>,
+     state: Mutex<State>,
+-    gate: tokio::sync::Mutex<()>,
+-    updating: AtomicBool,
++    gate: Arc<tokio::sync::Mutex<()>>,
++    updating: tokio::sync::Mutex<()>,
+     check: Arc<Check>,
+     shared: Arc<Shared>,
+ }
+@@ -225,8 +224,8 @@ impl ProxyProvider {
+                         .then(SystemTime::now),
+                     ..State::default()
+                 }),
+-                gate: tokio::sync::Mutex::new(()),
+-                updating: AtomicBool::new(false),
++                gate: Arc::new(tokio::sync::Mutex::new(())),
++                updating: tokio::sync::Mutex::new(()),
+                 check: Check::new(params, Source::Provider(weak.clone())),
+                 shared,
+             }
+@@ -317,7 +316,7 @@ impl ProxyProvider {
+         }
+     }
+ 
+-    async fn read_vehicle(&self) -> Result<(Vec<u8>, Hash), ProviderError> {
++    async fn read_vehicle(self: &Arc<Self>) -> Result<(Vec<u8>, Hash), ProviderError> {
+         let (url, proxy, headers, size_limit) = match &self.vehicle {
+             Vehicle::File { path } => {
+                 let (home, path) = (self.shared.home.clone(), path.clone());
+@@ -356,8 +355,15 @@ impl ProxyProvider {
+             .header("subscription-userinfo")
+             .filter(|text| !text.is_empty())
+         {
+-            self.state().info = Some(SubscriptionInfo::parse(userinfo));
+-            self.save_info(userinfo);
++            let generation = self.publication().await?;
++            let provider = self.clone();
++            let userinfo = userinfo.to_owned();
++            blocking(move || {
++                let _generation = generation;
++                provider.state().info = Some(SubscriptionInfo::parse(&userinfo));
++                provider.save_info(&userinfo);
++            })
++            .await?;
+         }
+         if !(200..=299).contains(&response.status) {
+             return Err(ProviderError::status(response.status));
+@@ -418,59 +424,75 @@ impl ProxyProvider {
+         self.shared.request_refresh();
+     }
+ 
++    async fn publication(&self) -> Result<tokio::sync::OwnedMutexGuard<bool>, ProviderError> {
++        let generation = self.shared.provider_retired.clone().lock_owned().await;
++        if *generation {
++            return Err(ProviderError::Retired);
++        }
++        Ok(generation)
++    }
++
+     async fn load_buf(
+-        &self,
++        self: &Arc<Self>,
+         bytes: Vec<u8>,
+         hash: Hash,
+         update_file: bool,
+     ) -> Result<Refresh, ProviderError> {
+-        let _gate = self.gate.lock().await;
+-        if self.state().hash == Some(hash) {
+-            if update_file {
+-                self.touch_file().await;
+-            }
+-            let mut state = self.state();
+-            state.updated_at = Some(SystemTime::now());
+-            state.failures = 0;
+-            return Ok(Refresh::Unchanged);
+-        }
+-        let items = match self.parse(bytes.clone()).await {
+-            Ok(items) => items,
+-            Err(err) => {
++        let gate = self.gate.clone().lock_owned().await;
++        let items = if self.state().hash == Some(hash) {
++            None
++        } else {
++            Some(self.parse(bytes.clone()).await.inspect_err(|_| {
+                 self.state().failures += 1;
+-                return Err(err);
++            })?)
++        };
++        let generation = self.publication().await?;
++        let provider = self.clone();
++        let path = self.file_path().filter(|_| update_file).cloned();
++        let writes_file = path.is_some();
++        let commit = move || {
++            // The blocking commit must finish even if its caller stops waiting.
++            let (_gate, _generation) = (gate, generation);
++            if let Some(path) = path {
++                if items.is_some() {
++                    provider
++                        .shared
++                        .home
++                        .write_atomic(&path, &bytes)
++                        .map_err(|err| ProviderError::Io(err.to_string()))?;
++                } else {
++                    let _ = std::fs::OpenOptions::new()
++                        .write(true)
++                        .open(path)
++                        .and_then(|file| file.set_modified(SystemTime::now()));
++                }
++            }
++            {
++                let mut state = provider.state();
++                state.updated_at = Some(SystemTime::now());
++                state.hash = Some(hash);
++                state.failures = 0;
++            }
++            if let Some(items) = items {
++                provider.apply(items);
++                Ok(Refresh::Updated)
++            } else {
++                Ok(Refresh::Unchanged)
+             }
+         };
+-        self.state().failures = 0;
+-        if update_file && let Some(path) = self.file_path().cloned() {
+-            let home = self.shared.home.clone();
+-            blocking(move || home.write_atomic(&path, &bytes))
+-                .await?
+-                .map_err(|err| ProviderError::Io(err.to_string()))?;
+-        }
+-        {
+-            let mut state = self.state();
+-            state.updated_at = Some(SystemTime::now());
+-            state.hash = Some(hash);
++        if writes_file {
++            blocking(commit).await?
++        } else {
++            commit()
+         }
+-        self.apply(items);
+-        Ok(Refresh::Updated)
+     }
+ 
+-    async fn touch_file(&self) {
+-        let Some(path) = self.file_path().cloned() else {
+-            return;
+-        };
+-        let _ = blocking(move || {
+-            std::fs::OpenOptions::new()
+-                .write(true)
+-                .open(path)
+-                .and_then(|file| file.set_modified(SystemTime::now()))
+-        })
+-        .await;
++    async fn pull(self: &Arc<Self>) -> Result<Refresh, ProviderError> {
++        let _claim = self.updating.lock().await;
++        self.pull_claimed().await
+     }
+ 
+-    async fn pull(&self) -> Result<Refresh, ProviderError> {
++    async fn pull_claimed(self: &Arc<Self>) -> Result<Refresh, ProviderError> {
+         let (bytes, hash) = match self.read_vehicle().await {
+             Ok(read) => read,
+             Err(err) => {
+@@ -484,7 +506,8 @@ impl ProxyProvider {
+ 
+     /// Loads what is on disk, then the network if there is nothing usable.
+     /// True means the file is older than the update interval.
+-    pub async fn initial(&self) -> Result<bool, ProviderError> {
++    pub async fn initial(self: &Arc<Self>) -> Result<bool, ProviderError> {
++        let _claim = self.updating.lock().await;
+         if matches!(self.vehicle, Vehicle::Inline { .. }) {
+             return Ok(false);
+         }
+@@ -514,7 +537,7 @@ impl ProxyProvider {
+                 }
+             }
+         }
+-        self.pull().await.map(|_| false)
++        self.pull_claimed().await.map(|_| false)
+     }
+ 
+     pub fn interval(&self) -> Duration {
+@@ -522,20 +545,20 @@ impl ProxyProvider {
+     }
+ 
+     /// The manual update the host asks for. Two at once are refused.
+-    pub async fn update(&self) -> Result<(), ProviderError> {
++    pub async fn update(self: &Arc<Self>) -> Result<(), ProviderError> {
+         let _claim = self.claim()?;
+         self.reported(async {
+             if let Vehicle::Inline { .. } = self.vehicle {
+                 self.state().updated_at = Some(SystemTime::now());
+                 return Ok(Refresh::Unchanged);
+             }
+-            self.pull().await
++            self.pull_claimed().await
+         })
+         .await
+         .map(|_| ())
+     }
+ 
+-    pub async fn side_load(&self, data: &[u8]) -> Result<(), ProviderError> {
++    pub async fn side_load(self: &Arc<Self>, data: &[u8]) -> Result<(), ProviderError> {
+         let _claim = self.claim()?;
+         if let Vehicle::Inline { .. } = self.vehicle {
+             return Err(ProviderError::Io(
+@@ -567,11 +590,10 @@ impl ProxyProvider {
+         outcome
+     }
+ 
+-    fn claim(&self) -> Result<Claim<'_>, ProviderError> {
+-        if self.updating.swap(true, Ordering::AcqRel) {
+-            return Err(ProviderError::Updating);
+-        }
+-        Ok(Claim(&self.updating))
++    fn claim(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ProviderError> {
++        self.updating
++            .try_lock()
++            .map_err(|_| ProviderError::Updating)
+     }
+ 
+     /// The mapping a node of this provider was built from, with the provider's
+@@ -615,7 +637,7 @@ impl ProxyProvider {
+         .await?
+     }
+ 
+-    async fn update_with_log(&self) {
++    async fn update_with_log(self: &Arc<Self>) {
+         match self.reported(self.pull()).await {
+             Ok(Refresh::Unchanged) => {
+                 tracing::debug!("[Provider] {}'s content doesn't change", self.name);
+@@ -642,14 +664,6 @@ impl ProxyProvider {
+     }
+ }
+ 
+-struct Claim<'a>(&'a AtomicBool);
+-
+-impl Drop for Claim<'_> {
+-    fn drop(&mut self) {
+-        self.0.store(false, Ordering::Release);
+-    }
+-}
+-
+ /// Loads the provider, then keeps it fresh on its interval. The loader
+ /// slot is held for the load only. Every step of the first load waits for
+ /// `answered`, so a host hears of the provider only once the apply that made it
+diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
+index 3271eb4..ab3d265 100644
+--- a/crates/group/src/shared.rs
++++ b/crates/group/src/shared.rs
+@@ -29,6 +29,7 @@ pub(crate) struct Shared {
+     pub trust: Arc<TrustStore>,
+     pub tasks: concord_common::Tasks,
+     pub refresh: Notify,
++    pub provider_retired: Arc<tokio::sync::Mutex<bool>>,
+     loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
+     pub missing_reported: AtomicBool,
+ }
+@@ -46,6 +47,7 @@ impl Shared {
+             trust: deps.trust.clone(),
+             tasks: deps.tasks.clone(),
+             refresh: Notify::new(),
++            provider_retired: Arc::new(tokio::sync::Mutex::new(false)),
+             loop_reports: Mutex::new(HashMap::new()),
+             missing_reported: AtomicBool::new(false),
+         })
 diff --git a/crates/group/src/tests/mod.rs b/crates/group/src/tests/mod.rs
 index 4644074..b80b39d 100644
 --- a/crates/group/src/tests/mod.rs

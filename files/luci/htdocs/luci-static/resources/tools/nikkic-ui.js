@@ -863,6 +863,8 @@ function createShell(opts) {
             setLiveState(_('Update installed. Restart the service to apply it.'), 'var(--sp-warning)', false);
         } else if (st && st.state === 'rules-pending') {
             setLiveState(_('Rule sets pending') + ' (' + (st.pending || 0) + ')', 'var(--sp-warning)', true);
+        } else if (st && st.state === 'listener-unavailable') {
+            setLiveState(_('A core listener failed to start. Check the core log.'), 'var(--sp-warning)', false);
         } else if (st && st.running) {
             setLiveState(_('Core API unavailable'), 'var(--sp-warning)', false);
         } else {
@@ -1120,6 +1122,8 @@ async function saveWithSmartReload(shell, saveTask) {
             shell.setBusy(_('Reloading...'), 'var(--sp-cobalt)');
             await nikkic.reload();
             const ov = await nikkic.overview('');
+            if (ov.status?.state === 'listener-unavailable')
+                throw new Error(_('A core listener failed to start. Check the core log.'));
             shell.endBusy(ov.status);
             shell.clearSaveError();
             shell.applyWarnings(ov.warnings);

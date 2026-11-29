@@ -62,40 +62,45 @@ const editorSpec = {
                 path: nikkic.proxyProvidersDir + '/' + pp.name
             });
         });
-        files.push({ key: 'run', label: _('Profile for Startup'), path: nikkic.runProfilePath });
+        files.push({ key: 'run', label: _('Profile for Startup') + ' (' + _('Read only') + ')', path: nikkic.runProfilePath, readOnly: true });
 
         let activeFile = files[0];
         let originalContent = '';
         let loadVersion = 0;
         let pendingSave = null;
+        let needsReload = false;
 
         const shell = ui.createShell({
             activeTab: 'editor',
             showSave: true,
             onReset: function () {
-                if (textarea.disabled) return;
+                if (textarea.disabled || activeFile.readOnly) return;
                 textarea.value = originalContent;
                 updateMeta();
-                shell.setDirtyCount(0);
+                updateDirty();
             },
             onSave: function () {
                 if (textarea.disabled || pendingSave) return;
                 const version = loadVersion;
                 const path = activeFile.path;
                 const content = textarea.value;
+                const changed = !activeFile.readOnly && content !== originalContent;
+                if (!changed && !needsReload) return;
                 const save = { path: path, write: null };
                 pendingSave = save;
                 return ui.saveWithSmartReload(shell, async function () {
+                    if (!changed) return;
                     save.write = nikkic.writefile(path, content);
                     await save.write;
+                    needsReload = true;
                     if (version === loadVersion) {
                         originalContent = content;
                     }
+                }).then(function () {
+                    needsReload = false;
                 }).finally(function () {
                     pendingSave = null;
-                    if (!textarea.disabled) {
-                        shell.setDirtyCount(textarea.value !== originalContent ? 1 : 0);
-                    }
+                    if (!textarea.disabled) updateDirty();
                 });
             }
         });
@@ -114,6 +119,10 @@ const editorSpec = {
             const lines = val ? val.split('\n').length : 0;
             const bytes = new Blob([val]).size;
             metaEl.textContent = lines + ' ' + _('lines') + ' · ' + (bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes + ' B'));
+        }
+
+        function updateDirty() {
+            shell.setDirtyCount(needsReload || (!activeFile.readOnly && textarea.value !== originalContent) ? 1 : 0);
         }
 
         async function loadFile(entry) {
@@ -135,8 +144,9 @@ const editorSpec = {
             originalContent = content || '';
             textarea.value = originalContent;
             textarea.disabled = false;
+            textarea.readOnly = !!entry.readOnly;
             updateMeta();
-            shell.setDirtyCount(0);
+            updateDirty();
         }
 
         files.forEach(function (entry) {
@@ -151,16 +161,16 @@ const editorSpec = {
 
         textarea.addEventListener('input', function () {
             updateMeta();
-            shell.setDirtyCount(textarea.value !== originalContent ? 1 : 0);
+            updateDirty();
         });
         textarea.addEventListener('keydown', function (ev) {
-            if (ev.key === 'Tab') {
+            if (ev.key === 'Tab' && !textarea.readOnly) {
                 ev.preventDefault();
                 const s = textarea.selectionStart, end = textarea.selectionEnd;
                 textarea.value = textarea.value.substring(0, s) + '  ' + textarea.value.substring(end);
                 textarea.selectionStart = textarea.selectionEnd = s + 2;
                 updateMeta();
-                shell.setDirtyCount(textarea.value !== originalContent ? 1 : 0);
+                updateDirty();
             }
         });
 
