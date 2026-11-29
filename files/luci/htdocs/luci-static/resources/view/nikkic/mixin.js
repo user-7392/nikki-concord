@@ -211,21 +211,22 @@ const mixinSpec = {
 
         // Diff-only UCI save: only writes scalar options the user actually changed!
         async function commitState() {
-            Object.keys(draft.scalar).forEach(function (k) {
-                if (draft.scalar[k] !== initial.scalar[k]) {
-                    const v = String(draft.scalar[k] ?? '').trim();
+            const submitted = clone(draft);
+            Object.keys(submitted.scalar).forEach(function (k) {
+                if (submitted.scalar[k] !== initial.scalar[k]) {
+                    const v = String(submitted.scalar[k] ?? '').trim();
                     if (v === '') uci.unset('nikkic', 'mixin', k);
                     else uci.set('nikkic', 'mixin', k, v);
                 }
             });
-            Object.keys(draft.flags).forEach(function (k) {
-                if (draft.flags[k] !== initial.flags[k]) {
-                    uci.set('nikkic', 'mixin', k, draft.flags[k] ? '1' : '0');
+            Object.keys(submitted.flags).forEach(function (k) {
+                if (submitted.flags[k] !== initial.flags[k]) {
+                    uci.set('nikkic', 'mixin', k, submitted.flags[k] ? '1' : '0');
                 }
             });
-            Object.keys(draft.lists).forEach(function (k) {
-                if (JSON.stringify(draft.lists[k]) !== JSON.stringify(initial.lists[k])) {
-                    if (draft.lists[k].length) uci.set('nikkic', 'mixin', k, draft.lists[k]);
+            Object.keys(submitted.lists).forEach(function (k) {
+                if (JSON.stringify(submitted.lists[k]) !== JSON.stringify(initial.lists[k])) {
+                    if (submitted.lists[k].length) uci.set('nikkic', 'mixin', k, submitted.lists[k]);
                     else uci.unset('nikkic', 'mixin', k);
                 }
             });
@@ -236,33 +237,33 @@ const mixinSpec = {
                 rows.forEach(function (r) { writer(uci.add('nikkic', type), r); });
             }
 
-            replaceSection('authentication', draft.tables.authentication, function (sid, r) {
+            replaceSection('authentication', submitted.tables.authentication, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'username', r.username || '');
                 uci.set('nikkic', sid, 'password', r.password || '');
             });
-            replaceSection('hosts', draft.tables.hosts, function (sid, r) {
+            replaceSection('hosts', submitted.tables.hosts, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'domain_name', r.domain_name || '');
                 if (r.ip.length) uci.set('nikkic', sid, 'ip', r.ip);
             });
-            replaceSection('nameserver', draft.tables.nameserver, function (sid, r) {
+            replaceSection('nameserver', submitted.tables.nameserver, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'type', r.type || 'nameserver');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            replaceSection('proxy_server_nameserver_policy', draft.tables.proxy_server_nameserver_policy, function (sid, r) {
+            replaceSection('proxy_server_nameserver_policy', submitted.tables.proxy_server_nameserver_policy, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'matcher', r.matcher || '');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            replaceSection('nameserver_policy', draft.tables.nameserver_policy, function (sid, r) {
+            replaceSection('nameserver_policy', submitted.tables.nameserver_policy, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'matcher', r.matcher || '');
                 if (r.nameserver.length) uci.set('nikkic', sid, 'nameserver', r.nameserver);
             });
-            if (JSON.stringify(draft.tables.sniff) !== JSON.stringify(initial.tables.sniff)) {
-                draft.tables.sniff.forEach(function (r) {
+            if (JSON.stringify(submitted.tables.sniff) !== JSON.stringify(initial.tables.sniff)) {
+                submitted.tables.sniff.forEach(function (r) {
                     const sid = r.sid || uci.add('nikkic', 'sniff');
                     uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                     uci.set('nikkic', sid, 'protocol', r.protocol);
@@ -271,7 +272,7 @@ const mixinSpec = {
                     uci.set('nikkic', sid, 'overwrite_destination', r.overwrite_destination ? '1' : '0');
                 });
             }
-            replaceSection('rule_provider', draft.tables.rule_provider, function (sid, r) {
+            replaceSection('rule_provider', submitted.tables.rule_provider, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'name', r.name || '');
                 uci.set('nikkic', sid, 'type', r.type || 'http');
@@ -286,7 +287,7 @@ const mixinSpec = {
                 uci.set('nikkic', sid, 'file_format', r.file_format || 'yaml');
                 uci.set('nikkic', sid, 'behavior', r.behavior || 'classical');
             });
-            replaceSection('rule', draft.tables.rule, function (sid, r) {
+            replaceSection('rule', submitted.tables.rule, function (sid, r) {
                 uci.set('nikkic', sid, 'enabled', r.enabled ? '1' : '0');
                 uci.set('nikkic', sid, 'type', r.type || 'DOMAIN-SUFFIX');
                 if (!/^MATCH$/i.test(r.type)) uci.set('nikkic', sid, 'matcher', r.matcher || '');
@@ -295,8 +296,8 @@ const mixinSpec = {
             });
 
             await ui.commitUci();
-            initial = clone(draft);
-            shell.setDirtyCount(0);
+            initial = submitted;
+            shell.setDirtyCount(countDirty());
         }
 
         const shell = ui.createShell({

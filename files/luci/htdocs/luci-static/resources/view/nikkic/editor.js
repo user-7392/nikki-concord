@@ -176,7 +176,7 @@ const editorSpec = {
 };
 if (ui.isClassicMode()) {
     editorSpec.handleSaveApply = function (ev, mode) {
-        return this.handleSave(ev).finally(function () {
+        return this.handleSave(ev).then(function () {
             return mode === '0' ? nikkic.reload() : nikkic.restart();
         });
     };

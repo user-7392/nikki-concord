@@ -110,23 +110,24 @@ const proxySpec = {
         }
 
         async function commitState() {
-            Object.keys(draft.scalar).forEach(function (k) {
-                if (draft.scalar[k] === initial.scalar[k]) return;
-                const v = draft.scalar[k];
+            const submitted = clone(draft);
+            Object.keys(submitted.scalar).forEach(function (k) {
+                if (submitted.scalar[k] === initial.scalar[k]) return;
+                const v = submitted.scalar[k];
                 if (typeof v === 'boolean') uci.set('nikkic', 'proxy', k, v ? '1' : '0');
                 else uci.set('nikkic', 'proxy', k, String(v ?? ''));
             });
-            Object.keys(draft.lists).forEach(function (k) {
-                if (JSON.stringify(draft.lists[k]) === JSON.stringify(initial.lists[k])) return;
-                const arr = draft.lists[k];
+            Object.keys(submitted.lists).forEach(function (k) {
+                if (JSON.stringify(submitted.lists[k]) === JSON.stringify(initial.lists[k])) return;
+                const arr = submitted.lists[k];
                 if (arr.length) uci.set('nikkic', 'proxy', k, arr);
                 else uci.unset('nikkic', 'proxy', k);
             });
 
             // Only replace router_access_control / lan_access_control when actually edited
-            if (JSON.stringify(draft.router_acl) !== JSON.stringify(initial.router_acl)) {
+            if (JSON.stringify(submitted.router_acl) !== JSON.stringify(initial.router_acl)) {
                 (uci.sections('nikkic', 'router_access_control') || []).forEach(function (s) { uci.remove('nikkic', s['.name']); });
-                draft.router_acl.forEach(function (row) {
+                submitted.router_acl.forEach(function (row) {
                     const sid = uci.add('nikkic', 'router_access_control');
                     uci.set('nikkic', sid, 'enabled', row.enabled ? '1' : '0');
                     if (row.user.length) uci.set('nikkic', sid, 'user', row.user);
@@ -137,9 +138,9 @@ const proxySpec = {
                 });
             }
 
-            if (JSON.stringify(draft.lan_acl) !== JSON.stringify(initial.lan_acl)) {
+            if (JSON.stringify(submitted.lan_acl) !== JSON.stringify(initial.lan_acl)) {
                 (uci.sections('nikkic', 'lan_access_control') || []).forEach(function (s) { uci.remove('nikkic', s['.name']); });
-                draft.lan_acl.forEach(function (row) {
+                submitted.lan_acl.forEach(function (row) {
                     const sid = uci.add('nikkic', 'lan_access_control');
                     uci.set('nikkic', sid, 'enabled', row.enabled ? '1' : '0');
                     if (row.ip.length) uci.set('nikkic', sid, 'ip', row.ip);
@@ -151,8 +152,8 @@ const proxySpec = {
             }
 
             await ui.commitUci();
-            initial = clone(draft);
-            shell.setDirtyCount(0);
+            initial = submitted;
+            shell.setDirtyCount(countDirty());
         }
 
         const shell = ui.createShell({

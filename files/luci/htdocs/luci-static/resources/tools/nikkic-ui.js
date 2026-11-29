@@ -924,7 +924,7 @@ function createShell(opts) {
     }
 
     function applyWarnings(report) {
-        if (feedPriority === 'upgrade' || feedPriority === 'prompt') return;
+        if (feedPriority === 'upgrade' || feedPriority === 'prompt' || feedPriority === 'save-error') return;
         const items = [];
         let title = '';
         let isError = false;
@@ -1011,6 +1011,10 @@ function createShell(opts) {
         feedEl.replaceChildren(...(Array.isArray(nodes) ? nodes : (nodes ? [nodes] : [])));
     }
 
+    function clearSaveError() {
+        if (feedPriority === 'save-error') setFeed('none', false, []);
+    }
+
     function setDirtyCount(n) {
         const count = Number(n) || 0;
         dirtyPill.classList.toggle('nk-hidden', count === 0);
@@ -1046,6 +1050,7 @@ function createShell(opts) {
         applyStatus: applyStatus,
         applyWarnings: applyWarnings,
         setFeed: setFeed,
+        clearSaveError: clearSaveError,
         setBusy: setBusy,
         endBusy: endBusy,
         isRunning: function () { return latestRunning; }
@@ -1102,7 +1107,11 @@ async function commitUci() {
 // Finalized Save Rule:
 // - If running: save UCI, then smoothly reload (正在重载… -> 服务运行中, never flashing red)
 // - If stopped: save UCI only, do NOT start or reload
+const pendingSaves = new WeakSet();
+
 async function saveWithSmartReload(shell, saveTask) {
+    if (pendingSaves.has(shell)) return;
+    pendingSaves.add(shell);
     const wasRunning = shell.isRunning();
     shell.saveBtn.disabled = true;
     try {
@@ -1112,16 +1121,21 @@ async function saveWithSmartReload(shell, saveTask) {
             await nikkic.reload();
             const ov = await nikkic.overview('');
             shell.endBusy(ov.status);
+            shell.clearSaveError();
             shell.applyWarnings(ov.warnings);
+        } else {
+            shell.clearSaveError();
         }
     } catch (err) {
         const ov = await nikkic.overview('').catch(function () { return null; });
         shell.endBusy(ov && ov.status);
         shell.saveBtn.disabled = false;
-        shell.setFeed('prompt', false, [
+        shell.setFeed('save-error', false, [
             E('div', { style: 'color:var(--sp-danger);font-weight:600;' }, String(err && err.message ? err.message : err))
         ]);
         throw err;
+    } finally {
+        pendingSaves.delete(shell);
     }
 }
 

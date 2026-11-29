@@ -66,14 +66,15 @@ const logSpec = {
             },
             onSave: function () {
                 return ui.saveWithSmartReload(shell, async function () {
-                    if (draft.clear_at_stop !== initial.clear_at_stop) uci.set('nikkic', 'log', 'clear_at_stop', draft.clear_at_stop);
-                    if (draft.scheduled_clear !== initial.scheduled_clear) uci.set('nikkic', 'log', 'scheduled_clear', draft.scheduled_clear ? '1' : '0');
-                    if (draft.scheduled_clear_cron !== initial.scheduled_clear_cron) uci.set('nikkic', 'log', 'scheduled_clear_cron', draft.scheduled_clear_cron || '*/5 * * * *');
-                    if (draft.scheduled_clear_size_limit !== initial.scheduled_clear_size_limit) uci.set('nikkic', 'log', 'scheduled_clear_size_limit', draft.scheduled_clear_size_limit || '1');
-                    if (draft.scheduled_clear_size_limit_unit !== initial.scheduled_clear_size_limit_unit) uci.set('nikkic', 'log', 'scheduled_clear_size_limit_unit', draft.scheduled_clear_size_limit_unit || 'MB');
+                    const submitted = Object.assign({}, draft);
+                    if (submitted.clear_at_stop !== initial.clear_at_stop) uci.set('nikkic', 'log', 'clear_at_stop', submitted.clear_at_stop);
+                    if (submitted.scheduled_clear !== initial.scheduled_clear) uci.set('nikkic', 'log', 'scheduled_clear', submitted.scheduled_clear ? '1' : '0');
+                    if (submitted.scheduled_clear_cron !== initial.scheduled_clear_cron) uci.set('nikkic', 'log', 'scheduled_clear_cron', submitted.scheduled_clear_cron || '*/5 * * * *');
+                    if (submitted.scheduled_clear_size_limit !== initial.scheduled_clear_size_limit) uci.set('nikkic', 'log', 'scheduled_clear_size_limit', submitted.scheduled_clear_size_limit || '1');
+                    if (submitted.scheduled_clear_size_limit_unit !== initial.scheduled_clear_size_limit_unit) uci.set('nikkic', 'log', 'scheduled_clear_size_limit_unit', submitted.scheduled_clear_size_limit_unit || 'MB');
                     await ui.commitUci();
-                    initial = Object.assign({}, draft);
-                    shell.setDirtyCount(0);
+                    initial = submitted;
+                    shell.setDirtyCount(countDirty());
                 });
             }
         });

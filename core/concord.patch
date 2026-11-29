@@ -2138,7 +2138,7 @@ index 63fc7f0..4f093e5 100644
  }
  
 diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
-index 8bd3a00..f3e620a 100644
+index 8bd3a00..0589d29 100644
 --- a/crates/engine/src/engine/providers.rs
 +++ b/crates/engine/src/engine/providers.rs
 @@ -60,16 +60,36 @@ impl Providers<'_> {
@@ -2172,7 +2172,7 @@ index 8bd3a00..f3e620a 100644
 +        &self,
 +        name: &str,
 +        rules: &RuleProviders,
-+        provider: &RuleProvider,
++        provider: &Arc<RuleProvider>,
 +    ) -> Result<(), Failure> {
 +        let _claim = rules
 +            .claim(provider)
@@ -3079,25 +3079,116 @@ index b2873cc..7197cc4 100644
      })
      .await?
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..3a1e0ed 100644
+index 5e69820..b0319a4 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
-@@ -60,6 +60,14 @@ pub(crate) struct RuleProvider {
-     gate: tokio::sync::Mutex<()>,
- }
- 
+@@ -57,7 +57,15 @@ pub(crate) struct RuleProvider {
+     updated_at: Mutex<Option<SystemTime>>,
+     hash: Mutex<Option<Hash>>,
+     updating: AtomicBool,
+-    gate: tokio::sync::Mutex<()>,
++    gate: Arc<tokio::sync::Mutex<()>>,
++}
++
 +pub(crate) struct RuleUpdate<'a>(&'a AtomicBool);
 +
 +impl Drop for RuleUpdate<'_> {
 +    fn drop(&mut self) {
 +        self.0.store(false, Ordering::Release);
 +    }
-+}
-+
+ }
+ 
  pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
-     match behavior {
-         RuleBehavior::Domain => Behavior::Domain,
-@@ -299,12 +307,11 @@ impl RuleProviders {
+@@ -159,7 +167,7 @@ impl RuleProviders {
+                 updated_at: Mutex::new(None),
+                 hash: Mutex::new(None),
+                 updating: AtomicBool::new(false),
+-                gate: tokio::sync::Mutex::new(()),
++                gate: Arc::new(tokio::sync::Mutex::new(())),
+             }));
+         }
+         Ok(RuleProviders {
+@@ -214,12 +222,12 @@ impl RuleProviders {
+         }
+     }
+ 
+-    /// Hands the bytes back so the caller can write what it just parsed.
++    /// Prepares the set and leaves publication to the caller.
+     async fn parse(
+         &self,
+         provider: &RuleProvider,
+         bytes: Vec<u8>,
+-    ) -> Result<Vec<u8>, RuleLoadError> {
++    ) -> Result<(Vec<u8>, RuleSet), RuleLoadError> {
+         let behavior = behavior_of(provider.def.behavior);
+         let format = Format::from(provider.def.format);
+         let mut bytes = bytes;
+@@ -242,18 +250,17 @@ impl RuleProviders {
+         for warning in &parsed.warnings {
+             tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+         }
+-        provider.handle.store(parsed.set);
+-        Ok(bytes)
++        Ok((bytes, parsed.set))
+     }
+ 
+     /// mihomo's `Fetcher.loadBuf`.
+     async fn load_buf(
+         &self,
+-        provider: &RuleProvider,
++        provider: &Arc<RuleProvider>,
+         bytes: Vec<u8>,
+         update_file: bool,
+     ) -> Result<Refresh, RuleLoadError> {
+-        let _gate = provider.gate.lock().await;
++        let gate = provider.gate.clone().lock_owned().await;
+         let hash = md5_of(&bytes);
+         if provider.holds(hash) {
+             if let (true, Some(path)) = (update_file, provider.path.clone()) {
+@@ -262,20 +269,33 @@ impl RuleProviders {
+             provider.remember(None, SystemTime::now());
+             return Ok(Refresh::Unchanged);
+         }
+-        let bytes = self.parse(provider, bytes).await?;
+-        if let (true, Some(path)) = (update_file, provider.path.clone()) {
++        let (bytes, set) = self.parse(provider, bytes).await?;
++        let path = provider.path.clone().filter(|_| update_file);
++        let provider = provider.clone();
++        let route = self.route.clone();
++        let publish = move || {
++            let _gate = gate;
++            provider.handle.store(set);
++            provider.remember(Some(hash), SystemTime::now());
++            route.moved();
++            Refresh::Updated
++        };
++        if let Some(path) = path {
+             let home = self.home.clone();
+-            tokio::task::spawn_blocking(move || home.write_atomic(&path, &bytes))
+-                .await?
+-                .map_err(RuleLoadError::Write)?;
++            // Keep the gate through publication if the requester stops waiting for the write.
++            tokio::task::spawn_blocking(move || {
++                home.write_atomic(&path, &bytes)
++                    .map_err(RuleLoadError::Write)?;
++                Ok(publish())
++            })
++            .await?
++        } else {
++            Ok(publish())
+         }
+-        provider.remember(Some(hash), SystemTime::now());
+-        self.route.moved();
+-        Ok(Refresh::Updated)
+     }
+ 
+     /// True means what is on disk is older than the update interval.
+-    async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
++    async fn initial(&self, provider: &Arc<RuleProvider>) -> Result<bool, RuleLoadError> {
+         if let RuleSource::Inline { payload } = &provider.def.source {
+             let parsed = self.parse_entries(provider, payload).await;
+             for warning in &parsed.warnings {
+@@ -299,12 +319,11 @@ impl RuleProviders {
                  .await
                  .and_then(|meta| meta.modified())
                  .ok();
@@ -3114,7 +3205,25 @@ index 5e69820..3a1e0ed 100644
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
                  }
-@@ -395,12 +402,11 @@ impl RuleProviders {
+@@ -317,7 +336,7 @@ impl RuleProviders {
+     }
+ 
+     /// mihomo's `Fetcher.Update`.
+-    pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
++    pub async fn pull(&self, provider: &Arc<RuleProvider>) -> Result<Refresh, ResourceError> {
+         let (bytes, update_file) = match &provider.def.source {
+             RuleSource::Inline { .. } => {
+                 provider.remember(None, SystemTime::now());
+@@ -366,7 +385,7 @@ impl RuleProviders {
+ 
+     pub async fn side_load(
+         &self,
+-        provider: &RuleProvider,
++        provider: &Arc<RuleProvider>,
+         bytes: Vec<u8>,
+     ) -> Result<(), RuleLoadError> {
+         self.reported(provider, self.load_buf(provider, bytes, true))
+@@ -395,12 +414,11 @@ impl RuleProviders {
          outcome
      }
  
@@ -3132,11 +3241,22 @@ index 5e69820..3a1e0ed 100644
      }
  
      /// `answered` holds back every step of each first load, as
-@@ -501,14 +507,13 @@ impl RuleProviders {
+@@ -428,7 +446,7 @@ impl RuleProviders {
+ 
+     async fn run(
+         &self,
+-        provider: &RuleProvider,
++        provider: &Arc<RuleProvider>,
+         answered: &CancellationToken,
+         loading: &AtomicUsize,
+         stop: &CancellationToken,
+@@ -500,15 +518,14 @@ impl RuleProviders {
+         }
      }
  
-     async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
+-    async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
 -        if !self.claim(provider) {
++    async fn pull_with_log(&self, provider: &Arc<RuleProvider>) -> bool {
 +        let Some(_claim) = self.claim(provider) else {
              return false;
 -        }
@@ -3198,7 +3318,7 @@ index 0f29ac2..0023de5 100644
  
  #[derive(Clone, Debug, Serialize)]
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 86d72a9..e4e9284 100644
+index 86d72a9..2b0c7f5 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
 @@ -973,7 +973,7 @@ async fn the_dns_listener_answers_from_hosts_over_udp_and_tcp() {
@@ -3265,10 +3385,43 @@ index 86d72a9..e4e9284 100644
      rig.engine.shutdown().await;
  }
  
-@@ -2054,6 +2095,24 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
+@@ -2054,6 +2095,57 @@ async fn a_rule_provider_reports_every_fetch_whatever_started_it() {
      rig.engine.shutdown().await;
  }
  
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_failed_rule_cache_write_keeps_the_active_rules() {
++    let (server, _) = http_server(HashMap::from([("/r.txt", "new.test\nother.test\n")])).await;
++    let rig = Rig::new();
++    let cache = rig.home.path().join("r.txt");
++    std::fs::write(&cache, "old.test\n").unwrap();
++    rig.apply(&format!(
++        "rule-providers:\n  local:\n    type: http\n    behavior: domain\n    format: text\n    url: http://{server}/r.txt\n    path: r.txt\n    interval: 0\n"
++    ))
++    .await
++    .unwrap();
++    let providers = rig.engine.providers();
++    let rules = || providers.get("local").unwrap().count;
++    assert!(eventually(|| rules() == 1).await);
++
++    std::fs::remove_file(&cache).unwrap();
++    std::fs::create_dir(&cache).unwrap();
++    assert!(matches!(
++        providers.update_rule("local").await,
++        Err(concord_engine::Failure::ProviderUpdate { .. })
++    ));
++    assert_eq!(rules(), 1);
++
++    std::fs::remove_dir(&cache).unwrap();
++    providers.update_rule("local").await.unwrap();
++    assert_eq!(rules(), 2);
++    assert_eq!(
++        std::fs::read_to_string(&cache).unwrap(),
++        "new.test\nother.test\n"
++    );
++    rig.engine.shutdown().await;
++}
++
 +#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 +async fn empty_mrs_cache_does_not_mark_provider_loaded() {
 +    let rig = Rig::new();
