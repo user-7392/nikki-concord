@@ -14,6 +14,9 @@ assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('overview'));
 assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('profile_stats'));
 assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('yaml_defaults'));
 assert.ok(acl['luci-app-nikkic'].write.ubus['luci.nikkic'].includes('upgrade_app'));
+assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('tailscale_status'));
+assert.ok(acl['luci-app-nikkic'].write.ubus['luci.nikkic'].includes('tailscale_action'));
+assert.ok(!acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('tailscale_action'));
 assert.ok(acl['luci-app-nikkic'].write.ubus['luci.nikkic'].includes('delete_profile'));
 assert.equal(acl['luci-app-nikkic'].write.ubus.rc, undefined);
 for (const section of ['app', 'profile', 'mixin', 'proxy', 'editor', 'log']) {
@@ -53,6 +56,7 @@ let updateInfo = {
     html_url: 'https://github.com/user-7392/nikki-concord/releases/tag/v0.1.0-r25',
 };
 let upgradeState = { state: 'idle', current: '0.1.0-r24' };
+let dashboardName = 'panel';
 const rpc = {
     declare({ object, method }) {
         assert.ok(['luci.nikkic', 'file'].includes(object), object);
@@ -86,7 +90,7 @@ const rpc = {
                 return { status: 'success' };
             }
             if (method === 'profile')
-                return { 'external-controller': '[::]:19090', 'external-ui-name': 'panel', secret: 'fixture' };
+                return { 'external-controller': '[::]:19090', 'external-ui-name': dashboardName, secret: 'fixture' };
             if (method === 'overview')
                 return { status: readStatus(), warnings: warningReport, version: { app: '0.1.0-r24', core: '0.1.0' }, stats: { files: {}, active_smart: 'smart-lgbm' }, upgrade: upgradeState };
             if (method === 'profile_stats')
@@ -126,6 +130,10 @@ await app.openDashboard();
 assert.equal(opened.origin, 'http://router.lan:19090');
 assert.equal(opened.pathname, '/ui/panel/');
 assert.equal(opened.searchParams.get('secret'), 'fixture');
+dashboardName = '面板 A';
+await app.openDashboard();
+assert.equal(opened.pathname, '/ui/%E9%9D%A2%E6%9D%BF%20A/');
+assert.equal(opened.searchParams.get('secret'), 'fixture');
 console.log('PASS independent LuCI menu, ACL, dashboard link and action wiring');
 
 const viewSource = await readFile(resources + '/view/nikkic/classic/app.js', 'utf8');
@@ -156,7 +164,8 @@ function section(type) {
         },
     };
 }
-const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'document', '_', 'L', viewSource)(
+const renderTailscale = [];
+const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'document', '_', 'L', 'tailscale', viewSource)(
     { extend: (x) => x },
     { Map: class {
         section(_sectionType, type) {
@@ -179,9 +188,11 @@ const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'documen
     }),
     { getElementById: () => statusElement },
     (message) => message,
-    luci
+    luci,
+    { render: (classic) => { renderTailscale.push(classic); } }
 );
 const [warningBox, updateBox] = await view.render(await view.load());
+assert.deepEqual(renderTailscale, [true]);
 assert.equal(warningBox.hidden, false);
 assert.equal(updateBox.hidden, true);
 assert.equal(warningBox.children[0].children, 'Concord configuration warnings (1)');
@@ -368,6 +379,105 @@ for (const ignored of ['api_tls_ech_key', 'tun_gso_max_size', 'geoip_format', 'g
 assert.doesNotMatch(classicMixinSrc, /tun_stack/);
 const modernAppSrc = await readFile(resources + '/view/nikkic/app.js', 'utf8');
 assert.match(modernAppSrc, /Switch to Classic UI/);
+assert.match(modernAppSrc, /tailscale\.render\(false\)/);
+const tsnetSrc = await readFile(resources + '/tools/nikkic-tailscale.js', 'utf8');
+for (const classic of [false, true]) {
+    let state = { supported: true, installed: false, enabled: false, state: 'idle' };
+    const actions = [];
+    const nodes = [];
+    let scheduled;
+    const component = new Function('baseclass', 'nikkic', 'E', '_', 'setTimeout', 'clearTimeout', tsnetSrc)(
+        { extend: (x) => x },
+        {
+            tailscaleStatus: async () => state,
+            tailscaleAction: async (action) => {
+                actions.push(action);
+                if (action === 'download') return { ...state, state: 'downloading' };
+                state = { ...state, enabled: action === 'enable' };
+                return state;
+            }
+        },
+        (tag, attrs, children) => {
+            const node = { tag, attrs, children, isConnected: true };
+            nodes.push(node);
+            return node;
+        },
+        (message) => message,
+        (callback) => { scheduled = callback; },
+        () => { scheduled = null; }
+    );
+    const card = component.render(classic);
+    assert.match(card.attrs.class, classic ? /cbi-section/ : /nk-deck-card/);
+    await Promise.resolve();
+    const toggle = nodes.find((n) => n.attrs?.type === 'checkbox');
+    const download = nodes.find((n) => n.tag === 'button');
+    assert.equal(toggle.disabled, true);
+    assert.equal(download.disabled, false);
+    await download.attrs.click();
+    assert.equal(download.disabled, true);
+    state = { ...state, installed: true };
+    scheduled();
+    await Promise.resolve();
+    assert.equal(toggle.disabled, false);
+    toggle.checked = true;
+    await toggle.attrs.change();
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    await toggle.attrs.change();
+    assert.equal(toggle.checked, false);
+    assert.deepEqual(actions, ['download', 'enable', 'disable']);
+}
+console.log('PASS both LuCI settings download, poll, enable and disable Tailscale');
+
+const modernProxy = await readFile(resources + '/view/nikkic/proxy.js', 'utf8');
+const classicProxy = await readFile(resources + '/view/nikkic/classic/proxy.js', 'utf8');
+assert.match(modernProxy, /cnBypass\.render\(\)/);
+assert.match(classicProxy, /'bypass',\s*form\.DummyValue,\s*'_cn_bypass_sources'/);
+assert.match(classicProxy, /renderWidget\s*=\s*function\s*\(\)\s*\{\s*return cnBypass\.render\(\);\s*\}/);
+assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('cn_bypass_status'));
+assert.ok(acl['luci-app-nikkic'].write.ubus['luci.nikkic'].includes('cn_bypass_schedule'));
+assert.ok(!acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('cn_bypass_schedule'));
+const cnBypassSrc = await readFile(resources + '/tools/nikkic-cn-bypass.js', 'utf8');
+const cnNodes = [];
+const cnTimes = [];
+const cnSource = 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list';
+const cnBypass = new Function('baseclass', 'nikkic', 'E', '_', cnBypassSrc)(
+    { extend: (options) => options },
+    {
+        cnBypassStatus: async () => ({ ok: true, time: '05:23', source: cnSource }),
+        cnBypassSchedule: async (time) => {
+            cnTimes.push(time);
+            return { ok: true, time: time === 'off' ? '' : time, source: cnSource };
+        }
+    },
+    (tag, attrs, children) => {
+        const node = { tag, attrs, children };
+        cnNodes.push(node);
+        return node;
+    },
+    (message) => message
+);
+cnBypass.render();
+await Promise.resolve();
+assert.deepEqual(cnNodes.filter((n) => n.tag === 'a').map((n) => n.href), [cnSource, cnSource]);
+const cnToggle = cnNodes.find((n) => n.attrs?.type === 'checkbox');
+const cnTime = cnNodes.find((n) => n.attrs?.type === 'time');
+const cnSave = cnNodes.find((n) => n.tag === 'button');
+assert.equal(cnToggle.checked, true);
+assert.equal(cnTime.value, '05:23');
+cnTime.value = '25:00';
+await cnSave.attrs.click();
+assert.deepEqual(cnTimes, []);
+cnTime.value = '03:07';
+await cnSave.attrs.click();
+cnToggle.checked = false;
+cnToggle.attrs.change();
+assert.equal(cnTime.disabled, true);
+await cnSave.attrs.click();
+assert.deepEqual(cnTimes, ['03:07', 'off']);
+console.log('PASS both LuCI bypass tabs show sources and share a validated daily schedule');
+
+
 assert.doesNotMatch(modernAppSrc, /env_go_max_procs|test_profile/);
 for (const ignored of [
     'test_profile', 'environment_variable', 'env_go_max_procs', 'env_go_mem_limit',
@@ -506,6 +616,17 @@ for (const section of ['app', 'profile', 'mixin', 'proxy', 'editor', 'log']) {
 }
 const editorSource = await readFile(resources + '/view/nikkic/editor.js', 'utf8');
 const reads = new Map();
+const readErrors = new Map();
+function recordEditorRead(reads, errors, path) {
+    return new Promise((resolve, reject) => {
+        reads.set(path, resolve);
+        errors.set(path, reject);
+    });
+}
+function defaultOnReadError(promise, fallback) {
+    return promise.then((value) => value, () => fallback);
+}
+const flushEditorRead = () => new Promise(setImmediate);
 const writes = [];
 let completeWrite;
 let editorActions;
@@ -516,7 +637,7 @@ let reloads = 0;
 const editorTabs = [];
 const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', editorSource)(
     { extend: (view) => view }, { sections: () => [] },
-    { read_direct: (path) => new Promise((resolve) => { reads.set(path, resolve); }) },
+    { read_direct: (path) => recordEditorRead(reads, readErrors, path) },
     {
         mixinFilePath: '/mixin',
         runProfilePath: '/startup',
@@ -542,7 +663,7 @@ const editor = new Function('view', 'uci', 'fs', 'nikkic', 'ui', '_', 'L', 'E', 
             if (failReload) throw new Error('Reload failed');
         },
     },
-    (text) => text, { resolveDefault: (promise) => promise },
+    (text) => text, { resolveDefault: defaultOnReadError },
     (tag, attrs) => {
         const events = {};
         const element = {
@@ -560,15 +681,15 @@ editor.render([null, null, [{ name: 'running' }]]);
 editorTabs[1]();
 assert.equal(editorActions.onSave(), undefined, 'Save is inactive during a file read');
 reads.get('/running')('running config');
-await Promise.resolve();
+await flushEditorRead();
 reads.get('/mixin')('older read');
-await Promise.resolve();
+await flushEditorRead();
 assert.equal(editorText.value, 'running config', 'older loads cannot replace the active file');
 editorText.value = 'saved running config';
 const saving = editorActions.onSave();
 editorTabs[0]();
 reads.get('/mixin')('mixin config');
-await Promise.resolve();
+await flushEditorRead();
 editorText.value = 'new mixin edits';
 editorText.events.input();
 completeWrite();
@@ -585,7 +706,7 @@ assert.equal(reads.has('/mixin'), false, 'revisiting the file waits for its pend
 completeWrite();
 await savingMixin;
 reads.get('/mixin')('new mixin edits');
-await Promise.resolve();
+await flushEditorRead();
 assert.equal(editorText.value, 'new mixin edits');
 assert.equal(editorDirty, 0);
 console.log('PASS editor keeps reads and saves bound to the selected file');
@@ -605,7 +726,7 @@ assert.equal(reloads, reloadsAfterFailure + 1);
 assert.equal(editorDirty, 0);
 editorTabs[2]();
 reads.get('/startup')('generated configuration');
-await Promise.resolve();
+await flushEditorRead();
 assert.equal(editorText.readOnly, true);
 assert.equal(editorText.value, 'generated configuration');
 editorText.value = 'generated configuration cannot be written';
@@ -615,9 +736,25 @@ assert.equal(writes.length, writesAfterFailure);
 assert.deepEqual(acl['luci-app-nikkic'].read.file['/etc/nikkic/run/config.yaml'], ['read']);
 assert.equal(acl['luci-app-nikkic'].write.file['/etc/nikkic/run/config.yaml'], undefined);
 console.log('PASS editor retries a failed apply and keeps the generated profile read only');
+editorTabs[1]();
+readErrors.get('/running')(new Error('Read RPC timed out'));
+await flushEditorRead();
+assert.equal(editorText.disabled, true, 'an unread file stays disabled after a read error');
+assert.match(editorText.value, /Could not read the selected file/);
+editorText.value = 'mode: global';
+assert.equal(editorActions.onSave(), undefined);
+assert.equal(writes.length, writesAfterFailure);
+editorTabs[1]();
+reads.get('/running')('');
+await flushEditorRead();
+assert.equal(editorText.disabled, false, 'a successfully read empty file can be edited');
+assert.equal(editorText.value, '');
+console.log('PASS editor blocks writes after a read error and can retry');
+
 
 const classicOptions = new Map();
 const classicEditorReads = new Map();
+const classicReadErrors = new Map();
 const classicWrites = [];
 const classicEditorTextarea = { matches: () => true };
 let classicPath = '/mixin';
@@ -642,10 +779,10 @@ const classicEditor = new Function('form', 'view', 'uci', 'fs', 'nikkic', '_', '
         }
     },
     { extend: (view) => view }, { sections: () => [] },
-    { read_direct: (path) => new Promise((resolve) => { classicEditorReads.set(path, resolve); }) },
+    { read_direct: (path) => recordEditorRead(classicEditorReads, classicReadErrors, path) },
     { mixinFilePath: '/mixin', runProfilePath: '/startup', profilesDir: '',
         writefile: (...args) => classicWrites.push(args) },
-    (s) => s, { resolveDefault: (p) => p },
+    (s) => s, { resolveDefault: defaultOnReadError },
 );
 const renderingClassic = classicEditor.render([null, [{ name: 'profile-a.yaml' }], [], []]);
 await Promise.resolve();
@@ -670,6 +807,27 @@ classicField.write('editor', 'ignored');
 classicField.remove('editor');
 assert.equal(classicWrites.length, 1);
 console.log('PASS classic editor guards file switches and keeps the generated profile read only');
+classicPath = '/profile-a.yaml';
+const failedClassicRead = classicPicker.onchange(null, 'editor', classicPath);
+classicReadErrors.get(classicPath)(new Error('Read RPC timed out'));
+await failedClassicRead;
+assert.equal(classicEditorTextarea.readOnly, true, 'an unread file stays read-only');
+assert.match(classicText, /Could not read the selected file/);
+assert.throws(() => classicField.write('editor', 'mode: global'), /selected file to load/);
+assert.equal(classicWrites.length, 1);
+const oldClassicRead = classicPicker.onchange(null, 'editor', classicPath);
+const failOldClassicRead = classicReadErrors.get(classicPath);
+const retryClassicRead = classicPicker.onchange(null, 'editor', classicPath);
+classicEditorReads.get(classicPath)('');
+await retryClassicRead;
+failOldClassicRead(new Error('Older read timed out'));
+await oldClassicRead;
+assert.equal(classicEditorTextarea.readOnly, false, 'a stale error cannot disable the retried file');
+assert.equal(classicText, '');
+classicField.write('editor', 'mode: global');
+assert.deepEqual(classicWrites.at(-1), ['/profile-a.yaml', 'mode: global']);
+console.log('PASS classic editor blocks writes after a read error and can retry');
+
 
 // Verify classic mixin view populates Unmodified placeholders from active YAML and Concord defaults
 const classicMixinOpts = new Map();

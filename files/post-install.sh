@@ -12,6 +12,7 @@ fi
 
 /etc/nikkic/scripts/first-boot.sh
 /etc/nikkic/scripts/firewall-register.sh
+/etc/nikkic/scripts/cn-bypass.sh migrate
 /etc/init.d/nikkic enable
 if [ -x /etc/init.d/ucitrack ] && ubus -t 2 list service | grep -qx service; then
     /etc/init.d/ucitrack reload

@@ -15,11 +15,28 @@ listener_health() {
 }
 
 if [ "${1:-}" = --wait-proxy ]; then
+    dns4=$2 dns6=$3 tun=${4:-0}
+    activation_health() {
+        curl --noproxy '*' --silent --fail --max-time 1 --unix-socket "$socket" --get \
+            --data-urlencode activation=1 \
+            --data-urlencode "proxy4=${NIKKIC_PROXY4:-0}" \
+            --data-urlencode "proxy6=${NIKKIC_PROXY6:-0}" \
+            --data-urlencode "redirPort=${NIKKIC_REDIR_PORT:-}" \
+            --data-urlencode "redirName=${NIKKIC_REDIR_NAME:-}" \
+            --data-urlencode "tproxyPort=${NIKKIC_TPROXY_PORT:-}" \
+            --data-urlencode "tproxyName=${NIKKIC_TPROXY_NAME:-}" \
+            --data-urlencode "tproxyTcp=${NIKKIC_TPROXY_TCP:-0}" \
+            --data-urlencode "tproxyUdp=${NIKKIC_TPROXY_UDP:-0}" \
+            http://localhost/health
+    }
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if state=$(listener_health '?activation=1') &&
+        if state=$(activation_health) &&
             [ "$(printf '%s' "$state" | jsonfilter -e '@.currentProfile')" = true ] &&
-            { [ "$2" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV4')" = true ]; } &&
-            { [ "$3" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV6')" = true ]; }; then
+            { [ "$tun" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.tunReady')" = true ]; } &&
+            { [ "$dns4" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV4')" = true ]; } &&
+            { [ "$dns6" != 1 ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.dnsRedirectV6')" = true ]; } &&
+            { [ -z "${NIKKIC_REDIR_PORT:-}" ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.redirectReady')" = true ]; } &&
+            { [ -z "${NIKKIC_TPROXY_PORT:-}" ] || [ "$(printf '%s' "$state" | jsonfilter -e '@.tproxyReady')" = true ]; }; then
             printf '%s' "$state" | jsonfilter -e '@.fakeIp6Range'
             exit $?
         fi

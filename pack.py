@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import io
 import os
+import re
 import sys
 import tarfile
 from pathlib import Path
@@ -16,9 +17,6 @@ prefix = package + "-"
 if not destination.name.startswith(prefix) or destination.suffix not in (".apk", ".ipk"):
     raise SystemExit(f"Expected {prefix}<version>[_<arch>].apk or .ipk")
 version, _, arch = destination.stem.removeprefix(prefix).partition("_")
-tailscale = arch.endswith("_tailscale")
-if tailscale:
-    arch = arch.removesuffix("_tailscale")
 arch = arch or "aarch64_cortex-a53"
 machines = {
     "aarch64_cortex-a53": 183,
@@ -29,9 +27,19 @@ machines = {
 if not version or arch not in machines:
     raise SystemExit(f"Unsupported package version or architecture in {destination.name}")
 
-sidecar = root / "usr/libexec/nikkic/libconcord_tsnet.so"
-if sidecar.is_file() != tailscale:
-    raise SystemExit("Add _tailscale to the architecture in the filename for a package containing the Tailscale library")
+core_dir = root / "usr/libexec/nikkic"
+bundled = core_dir / "libconcord_tsnet.so"
+if bundled.exists() or bundled.is_symlink():
+    raise SystemExit("Tailscale is a separate download asset and must not be bundled")
+manifest = core_dir / "tsnet-manifest"
+if manifest.is_file():
+    expected_cpu = "x86_64" if arch == "x86_64" else "aarch64"
+    fields = manifest.read_text().split()
+    if (len(fields) != 4 or fields[:2] != [f"v{version}", expected_cpu]
+            or not re.fullmatch(r"[a-f0-9]{64}", fields[2])
+            or not re.fullmatch(r"[1-9][0-9]{0,7}", fields[3])
+            or int(fields[3]) > 64 * 1024 * 1024):
+        raise SystemExit("Tailscale download metadata does not match the package version and architecture")
 
 core = root / "usr/libexec/nikkic/concord"
 core_stream = core.open("rb") if core.exists() else gzip.open(core.with_suffix(".gz"), "rb")
@@ -44,6 +52,7 @@ with core_stream as executable, (root / "usr/libexec/nikkic-log").open("rb") as 
 depends = [
     "luci-base",
     "rpcd-mod-ucode",
+    "ucode-mod-uci",
     "ca-bundle",
     "curl",
     "yq",
@@ -116,6 +125,7 @@ if destination.suffix == ".apk":
 [ -z "${IPKG_INSTROOT:-}" ] && [ "${IPKG_NO_SCRIPT:-0}" != 1 ] || exit 0
 /etc/init.d/nikkic disable
 /etc/init.d/nikkic stop
+/etc/nikkic/scripts/cn-bypass.sh schedule off >/dev/null
 """
     unregister = firewall.replace(b"#!/bin/sh\n", b"""#!/bin/sh
 NIKKIC_REMOVE_FIREWALL=1
@@ -165,8 +175,6 @@ else:
             "etc/config/nikkic",
             "etc/nikkic/mixin.yaml",
             "etc/nikkic/profiles/default.yaml",
-            "etc/nikkic/nftables/geoip_cn.nft",
-            "etc/nikkic/nftables/geoip6_cn.nft",
         )
         if (root / rel).is_file()
     ).encode() + b"\n"
@@ -178,8 +186,8 @@ if [ "${1:-}" = "upgrade" ] || [ -x /etc/nikkic/scripts/health.sh ]; then
 fi
 """
     postinst = hook.replace(
-        b"#!/bin/sh\n",
-        b"""#!/bin/sh
+        b'[ "${IPKG_NO_SCRIPT:-0}" != 1 ] || exit 0\n',
+        b"""[ "${IPKG_NO_SCRIPT:-0}" != 1 ] || exit 0
 if [ -f /tmp/.nikkic-opkg-upgrade ]; then
     rm -f /tmp/.nikkic-opkg-upgrade
     NIKKIC_PACKAGE_UPGRADE=1
@@ -192,6 +200,7 @@ fi
 [ "${1:-}" = "remove" ] || exit 0
 /etc/init.d/nikkic disable
 /etc/init.d/nikkic stop
+/etc/nikkic/scripts/cn-bypass.sh schedule off >/dev/null
 """
     postrm = firewall.replace(
         b"#!/bin/sh\n",

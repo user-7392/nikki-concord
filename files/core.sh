@@ -7,9 +7,6 @@ if [ "${1:-}" = -v ]; then
     printf 'Concord %s\n' "$(cat "$core_dir/core-version")"
     exit
 fi
-if [ -r "$core_dir/libconcord_tsnet.so" ]; then
-    export CONCORD_TSNET_LIB="$core_dir/libconcord_tsnet.so"
-fi
 revision=$(cat "$core_dir/core-revision")
 matches_revision() {
     printf '%s  %s\n' "$revision" "$1" | sha256sum -c - >/dev/null 2>&1
@@ -135,8 +132,15 @@ fi
 if [ "$core_bin" != "$runtime/concord" ]; then
     rm -f "$runtime/concord"
 fi
+export CONCORD_TSNET_EXPLICIT=1
+unset CONCORD_TSNET_LIB CONCORD_TSNET_PRELOADED
 export NIKKIC_CONTROLLER_CONFIG="$controller_profile"
 mkdir -p "$runtime/health"
 chmod 700 "$runtime/health"
 export NIKKIC_STATUS_SOCKET="$runtime/health/status.sock"
+if [ -f "${NIKKIC_TSNET_DIR:-/etc/nikkic/tsnet}/enabled" ] &&
+    tsnet_lib=$("$(dirname "$0")/tailscale.sh" path); then
+    export CONCORD_TSNET_LIB="$tsnet_lib" CONCORD_TSNET_PRELOADED=1
+    LD_PRELOAD="$tsnet_lib" exec "$core_bin" "$@"
+fi
 exec "$core_bin" "$@"

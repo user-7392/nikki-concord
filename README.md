@@ -57,8 +57,9 @@
 
 完整协议与字段差异见 [Concord 上游兼容性说明](https://github.com/Vialibrex/concord/blob/bd0feabdd668c0dda64c2b9634684f8b21bdbb2a/docs/compatibility.md)。
 
-- **Tailscale 出站**：构建 OpenWrt 包时可用 `build-root.py --tsnet` 加入与 CPU 匹配的运行库。该包需要动态链接的 musl 核心（构建时禁用 `crt-static`，使用 Zig 链接时再加 `-C link-arg=-dynamic`），并把同一运行库的 SHA-256 设为 `CONCORD_TSNET_SHA256`。 Tailscale 包文件名在架构后加 `_tailscale`，LuCI 升级会保留这一包型。
-- **面板与快速重载**：对外监听控制器须配置 API 密钥；开启快速重载时，变更控制器地址、密钥、TLS 或面板链接后需点击「重启服务」。
+- **Tailscale 出站**：新旧 LuCI 的「插件配置」均可下载并启用 Tailscale。组件独立下载，安装包保持同一包型。服务运行时切换开关会重启。启用时会在 Concord 启动阶段加载已校验的库，YAML 中的 `type: tailscale` 节点在首次使用时启动。升级后如果组件校验值变化，需在同一设置里重新下载。以 musl C 编译器和 `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh` 构建组件，使用动态 musl 核心并以 `CONCORD_TSNET_SHA256` 固定组件校验值，使用 `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` 生成下载文件和包内清单。把下载文件与普通安装包放在同一 GitHub Release。
+- **绕过大陆 IP**：新旧 LuCI 均在「代理配置 → 绕过」显示 CNIP 和 CNIPv6 来源，可按路由器本地时间设定每日更新。两份规则来自同一清单，分别按地址族载入。
+- **面板与快速重载**：对外监听控制器须配置 API 密钥。更新 Zashboard 时会校验 Concord 适配，不兼容的更新会保留现有面板。开启快速重载时，变更控制器地址、密钥、TLS 或面板链接后需点击「重启服务」。
 
 ---
 

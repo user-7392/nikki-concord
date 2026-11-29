@@ -139,9 +139,17 @@ const editorSpec = {
                 await pendingSave.write.catch(function () {});
                 if (version !== loadVersion) return;
             }
-            const content = await L.resolveDefault(fs.read_direct(entry.path), '');
+            let content;
+            try {
+                content = await fs.read_direct(entry.path);
+            } catch {
+                if (version !== loadVersion) return;
+                textarea.value = _('Could not read the selected file. Reload the page to retry.');
+                metaEl.textContent = '';
+                return;
+            }
             if (version !== loadVersion) return;
-            originalContent = content || '';
+            originalContent = content;
             textarea.value = originalContent;
             textarea.disabled = false;
             textarea.readOnly = !!entry.readOnly;

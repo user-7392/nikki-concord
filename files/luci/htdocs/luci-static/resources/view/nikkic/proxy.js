@@ -4,6 +4,7 @@
 'require network';
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
+'require tools.nikkic-cn-bypass as cnBypass';
 
 function asList(val) {
     if (Array.isArray(val)) return val.filter(Boolean).map(String);
@@ -344,7 +345,7 @@ const proxySpec = {
                 return E('div', { class: 'nk-ow-stack is-full', style: 'margin-top:0;' }, [card]);
             }
             if (id === 'bypass') {
-                return ui.renderFieldGrid([
+                return E('div', {}, [ui.renderFieldGrid([
                     { key: 'bypass_china_mainland_ip', label: _('Bypass China Mainland IP'), type: 'seg', options: ON_OFF },
                     { key: 'bypass_china_mainland_ip6', label: _('Bypass China Mainland IP6'), type: 'seg', options: ON_OFF },
                     { key: 'proxy_tcp_dport', label: _('Destination TCP Port to Proxy'), type: 'combo', mono: true, options: [
@@ -357,7 +358,7 @@ const proxySpec = {
                     ]},
                     { key: 'bypass_dscp', label: _('Bypass DSCP'), type: 'chips', list: true, placeholder: '0-63' },
                     { key: 'bypass_fwmark', label: _('Bypass FWMark'), type: 'chips', list: true, placeholder: '0x...' }
-                ], ctx);
+                ], ctx), cnBypass.render()]);
             }
             return ui.renderFieldGrid([
                 { key: 'reserved_ip', label: _('Reserved IP'), type: 'chips', list: true, span: 3, placeholder: 'CIDR...' },

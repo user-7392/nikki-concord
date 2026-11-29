@@ -661,21 +661,23 @@ function formatSize(bytes) {
 function parseSizeToGB(raw) {
     if (raw == null || raw === '') return null;
     const s = String(raw).trim();
-    const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?i?B)?$/i);
+    const m = s.match(/^([0-9]+(?:\.[0-9]+)?)\s*((?:[KMGTP]i?)?B)?$/i);
     if (!m) return null;
     const v = parseFloat(m[1]);
-    const u = (m[2] || '').toUpperCase();
-    if (u.startsWith('T')) return v * 1024;
-    if (u.startsWith('G')) return v;
-    if (u.startsWith('M')) return v / 1024;
-    if (u.startsWith('K')) return v / (1024 * 1024);
+    if (!Number.isFinite(v)) return null;
+    if (m[2]) {
+        const exponent = 'BKMGTP'.indexOf(m[2][0].toUpperCase());
+        return v * Math.pow(1024, exponent - 3);
+    }
     if (v > 1048576) return v / (1024 * 1024 * 1024);
     return v;
 }
 
 function formatGB(gb) {
     if (gb == null || isNaN(gb)) return '0 GB';
+    if (gb >= 1024 * 1024) return (gb / (1024 * 1024)).toFixed(2) + ' PB';
     if (gb >= 1024) return (gb / 1024).toFixed(2) + ' TB';
+    if (gb > 0 && gb < 1) return formatSize(gb * 1024 * 1024 * 1024);
     return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + ' GB';
 }
 

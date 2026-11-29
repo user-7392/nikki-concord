@@ -25,6 +25,26 @@ function discard_editor_write(id) {
     delete editor_writes[id];
 }
 
+function publish_editor_write(edit) {
+    const subscriptions = '/etc/nikkic/subscriptions/';
+    let guard = null;
+    if (index(edit.target, subscriptions) == 0) {
+        guard = open(subscriptions + '.update.lock', 'a', 0600);
+        if (!guard?.lock('xn') || lstat(subscriptions + '.update.pending')) {
+            guard?.close();
+            return false;
+        }
+    }
+    const staged = lstat(edit.temp);
+    const previous = lstat(edit.target);
+    const published = staged?.type == 'file' && staged.size == edit.offset &&
+        editor_target(edit.path) == edit.target &&
+        (!previous || (chown(edit.temp, previous.uid, previous.gid) && chmod(edit.temp, previous.mode & 0777))) &&
+        rename(edit.temp, edit.target);
+    guard?.close();
+    return published;
+}
+
 function apply_editor_write(args, sid) {
     const now = time();
     for (let id in keys(editor_writes))
@@ -73,17 +93,9 @@ function apply_editor_write(args, sid) {
                 return { ok: true };
             }
         }
-    } else if (args.op == 'commit' && args.offset === edit.offset) {
-        const staged = lstat(edit.temp);
-        const previous = lstat(edit.target);
-        if (staged?.type == 'file' && staged.size == edit.offset &&
-            editor_target(edit.path) == edit.target &&
-            (!previous || (chown(edit.temp, previous.uid, previous.gid) && chmod(edit.temp, previous.mode & 0777)))) {
-            if (rename(edit.temp, edit.target)) {
-                delete editor_writes[id];
-                return { ok: true };
-            }
-        }
+    } else if (args.op == 'commit' && args.offset === edit.offset && publish_editor_write(edit)) {
+        delete editor_writes[id];
+        return { ok: true };
     }
     discard_editor_write(id);
     return { ok: false };
