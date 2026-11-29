@@ -88,6 +88,19 @@ function isMuted(sig) {
 }
 
 const CSS_VER = '__NK_CSS_VER__';
+const softLoadingViews = new Set();
+
+function isSoftLoadingView(viewName) {
+    return softLoadingViews.has(viewName);
+}
+
+function loadTailscalePanel(panel, classic) {
+    return L.require('tools.nikkic-tailscale').then(function (tailscale) {
+        if (panel.isConnected) panel.replaceChildren(tailscale.render(classic));
+    }).catch(function () {
+        panel.textContent = _('Could not load Tailscale settings. Reload the page to retry.');
+    });
+}
 
 function ensureStyles() {
     if (typeof document === 'undefined' || !document.head || !document.getElementById) return;
@@ -134,7 +147,13 @@ async function navigateTo(tabId, pushHistory) {
     }
     const prevRoot = activeRoot;
     try {
-        const mod = await L.require('view.nikkic.' + tab.view);
+        let mod;
+        softLoadingViews.add(tab.view);
+        try {
+            mod = await L.require('view.nikkic.' + tab.view);
+        } finally {
+            softLoadingViews.delete(tab.view);
+        }
         const data = mod.load ? await mod.load() : null;
         if (token !== navToken) return;
         const nextRoot = await mod.render(data);
@@ -1152,6 +1171,8 @@ return baseclass.extend({
     isClassicMode: isClassicMode,
     setClassicMode: setClassicMode,
     delegateClassic: delegateClassic,
+    isSoftLoadingView: isSoftLoadingView,
+    loadTailscalePanel: loadTailscalePanel,
     navigateTo: navigateTo,
     createShell: createShell,
     createEnableBtn: createEnableBtn,

@@ -2023,6 +2023,8 @@ const callDeleteProfile = rpc.declare({
             return node;
         });""")
         elif source.name == "mixin.js":
+            # The outer view owns LuCI's load, render and native Save/Apply lifecycle.
+            text = replace_once(text, "'require view';", "'require baseclass as view';")
             text = replace_once(
                 text,
                 """    load: function () {
@@ -2032,14 +2034,7 @@ const callDeleteProfile = rpc.declare({
         ]);
     },""",
                 """    load: function () {
-        return uci.load('nikkic').then(function () {
-            const prof = uci.get('nikkic', 'config', 'profile') || '';
-            return Promise.all([
-                null,
-                network.getNetworks(),
-                nikkic.yamlDefaults ? nikkic.yamlDefaults(prof) : Promise.resolve({}),
-            ]);
-        });
+        return Promise.all([uci.load('nikkic'), network.getNetworks()]);
     },""",
             )
             unify_delay = "        o = s.taboption('general', form.ListValue, 'unify_delay', _('Unify Delay'));"
@@ -2112,7 +2107,9 @@ const callDeleteProfile = rpc.declare({
             text = replace_once(
                 text,
                 "        return m.render();",
-                """        const yamlVals = data[2] || {};
+                """        const profile = uci.get('nikkic', 'config', 'profile') || '';
+        let resolveInherited;
+        const inheritedValues = new Promise(resolve => { resolveInherited = resolve; });
         const concordDefaults = {
             log_level: 'warning', mode: 'rule', match_process: 'off', ipv6: '1',
             unify_delay: '1', tcp_concurrent: '1', disable_tcp_keep_alive: '0',
@@ -2130,25 +2127,44 @@ const callDeleteProfile = rpc.declare({
             sniffer_sniff_dns_mapping: '1', sniffer_sniff_pure_ip: '1',
             geox_auto_update: '0', geox_update_interval: '24'
         };
-        for (const opt of (s.children || [])) {
-            if (opt.placeholder !== _('Unmodified')) continue;
-            const hasYaml = yamlVals[opt.option] != null && yamlVals[opt.option] !== '';
+        function inheritedPlaceholder(opt, yamlVals) {
+            const hasYaml = yamlVals?.[opt.option] != null && yamlVals[opt.option] !== '';
             const raw = hasYaml ? String(yamlVals[opt.option]) : (concordDefaults[opt.option] ?? '');
-            if (!raw) continue;
+            if (!raw) return _('Unmodified');
             let label = opt.option === 'api_secret' ? _('Configured') : raw;
             if (opt.option !== 'api_secret' && Array.isArray(opt.keylist)) {
                 const idx = opt.keylist.indexOf(raw);
                 if (idx >= 0 && opt.vallist && opt.vallist[idx]) label = opt.vallist[idx];
             }
-            opt.placeholder = `${_('Unmodified')} (${hasYaml ? 'YAML' : _('Default')}: ${label})`;
+            return `${_('Unmodified')} (${hasYaml ? 'YAML' : _('Default')}: ${label})`;
+        }
+        for (const opt of s.children) {
+            if (opt.placeholder !== _('Unmodified')) continue;
+            opt.placeholder = inheritedPlaceholder(opt, {});
+            const renderWidget = opt.renderWidget;
+            opt.renderWidget = function (...args) {
+                const widget = renderWidget.apply(this, args);
+                inheritedValues.then(function (values) {
+                    const placeholder = inheritedPlaceholder(opt, values);
+                    opt.placeholder = placeholder;
+                    const input = widget.querySelector('input[placeholder]');
+                    const empty = widget.querySelector('select option[value=""]');
+                    if (input) input.placeholder = placeholder;
+                    if (empty) empty.textContent = placeholder;
+                });
+                return widget;
+            };
         }
 
-        return m.render();""",
+        return Promise.resolve(m.render()).then(function (node) {
+            nikkic.yamlDefaults(profile).then(resolveInherited, () => resolveInherited({}));
+            return node;
+        });""",
             )
         elif source.name == "proxy.js":
             text = replace_once(text, "'require tools.nikkic as nikkic';",
                 "'require tools.nikkic as nikkic';\n'require tools.nikkic-cn-bypass as cnBypass';\n"
-                "'require tools.nikkic-tailscale as tailscale';")
+                "'require tools.nikkic-ui as nikkicUi';")
             bypass = "        s.tab('bypass', _('Bypass'));"
             text = replace_once(text, bypass, bypass + """
 
@@ -2157,9 +2173,20 @@ const callDeleteProfile = rpc.declare({
             text = replace_once(text, "        return m.render();", """        s.tab('tailscale', _('Tailscale'));
 
         o = s.taboption('tailscale', form.DummyValue, '_tailscale', _('Tailscale'));
-        o.renderWidget = function () { return tailscale.render(true); };
+        o.renderWidget = function () {
+            return E('div', { 'data-nikkic-tailscale': '', 'role': 'status' }, _('Loading…'));
+        };
 
-        return m.render();""")
+        return m.render().then(function (node) {
+            node.addEventListener('cbi-tab-active', function (ev) {
+                if (ev.detail?.tab !== 'tailscale') return;
+                const panel = ev.target.querySelector('[data-nikkic-tailscale]');
+                if (!panel || panel.hasAttribute('data-loaded')) return;
+                panel.setAttribute('data-loaded', '');
+                nikkicUi.loadTailscalePanel(panel, true);
+            }, true);
+            return node;
+        });""")
         elif source.name == "app.js":
             text = text.replace("_('Nikki')", "_('Nikki Concord')")
             fast_reload = "        o = s.taboption('general', form.Flag, 'fast_reload', _('Fast Reload'));"

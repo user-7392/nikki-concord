@@ -492,8 +492,10 @@ console.log('PASS both LuCI settings download, poll, enable and disable Tailscal
 
 const modernProxy = await readFile(resources + '/view/nikkic/proxy.js', 'utf8');
 const classicProxy = await readFile(resources + '/view/nikkic/classic/proxy.js', 'utf8');
+assert.doesNotMatch(modernProxy, /require tools\.nikkic-tailscale/, 'modern Proxy Config must load without Tailscale');
+assert.doesNotMatch(classicProxy, /require tools\.nikkic-tailscale/, 'classic Proxy Config must load without Tailscale');
 assert.match(classicProxy, /s\.tab\('misc'[^]*s\.tab\('tailscale',\s*_\('Tailscale'\)\)/);
-assert.match(classicProxy, /s\.taboption\('tailscale',\s*form\.DummyValue,\s*'_tailscale'[^]*return tailscale\.render\(true\)/);
+assert.match(classicProxy, /s\.taboption\('tailscale',\s*form\.DummyValue,\s*'_tailscale'[^]*cbi-tab-active[^]*loadTailscalePanel\(panel,\s*true\)/);
 
 const proxyButtons = [];
 let tsnetRenders = 0;
@@ -507,7 +509,7 @@ function proxyElement(tag, attrs = {}, children = []) {
     return node;
 }
 const proxyContent = proxyElement('div');
-const proxyView = new Function('view', 'ui', 'uci', 'tailscale', 'E', '_', modernProxy)(
+const proxyView = new Function('view', 'ui', 'uci', 'E', '_', modernProxy)(
     { extend: (x) => x },
     {
         isClassicMode: () => false,
@@ -516,9 +518,9 @@ const proxyView = new Function('view', 'ui', 'uci', 'tailscale', 'E', '_', moder
         }),
         renderFieldGrid: () => proxyElement('div'),
         attachStatusPoll() {},
+        loadTailscalePanel: (_panel, classic) => { assert.equal(classic, false); tsnetRenders++; },
     },
     { get() {}, sections: () => [] },
-    { render: (classic) => { assert.equal(classic, false); tsnetRenders++; return proxyElement('div'); } },
     proxyElement,
     (s) => s
 );
@@ -930,7 +932,12 @@ console.log('PASS classic editor blocks writes after a read error and can retry'
 
 // Verify classic mixin view populates Unmodified placeholders from active YAML and Concord defaults
 const classicMixinOpts = new Map();
+const classicMixinWidgets = new Map();
+let resolveClassicYaml;
+const classicYaml = new Promise((resolve) => { resolveClassicYaml = resolve; });
 const makeOpt = (name) => {
+    const input = { placeholder: '' };
+    classicMixinWidgets.set(name, input);
     const o = {
         option: name,
         keylist: [],
@@ -938,6 +945,10 @@ const makeOpt = (name) => {
         subsection: { option: () => ({ depends() {}, value() {} }) },
         depends() {},
         value(k, v) { this.keylist.push(k); this.vallist.push(v ?? k); },
+        renderWidget() {
+            input.placeholder = this.placeholder;
+            return { querySelector: (selector) => selector === 'input[placeholder]' ? input : null };
+        },
     };
     classicMixinOpts.set(name, o);
     return o;
@@ -957,7 +968,10 @@ const classicMixinView = new Function('form', 'view', 'uci', 'fs', 'network', 'p
                 };
                 return sec;
             }
-            render() { return 'rendered'; }
+            render() {
+                for (const opt of classicMixinOpts.values()) opt.renderWidget();
+                return 'rendered';
+            }
         },
         NamedSection: 'NamedSection',
         ListValue: 'ListValue',
@@ -977,21 +991,26 @@ const classicMixinView = new Function('form', 'view', 'uci', 'fs', 'network', 'p
     {},
     {
         ruleProvidersDir: '/etc/nikkic/run/core/providers/rule',
-        yamlDefaults: async (prof) => {
+        yamlDefaults: (prof) => {
             assert.equal(prof, 'subscription:s1');
-            return {
-                mode: 'global',
-                unify_delay: '1',
-                mixed_port: '17890',
-                tun_congestion_controller: 'bbr',
-                api_secret: 'top-secret-value',
-            };
+            return classicYaml;
         },
     },
     (s) => s
 );
-const classicMixinData = await classicMixinView.load();
-classicMixinView.render(classicMixinData);
+const beforeYaml = new Promise((resolve) => setImmediate(resolve, 'YAML was required'));
+const classicMixinData = await Promise.race([classicMixinView.load(), beforeYaml]);
+assert.notEqual(classicMixinData, 'YAML was required', 'classic mixin load must finish before YAML metadata');
+assert.equal(await classicMixinView.render(classicMixinData), 'rendered');
+const classicMixedPort = classicMixinWidgets.get('mixed_port');
+classicMixedPort.value = '12345';
+resolveClassicYaml({
+    mode: 'global', unify_delay: '1', mixed_port: '17890',
+    tun_congestion_controller: 'bbr', api_secret: 'top-secret-value',
+});
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(classicMixedPort.placeholder, 'Unmodified (YAML: 17890)');
+assert.equal(classicMixedPort.value, '12345', 'late metadata cannot replace an edited value');
 assert.equal(classicMixinOpts.get('mode').placeholder, 'Unmodified (YAML: Global Mode)');
 assert.equal(classicMixinOpts.get('unify_delay').placeholder, 'Unmodified (YAML: Enable)');
 assert.equal(classicMixinOpts.get('mixed_port').placeholder, 'Unmodified (YAML: 17890)');
@@ -1003,3 +1022,70 @@ assert.equal(classicMixinOpts.get('tun_mtu').placeholder, 'Unmodified (Default: 
 assert.equal(classicMixinOpts.get('outbound_interface').placeholder, 'Unmodified');
 
 console.log('PASS classic-default mode, subtle switcher, Concord-ignored option cleanup, YAML defaults, and native classic Save/Apply/Reset');
+
+let resolveModernYaml, mixinShell;
+let mixinDirtyCount = 0;
+const modernYaml = new Promise((resolve) => { resolveModernYaml = resolve; });
+const mixinFields = new Map();
+const mixinWrites = [];
+const mixinRoot = proxyElement('div');
+const modernMixinView = new Function('form', 'view', 'uci', 'network', 'nikkic', 'ui', 'E', '_', modernMixinSrc)(
+    {},
+    { extend: (view) => view },
+    {
+        load: async () => {},
+        get: (_config, _section, name) => ({ profile: 'subscription:s1', ipv6: '0' })[name],
+        sections: () => [],
+        set: (_config, _section, key, value) => mixinWrites.push([key, value]),
+    },
+    { getNetworks: async () => [] },
+    { overview: async () => ({}), yamlDefaults: () => modernYaml },
+    {
+        isClassicMode: () => false,
+        attachStatusPoll() {},
+        createSegmented: () => ({ getValue: () => 'http' }),
+        createCombo: () => ({}),
+        svgEl: () => ({}),
+        createShell(options) {
+            mixinShell = options;
+            return {
+                root: mixinRoot, content: proxyElement('div'), applyStatus() {}, applyWarnings() {},
+                setDirtyCount(count) { mixinDirtyCount = count; },
+            };
+        },
+        renderFieldGrid(fields, ctx) {
+            const controls = {};
+            for (const field of fields) {
+                const control = {
+                    value: ctx.get(field),
+                    setValue(v) { this.value = v; },
+                    edit(v) { this.value = v; ctx.set(field, v); },
+                };
+                controls[field.key] = control;
+                mixinFields.set(field.key, control);
+            }
+            return { controls };
+        },
+        saveWithSmartReload: (_shell, save) => save(),
+        commitUci: async () => {},
+    },
+    (tag, attrs, children) => Object.assign(proxyElement(tag, attrs, children), { addEventListener() {} }),
+    (s) => s
+);
+const modernMixinData = await Promise.race([
+    modernMixinView.load(),
+    new Promise((resolve) => setImmediate(resolve, 'YAML was required')),
+]);
+assert.notEqual(modernMixinData, 'YAML was required', 'modern mixin load must finish before YAML metadata');
+assert.equal(modernMixinView.render(modernMixinData), mixinRoot);
+mixinFields.get('mode').edit('direct');
+const pendingMixinSave = mixinShell.onSave();
+assert.deepEqual(mixinWrites, [], 'diff-only save must use the inherited baseline');
+resolveModernYaml({ mode: 'global', log_level: 'info', ipv6: '1' });
+await pendingMixinSave;
+assert.equal(mixinFields.get('mode').value, 'direct', 'late YAML cannot override a live edit');
+assert.equal(mixinFields.get('log_level').value, 'info', 'untouched fields display the actual inherited value');
+assert.equal(mixinFields.get('ipv6').value, '0', 'UCI still takes precedence over YAML');
+assert.deepEqual(mixinWrites, [['mode', 'direct']]);
+assert.equal(mixinDirtyCount, 0, 'applying inherited values must not leave form changes');
+console.log('PASS both mixin views render before YAML and preserve edits when inherited values arrive');

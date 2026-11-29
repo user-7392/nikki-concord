@@ -5,7 +5,6 @@
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
 'require tools.nikkic-cn-bypass as cnBypass';
-'require tools.nikkic-tailscale as tailscale';
 
 function asList(val) {
     if (Array.isArray(val)) return val.filter(Boolean).map(String);
@@ -362,7 +361,11 @@ const proxySpec = {
                     { key: 'bypass_fwmark', label: _('Bypass FWMark'), type: 'chips', list: true, placeholder: '0x...' }
                 ], ctx), cnBypass.render()]);
             }
-            if (id === 'tailscale') return tailscale.render(false);
+            if (id === 'tailscale') {
+                const panel = E('div', { 'role': 'status' }, _('Loading…'));
+                ui.loadTailscalePanel(panel, false);
+                return panel;
+            }
             return ui.renderFieldGrid([
                 { key: 'reserved_ip', label: _('Reserved IP'), type: 'chips', list: true, span: 3, placeholder: 'CIDR...' },
                 { key: 'reserved_ip6', label: _('Reserved IP6'), type: 'chips', list: true, span: 3, placeholder: 'IPv6 CIDR...' },
