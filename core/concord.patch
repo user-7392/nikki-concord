@@ -342,8 +342,39 @@ index 06d8530..f3823ea 100644
 +    );
 +    assert!(status.success(), "{output}");
 +}
+diff --git a/crates/api/src/control.rs b/crates/api/src/control.rs
+index 6bf951b..5fb614f 100644
+--- a/crates/api/src/control.rs
++++ b/crates/api/src/control.rs
+@@ -1,7 +1,7 @@
+ use std::future::Future;
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, Weak};
+ 
+ use concord_common::sync::lock;
+ use concord_engine::{ControllerCors, Engine, Failure};
+@@ -50,6 +50,7 @@ pub struct ControllerSettings {
+ }
+ 
+ pub struct Control {
++    weak: Weak<Self>,
+     engine: Arc<Engine>,
+     bus: Arc<EventBus>,
+     options: ControlOptions,
+@@ -82,7 +83,8 @@ impl Control {
+             kind: None,
+             faults: Vec::new(),
+         });
+-        Arc::new(Control {
++        Arc::new_cyclic(|weak| Control {
++            weak: weak.clone(),
+             engine,
+             bus,
+             options,
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index ddc84d4..dca6f84 100644
+index ddc84d4..e3bbbe7 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
 @@ -10,13 +10,13 @@ use concord_engine::{
@@ -421,7 +452,7 @@ index ddc84d4..dca6f84 100644
 -        self.config_apply_as(origin, params).await
 +        let _answering = self.engine.hold_first_loads();
 +        self.engine
-+            .reload_as(origin, bytes, selected)
++            .reload_as_with(origin, bytes, selected, self.apply_committed(None))
 +            .await
 +            .map_err(|failure| match failure {
 +                concord_engine::Failure::InvalidArguments(message) => {
@@ -429,18 +460,29 @@ index ddc84d4..dca6f84 100644
 +                }
 +                failure => core_error(failure),
 +            })?;
-+        self.finish_successful_apply().await
++        Ok(self.apply_result())
      }
  
      pub async fn config_apply_as(
-@@ -155,26 +154,14 @@ impl Control {
+@@ -146,46 +145,56 @@ impl Control {
+         };
+         let applied = self
+             .engine
+-            .setup_as(
++            .setup_as_with(
+                 origin,
+                 SetupRequest {
+                     base,
+                     selected: params.selection,
+                     options: core_options(params.options),
                  },
++                self.apply_committed(self.host_owned().then(|| host.clone())),
              )
              .await;
 -        if let Some(level) = self.engine.log_level().await {
 -            self.bus.gate().set_level(level);
 -        }
-         let applied = match applied {
+-        let applied = match applied {
 -            Ok(()) => {
 -                self.configured.store(true, Ordering::SeqCst);
 -                self.clear_failure();
@@ -454,40 +496,58 @@ index ddc84d4..dca6f84 100644
 -                        .collect(),
 -                })
 -            }
-+            Ok(()) => self.finish_successful_apply().await,
++        match applied {
++            Ok(()) => Ok(self.apply_result()),
              Err(failure) => {
                  let error = core_error(failure);
-                 if matches!(error.data, ErrorData::Rejected { .. }) {
-+                    if let Some(level) = self.engine.log_level().await {
-+                        self.bus.gate().set_level(level);
-+                    }
-                     self.configured.store(true, Ordering::SeqCst);
-                     self.clear_failure();
-                     self.refresh();
-@@ -188,15 +175,35 @@ impl Control {
-         applied
-     }
- 
-+    async fn finish_successful_apply(&self) -> Result<ConfigApplyResult, ApiError> {
-+        if let Some(level) = self.engine.log_level().await {
-+            self.bus.gate().set_level(level);
+-                if matches!(error.data, ErrorData::Rejected { .. }) {
+-                    self.configured.store(true, Ordering::SeqCst);
+-                    self.clear_failure();
+-                    self.refresh();
+-                } else {
++                if !matches!(error.data, ErrorData::Rejected { .. }) {
+                     self.fail(&error);
++                    self.adopt_host_controller(host);
+                 }
+                 Err(error)
+             }
+-        };
+-        self.adopt_host_controller(host);
+-        applied
 +        }
-+        self.configured.store(true, Ordering::SeqCst);
-+        self.clear_failure();
-+        self.refresh();
-+        Ok(ConfigApplyResult {
++    }
++
++    fn apply_committed(
++        &self,
++        host: Option<HostSettings>,
++    ) -> impl FnOnce(concord_common::LogLevel) + Send + 'static {
++        let weak = self.weak.clone();
++        move |level| {
++            if let Some(control) = weak.upgrade() {
++                control.bus.gate().set_level(level);
++                control.configured.store(true, Ordering::SeqCst);
++                control.clear_failure();
++                control.refresh();
++                if let Some(host) = host {
++                    apply_host_controller(&control.controller, host);
++                }
++            }
++        }
++    }
++
++    fn apply_result(&self) -> ConfigApplyResult {
++        ConfigApplyResult {
 +            warnings: self
 +                .engine
 +                .warnings()
 +                .into_iter()
 +                .map(convert::warning)
 +                .collect(),
-+        })
-+    }
-+
++        }
+     }
+ 
      pub async fn config_patch_as(
-         &self,
-         origin: Origin,
+@@ -194,9 +203,12 @@ impl Control {
          params: ConfigPatchParams,
      ) -> Result<ChangeSeq, ApiError> {
          self.require_configured()?;
@@ -503,7 +563,7 @@ index ddc84d4..dca6f84 100644
          let request = UpdateRequest {
              tun: params.tun.map(|tun| EngineTunPatch {
                  enable: tun.enable,
-@@ -223,13 +230,28 @@ impl Control {
+@@ -223,13 +235,28 @@ impl Control {
              geox_url: params.geox_url,
              options: params.options.map(core_options),
          };
@@ -538,7 +598,7 @@ index ddc84d4..dca6f84 100644
      }
  
      pub(super) async fn config_apply(
-@@ -243,43 +265,13 @@ impl Control {
+@@ -243,43 +270,13 @@ impl Control {
          &self,
          params: ConfigPatchParams,
      ) -> Result<ChangeSeq, ApiError> {
@@ -572,12 +632,12 @@ index ddc84d4..dca6f84 100644
 -        let mut next = self.controller.borrow().clone();
 -        if let Some(address) = external_controller {
 -            next.address = address;
--        }
--        if let Some(secret) = secret {
--            next.secret = secret;
 +        if self.host_owned() && self.configured.load(Ordering::SeqCst) {
 +            apply_host_controller(&self.controller, host);
          }
+-        if let Some(secret) = secret {
+-            next.secret = secret;
+-        }
 -        if let Some(cors) = external_controller_cors {
 -            next.cors = ControllerCors::or_defaults(cors.allow_origins, cors.allow_private_network);
 -        }
@@ -585,7 +645,7 @@ index ddc84d4..dca6f84 100644
      }
  
      pub(super) async fn config_general(&self, _params: Empty) -> Result<GeneralState, ApiError> {
-@@ -344,3 +336,23 @@ impl Control {
+@@ -344,3 +341,23 @@ impl Control {
          }
      }
  }
@@ -718,6 +778,151 @@ index 6c825ea..3bb9d8b 100644
          assert_eq!(fast_order, slow_order);
          assert_eq!(fast_groups, slow_groups);
          assert_eq!(fast_nodes, slow_nodes);
+diff --git a/crates/api/tests/behaviour.rs b/crates/api/tests/behaviour.rs
+index 84ebeda..5ed91b8 100644
+--- a/crates/api/tests/behaviour.rs
++++ b/crates/api/tests/behaviour.rs
+@@ -2859,3 +2859,140 @@ rules:
+     );
+     rig.finish().await;
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn a_cancelled_first_apply_still_updates_control_state() {
++    use concord_common::{Change, CoreEvent, EventSink};
++    use std::sync::{Mutex, mpsc};
++
++    struct AppliedGate {
++        reached: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
++        release: Mutex<mpsc::Receiver<()>>,
++    }
++    impl EventSink for AppliedGate {
++        fn enabled(&self) -> bool {
++            true
++        }
++        fn publish(&self, event: CoreEvent) {
++            if matches!(event, CoreEvent::State(change) if change.change == Change::Applied)
++                && let Some(reached) = self.reached.lock().unwrap().take()
++            {
++                reached.send(()).unwrap();
++                self.release
++                    .lock()
++                    .unwrap()
++                    .recv_timeout(Duration::from_secs(5))
++                    .unwrap();
++            }
++        }
++    }
++
++    let (reached, reached_rx) = tokio::sync::oneshot::channel();
++    let (release, release_rx) = mpsc::channel();
++    let engine = Engine::new(EngineConfig {
++        sink: Arc::new(AppliedGate {
++            reached: Mutex::new(Some(reached)),
++            release: Mutex::new(release_rx),
++        }),
++        android: false,
++        platform: Arc::new(NativePlatform::new()),
++    });
++    let control = Control::new(engine.clone(), EventBus::new(), ControlOptions::default());
++    let home = tempfile::tempdir().unwrap();
++    std::fs::write(home.path().join("config.yaml"), "mode: direct\n").unwrap();
++    control
++        .core_init(CoreInitParams {
++            home: home.path().to_str().unwrap().to_string(),
++            sdk_int: None,
++        })
++        .await
++        .unwrap();
++    let apply = tokio::spawn({
++        let control = control.clone();
++        async move {
++            control
++                .config_apply(ConfigApplyParams {
++                    host: Some(HostSettings {
++                        external_controller: Some("127.0.0.1:0".into()),
++                        ..HostSettings::default()
++                    }),
++                    ..ConfigApplyParams::default()
++                })
++                .await
++        }
++    });
++    timeout(Duration::from_secs(5), reached_rx)
++        .await
++        .unwrap()
++        .unwrap();
++    apply.abort();
++    assert!(apply.await.unwrap_err().is_cancelled());
++    release.send(()).unwrap();
++
++    let applied = timeout(Duration::from_secs(5), engine.general())
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(applied.mode.as_str(), "direct");
++    assert_eq!(
++        control.external_controller().borrow().address,
++        "127.0.0.1:0"
++    );
++    control
++        .config_patch(ConfigPatchParams::default())
++        .await
++        .unwrap();
++    control.shutdown().await;
++}
++
++#[tokio::test]
++async fn a_cancelled_rule_refresh_releases_the_provider() {
++    let rig = Rig::new().await;
++    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = remote.local_addr().unwrap().port();
++    std::fs::create_dir_all(rig.home.join("rules")).unwrap();
++    std::fs::write(rig.home.join("rules/held.txt"), "192.0.2.0/24\n").unwrap();
++    rig.write_config(&format!(
++        "rule-providers:\n  held: {{type: http, url: 'http://127.0.0.1:{port}/held.txt', path: rules/held.txt, interval: 0, format: text, behavior: ipcidr}}\nrules: ['MATCH,DIRECT']\n"
++    ));
++    rig.apply().await.unwrap();
++    let refresh = tokio::spawn({
++        let control = rig.control.clone();
++        async move { control.refresh_provider(ProviderKind::Rule, "held").await }
++    });
++    let (mut socket, _) = timeout(Duration::from_secs(5), remote.accept())
++        .await
++        .unwrap()
++        .unwrap();
++    let mut bytes = [0; 128];
++    assert_ne!(
++        timeout(Duration::from_secs(5), socket.read(&mut bytes))
++            .await
++            .unwrap()
++            .unwrap(),
++        0
++    );
++    refresh.abort();
++    assert!(refresh.await.unwrap_err().is_cancelled());
++    drop(socket);
++    let source = async {
++        let (mut socket, _) = remote.accept().await.unwrap();
++        assert_ne!(socket.read(&mut bytes).await.unwrap(), 0);
++        let rules = "198.51.100.0/24\n";
++        let response = format!(
++            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rules}",
++            rules.len()
++        );
++        socket.write_all(response.as_bytes()).await.unwrap();
++    };
++    let (retried, ()) = timeout(Duration::from_secs(5), async {
++        tokio::join!(
++            rig.control.refresh_provider(ProviderKind::Rule, "held"),
++            source
++        )
++    })
++    .await
++    .unwrap();
++    retried.unwrap();
++    rig.finish().await;
++}
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index 134c91c..260631e 100644
 --- a/crates/common/src/outbound.rs
@@ -1716,10 +1921,10 @@ index 63fc7f0..0e2f700 100644
          };
          self.own.spawn_to_end(update);
 diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
-index 8bd3a00..f7c59c3 100644
+index 8bd3a00..f3e620a 100644
 --- a/crates/engine/src/engine/providers.rs
 +++ b/crates/engine/src/engine/providers.rs
-@@ -60,16 +60,37 @@ impl Providers<'_> {
+@@ -60,16 +60,36 @@ impl Providers<'_> {
          if let Some(rules) = self.rule_providers()
              && let Some(provider) = rules.get(name)
          {
@@ -1733,7 +1938,7 @@ index 8bd3a00..f7c59c3 100644
 -            self.refresh_route();
 -            return Ok(());
 +            return self.refresh_rule(name, &rules, provider).await;
-+        }
+         }
 +        self.update_proxy(name).await
 +    }
 +
@@ -1752,11 +1957,10 @@ index 8bd3a00..f7c59c3 100644
 +        rules: &RuleProviders,
 +        provider: &RuleProvider,
 +    ) -> Result<(), Failure> {
-+        if !rules.claim(provider) {
-+            return Err(updating_failure(name));
-         }
++        let _claim = rules
++            .claim(provider)
++            .ok_or_else(|| updating_failure(name))?;
 +        let outcome = rules.reported(provider, rules.pull(provider)).await;
-+        rules.release(provider);
 +        outcome.map_err(|err| request_failure(err, Some(name)))?;
 +        self.refresh_route();
 +        Ok(())
@@ -1766,12 +1970,27 @@ index 8bd3a00..f7c59c3 100644
          self.proxy_provider(name)?
              .update()
              .await
+@@ -94,11 +114,10 @@ impl Providers<'_> {
+                 return Err(update_failure(name, "not external provider"));
+             }
+             let provider: Arc<RuleProvider> = provider.clone();
+-            if !rules.claim(&provider) {
+-                return Err(updating_failure(name));
+-            }
++            let _claim = rules
++                .claim(&provider)
++                .ok_or_else(|| updating_failure(name))?;
+             let outcome = rules.side_load(&provider, data.into_bytes()).await;
+-            rules.release(&provider);
+             outcome.map_err(|err| update_failure(name, err))?;
+             self.refresh_route();
+             return Ok(());
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
-index 0000000..4ef528a
+index 0000000..eb49ac7
 --- /dev/null
 +++ b/crates/engine/src/engine/setup.rs
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,244 @@
 +use std::collections::BTreeMap;
 +use std::sync::Arc;
 +use std::sync::atomic::Ordering;
@@ -1798,7 +2017,16 @@ index 0000000..4ef528a
 +        origin: Origin,
 +        request: SetupRequest,
 +    ) -> Result<(), Failure> {
-+        self.prepare_setup(origin, request, None).await
++        self.setup_as_with(origin, request, |_| {}).await
++    }
++
++    pub async fn setup_as_with(
++        self: &Arc<Self>,
++        origin: Origin,
++        request: SetupRequest,
++        committed: impl FnOnce(concord_common::LogLevel) + Send + 'static,
++    ) -> Result<(), Failure> {
++        self.prepare_setup(origin, request, None, committed).await
 +    }
 +
 +    pub async fn reload_as(
@@ -1806,6 +2034,16 @@ index 0000000..4ef528a
 +        origin: Origin,
 +        bytes: Vec<u8>,
 +        selected: BTreeMap<String, String>,
++    ) -> Result<(), Failure> {
++        self.reload_as_with(origin, bytes, selected, |_| {}).await
++    }
++
++    pub async fn reload_as_with(
++        self: &Arc<Self>,
++        origin: Origin,
++        bytes: Vec<u8>,
++        selected: BTreeMap<String, String>,
++        committed: impl FnOnce(concord_common::LogLevel) + Send + 'static,
 +    ) -> Result<(), Failure> {
 +        self.prepare_setup(
 +            origin,
@@ -1815,6 +2053,7 @@ index 0000000..4ef528a
 +                options: CoreOptions::default(),
 +            },
 +            Some(bytes.into()),
++            committed,
 +        )
 +        .await
 +    }
@@ -1824,6 +2063,7 @@ index 0000000..4ef528a
 +        origin: Origin,
 +        request: SetupRequest,
 +        reload: Option<Arc<[u8]>>,
++        committed: impl FnOnce(concord_common::LogLevel) + Send + 'static,
 +    ) -> Result<(), Failure> {
 +        if !self.is_initialized() {
 +            return Err(Failure::core(NOT_INITIALIZED));
@@ -1859,7 +2099,7 @@ index 0000000..4ef528a
 +                    home.write_atomic(home.join("config.yaml"), &bytes)?;
 +                }
 +                engine
-+                    .finish_setup(origin, state, home, selections, outcome)
++                    .finish_setup(origin, state, home, selections, outcome, committed)
 +                    .await
 +            }
 +            .await;
@@ -1877,6 +2117,7 @@ index 0000000..4ef528a
 +        home: Arc<HomeDir>,
 +        selections: Arc<SelectionStore>,
 +        (built, rejected): (apply::Built, Option<String>),
++        committed: impl FnOnce(concord_common::LogLevel),
 +    ) -> Result<(), Failure> {
 +        let apply::Built {
 +            runtime,
@@ -1955,7 +2196,9 @@ index 0000000..4ef528a
 +            self.shared.fetcher.clone(),
 +            &self.tasks,
 +        );
++        let level = applied.general.log_level;
 +        *state = Some(applied);
++        committed(level);
 +        drop(state);
 +        self.own
 +            .spawn_blocking(concord_platform::release_free_memory);
@@ -1993,7 +2236,7 @@ index 0000000..4ef528a
 +    }
 +}
 diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
-index fc724db..adc1fce 100644
+index fc724db..cf43ca2 100644
 --- a/crates/engine/src/engine/tests.rs
 +++ b/crates/engine/src/engine/tests.rs
 @@ -61,6 +61,47 @@ async fn repeated_applies_release_the_runtimes_they_replace() {
@@ -2053,6 +2296,40 @@ index fc724db..adc1fce 100644
          .await
          .unwrap();
      let built = apply::build(
+@@ -494,3 +535,33 @@ async fn shutdown_closes_a_connection_still_in_its_handshake() {
+         "the connection stayed open: {read:?}"
+     );
+ }
++
++#[tokio::test(start_paused = true)]
++async fn a_queued_named_tun_start_does_not_hold_up_shutdown() {
++    use std::pin::pin;
++
++    let engine = bare_engine();
++    let home = tempfile::tempdir().unwrap();
++    std::fs::write(home.path().join("config.yaml"), "mode: direct\n").unwrap();
++    engine.init(home.path().to_str().unwrap(), 0).unwrap();
++    engine
++        .setup(SetupRequest {
++            base: None,
++            selected: BTreeMap::new(),
++            options: CoreOptions::default(),
++        })
++        .await
++        .unwrap();
++    let state = engine.state.lock().await;
++    let mut shutdown = pin!(engine.shutdown());
++    assert!(futures_util::poll!(&mut shutdown).is_pending());
++    let mut named_tun = pin!(engine.start_named_tun(None));
++    assert!(futures_util::poll!(&mut named_tun).is_pending());
++    drop(state);
++
++    let started = tokio::time::Instant::now();
++    shutdown.await;
++    let delay = started.elapsed();
++    assert!(delay < SHUTDOWN_GRACE, "{delay:?}");
++    assert!(named_tun.await.is_err());
++}
 diff --git a/crates/engine/src/engine/tun.rs b/crates/engine/src/engine/tun.rs
 index f9f31cd..0fbadcc 100644
 --- a/crates/engine/src/engine/tun.rs
@@ -2071,11 +2348,20 @@ index f9f31cd..0fbadcc 100644
                  &self.shared.tunnel,
                  &self.shared.sockets,
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 953888e..d9be0c2 100644
+index 953888e..bb686f6 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -14,17 +14,59 @@ use crate::lan::LanPatch;
+@@ -7,24 +7,102 @@ use concord_common::{Change, FindProcessMode, GeneralChange, LogLevel, Origin, T
+ use concord_config::general::General;
+ 
+ use super::views::users_of;
+-use super::{Engine, UpdateRequest};
++use super::{Engine, TunPatch, UpdateRequest};
+ use crate::apply::Applied;
+ use crate::error::Failure;
+ use crate::lan::LanPatch;
  use crate::resources::GeoUrls;
++use crate::tun::TunStartError;
  
  impl Engine {
 -    pub async fn update(&self, request: UpdateRequest) -> Result<(), Failure> {
@@ -2129,6 +2415,41 @@ index 953888e..d9be0c2 100644
 +            .map_err(|_| Failure::core("configuration patch stopped"))
 +    }
 +
++    /// Starts a named TUN and rolls back a failed start under the same configuration lock.
++    pub async fn start_named_tun(
++        self: &Arc<Self>,
++        device: Option<String>,
++    ) -> Result<(), TunStartError> {
++        let mut state = self.state.clone().lock_owned().await;
++        if state.is_none() {
++            return Err(Failure::core("config is not applied").into());
++        }
++        let enable = named_tun_request(true, device);
++        let disable = named_tun_request(false, None);
++        let enable_lan = LanPatch::of(&enable)?;
++        let disable_lan = LanPatch::of(&disable)?;
++        let engine = self.clone();
++        let (finished, result) = tokio::sync::oneshot::channel();
++        self.own.spawn_to_end(async move {
++            let applied = state.as_mut().expect("the applied state is locked");
++            engine
++                .commit_update(Origin::Host, enable, enable_lan, applied)
++                .await;
++            let outcome = if let Some(fault) = engine.tun_fault() {
++                engine
++                    .commit_update(Origin::Host, disable, disable_lan, applied)
++                    .await;
++                Err(TunStartError::Unavailable(fault.message))
++            } else {
++                Ok(())
++            };
++            let _ = finished.send(outcome);
++        });
++        result
++            .await
++            .map_err(|_| Failure::core("named TUN start stopped"))?
++    }
++
 +    async fn commit_update(
 +        &self,
 +        origin: Origin,
@@ -2139,7 +2460,7 @@ index 953888e..d9be0c2 100644
          let before = Settled::of(applied, &self.shared.geo.urls.load());
          let general = &mut applied.general;
          if let Some(port) = request.mixed_port {
-@@ -78,7 +120,9 @@ impl Engine {
+@@ -78,7 +156,9 @@ impl Engine {
                  .set_dial_flags(general.tcp_concurrent, general.ipv6);
          }
          if let Some(patch) = request.tun {
@@ -2150,7 +2471,7 @@ index 953888e..d9be0c2 100644
              if let Some(auto_route) = patch.auto_route {
                  applied.tun.auto_route = auto_route;
              }
-@@ -128,7 +172,7 @@ impl Engine {
+@@ -128,7 +208,7 @@ impl Engine {
          if !change.is_empty() {
              self.publish_change(&mut seq, origin, Change::General(change));
          }
@@ -2159,6 +2480,24 @@ index 953888e..d9be0c2 100644
      }
  
      fn patch_credentials(
+@@ -159,6 +239,17 @@ impl Engine {
+ }
+ 
+ /// What `update` can change that a host keeps, so a patch reports only what moved.
++fn named_tun_request(enable: bool, device: Option<String>) -> UpdateRequest {
++    UpdateRequest {
++        tun: Some(TunPatch {
++            enable: Some(enable),
++            device,
++            auto_route: None,
++        }),
++        ..UpdateRequest::default()
++    }
++}
++
+ struct Settled {
+     mode: TunnelMode,
+     log_level: LogLevel,
 diff --git a/crates/engine/src/engine/views.rs b/crates/engine/src/engine/views.rs
 index 4de5520..622ecd0 100644
 --- a/crates/engine/src/engine/views.rs
@@ -2365,10 +2704,25 @@ index b2873cc..7197cc4 100644
      })
      .await?
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index 5e69820..3ffef4b 100644
+index 5e69820..3a1e0ed 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
-@@ -299,12 +299,11 @@ impl RuleProviders {
+@@ -60,6 +60,14 @@ pub(crate) struct RuleProvider {
+     gate: tokio::sync::Mutex<()>,
+ }
+ 
++pub(crate) struct RuleUpdate<'a>(&'a AtomicBool);
++
++impl Drop for RuleUpdate<'_> {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
+ pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
+     match behavior {
+         RuleBehavior::Domain => Behavior::Domain,
+@@ -299,12 +307,11 @@ impl RuleProviders {
                  .await
                  .and_then(|meta| meta.modified())
                  .ok();
@@ -2385,44 +2739,67 @@ index 5e69820..3ffef4b 100644
                      let interval = Duration::from_secs(u64::from(provider.def.interval));
                      return Ok(provider.since_update() > interval);
                  }
+@@ -395,12 +402,11 @@ impl RuleProviders {
+         outcome
+     }
+ 
+-    pub fn claim(&self, provider: &RuleProvider) -> bool {
+-        !provider.updating.swap(true, Ordering::AcqRel)
+-    }
+-
+-    pub fn release(&self, provider: &RuleProvider) {
+-        provider.updating.store(false, Ordering::Release);
++    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<RuleUpdate<'a>> {
++        if provider.updating.swap(true, Ordering::AcqRel) {
++            return None;
++        }
++        Some(RuleUpdate(&provider.updating))
+     }
+ 
+     /// `answered` holds back every step of each first load, as
+@@ -501,14 +507,13 @@ impl RuleProviders {
+     }
+ 
+     async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
+-        if !self.claim(provider) {
++        let Some(_claim) = self.claim(provider) else {
+             return false;
+-        }
++        };
+         let pulled = self.reported(provider, self.pull(provider)).await;
+         if let Err(err) = &pulled {
+             tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
+         }
+-        self.release(provider);
+         pulled.is_ok()
+     }
+ }
 diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
-index f0525a7..0809220 100644
+index f0525a7..8d25d48 100644
 --- a/crates/engine/src/tun.rs
 +++ b/crates/engine/src/tun.rs
-@@ -327,10 +327,28 @@ impl Engine {
+@@ -326,29 +326,11 @@ impl Engine {
+         !self.is_android()
      }
  
-     /// Turns TUN on with this device, and off again if it did not come up.
+-    /// Turns TUN on with this device, and off again if it did not come up.
 -    pub async fn start_named_tun(&self, device: Option<String>) -> Result<(), TunStartError> {
-+    pub async fn start_named_tun(
-+        self: &Arc<Self>,
-+        device: Option<String>,
-+    ) -> Result<(), TunStartError> {
-+        let engine = self.clone();
-+        let (finished, result) = tokio::sync::oneshot::channel();
-+        self.tasks().spawn_to_end(async move {
-+            let result = engine.enable_named_tun(device).await;
-+            let _ = finished.send(result);
-+        });
-+        result
-+            .await
-+            .map_err(|_| Failure::core("named TUN start stopped"))?
-+    }
-+
-+    async fn enable_named_tun(
-+        self: &Arc<Self>,
-+        device: Option<String>,
-+    ) -> Result<(), TunStartError> {
-         self.update(UpdateRequest {
-             tun: Some(TunPatch {
+-        self.update(UpdateRequest {
+-            tun: Some(TunPatch {
 -                enable: true,
-+                enable: Some(true),
-                 device,
-                 auto_route: None,
-             }),
-@@ -345,10 +363,10 @@ impl Engine {
-     }
- 
+-                device,
+-                auto_route: None,
+-            }),
+-            ..UpdateRequest::default()
+-        })
+-        .await?;
+-        if let Some(fault) = self.tun_fault() {
+-            self.disable_tun().await?;
+-            return Err(TunStartError::Unavailable(fault.message));
+-        }
+-        Ok(())
+-    }
+-
      /// Turns off the TUN device the core opened by name.
 -    pub async fn disable_tun(&self) -> Result<(), Failure> {
 +    pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
@@ -7046,9 +7423,24 @@ index 423ac4a..5c50f51 100644
              let forgotten = batch.forgotten;
              (flow, RoundLease { forgotten })
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index c361046..f39cac4 100644
+index c361046..37a39ce 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
+@@ -1,12 +1,12 @@
+ use std::cell::RefCell;
+-use std::collections::{HashMap, HashSet, VecDeque};
++use std::collections::{HashMap, VecDeque};
+ use std::future::poll_fn;
+ use std::hash::{BuildHasherDefault, Hasher};
+ use std::io;
+ use std::marker::PhantomData;
+ use std::net::{IpAddr, SocketAddr};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+-use std::sync::{Arc, Mutex, OnceLock, RwLock};
++use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+ use std::task::{Context, Poll, Waker};
+ use std::time::Duration;
+ 
 @@ -15,8 +15,8 @@ use concord_common::addr::unmap;
  use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet, send_packet};
  use concord_common::sync::{lock, read, write};
@@ -7092,7 +7484,31 @@ index c361046..f39cac4 100644
      /// Set only for a protocol whose session is bound to one destination.
      dst: Option<Address>,
  }
-@@ -220,6 +231,7 @@ mod tests {
+@@ -123,7 +134,13 @@ impl Flow {
+     /// A session outlives its idle flows, and a busy one sees many destinations.
+     fn detach(&self, id: &FlowId) {
+         if let Some(ready) = self.ready.get() {
+-            lock(&ready.session.flows).remove(id);
++            let mut flows = lock(&ready.session.flows);
++            if flows
++                .get(id)
++                .is_some_and(|flow| std::ptr::eq(flow.as_ptr(), self))
++            {
++                flows.remove(id);
++            }
+         }
+     }
+ }
+@@ -136,7 +153,7 @@ struct Session {
+     first_target: SocketAddr,
+     restore: RwLock<HashMap<IpAddr, IpAddr>>,
+     has_restore: AtomicBool,
+-    flows: Mutex<HashSet<FlowId>>,
++    flows: Mutex<HashMap<FlowId, Weak<Flow>>>,
+     last_active: AtomicU32,
+     overflow: Mutex<VecDeque<(Queued, Address)>>,
+     overflow_len: AtomicUsize,
+@@ -220,6 +237,7 @@ mod tests {
          tunnel.set_status(crate::runtime::TunnelStatus::Running);
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -7100,7 +7516,7 @@ index c361046..f39cac4 100644
              src: nat_src(source(), 7),
              conn: 7,
              dst: target(),
-@@ -254,6 +266,42 @@ mod tests {
+@@ -254,6 +272,42 @@ mod tests {
          assert!(Arc::ptr_eq(&**session.reply.load(), &moved));
      }
  
@@ -7143,7 +7559,7 @@ index c361046..f39cac4 100644
      #[derive(Default)]
      struct Wire {
          send_error: Option<io::ErrorKind>,
-@@ -508,10 +556,12 @@ mod tests {
+@@ -508,10 +562,12 @@ mod tests {
              0,
          ));
          let key = SessionKey {
@@ -7156,7 +7572,16 @@ index c361046..f39cac4 100644
              dst: None,
          };
          let session = Arc::new(Session {
-@@ -535,6 +585,7 @@ mod tests {
+@@ -522,7 +578,7 @@ mod tests {
+             first_target: "1.1.1.1:53".parse().unwrap(),
+             restore: RwLock::new(HashMap::new()),
+             has_restore: AtomicBool::new(false),
+-            flows: Mutex::new(HashSet::new()),
++            flows: Mutex::new(HashMap::new()),
+             last_active: AtomicU32::new(0),
+             overflow: Mutex::new(VecDeque::new()),
+             overflow_len: AtomicUsize::new(0),
+@@ -535,12 +591,14 @@ mod tests {
              .slots
              .insert(key, Arc::new(OnceCell::new_with(Some(session.clone()))));
          let id = FlowId {
@@ -7164,7 +7589,16 @@ index c361046..f39cac4 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -562,6 +613,7 @@ mod tests {
+         };
+-        lock(&session.flows).insert(id.clone());
+-        inner.nat.flows.insert(id, pending_flow());
++        let flow = pending_flow();
++        lock(&session.flows).insert(id.clone(), Arc::downgrade(&flow));
++        inner.nat.flows.insert(id, flow);
+         session
+     }
+ 
+@@ -562,6 +620,7 @@ mod tests {
          let flows: Vec<_> = (1..=3)
              .map(|port| {
                  let id = FlowId {
@@ -7172,7 +7606,24 @@ index c361046..f39cac4 100644
                      src: SocketAddr::from(([10, 0, 0, 2], port)),
                      conn: 0,
                      dst: target(),
-@@ -733,6 +785,7 @@ mod tests {
+@@ -694,9 +753,16 @@ mod tests {
+         let (_tunnel, inner) = inner();
+         let old = session(&inner, Arc::default(), Arc::default(), 1);
+         let new = session(&inner, Arc::default(), Arc::default(), 1);
++        let id = lock(&new.flows).keys().next().unwrap().clone();
++        let replacement = inner.nat.flows.get(&id).unwrap().clone();
+ 
+         inner.nat.drop_session(&old);
+ 
++        assert!(Arc::ptr_eq(
++            &inner.nat.flows.get(&id).unwrap(),
++            &replacement
++        ));
++
+         let slot = inner.nat.slots.get(&new.key).unwrap();
+         assert!(Arc::ptr_eq(slot.get().unwrap(), &new));
+     }
+@@ -733,6 +799,7 @@ mod tests {
          let session = session(&inner, wire, client.clone(), 1);
          inner.nat.clock.store(42, Ordering::Relaxed);
          let id = FlowId {
@@ -7180,7 +7631,7 @@ index c361046..f39cac4 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1103,44 +1156,45 @@ mod tests {
+@@ -1103,44 +1170,45 @@ mod tests {
          let (_tunnel, inner) = inner();
          let session = session(&inner, batching(), Arc::default(), 1);
          let id = FlowId {
@@ -7235,7 +7686,7 @@ index c361046..f39cac4 100644
              "a new round starts empty"
          );
      }
-@@ -1155,17 +1209,18 @@ mod tests {
+@@ -1155,17 +1223,18 @@ mod tests {
          });
          let session = session(&inner, wire, Arc::default(), 1);
          let id = FlowId {
@@ -7257,9 +7708,28 @@ index c361046..f39cac4 100644
  
      fn adopted(payloads: &[Vec<u8>]) -> (Tunnel, Arc<Inner>, Arc<Session>, Arc<dyn ReplySource>) {
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index f155c6e..04fe5b8 100644
+index f155c6e..e3e441a 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
+@@ -1,5 +1,3 @@
+-use std::sync::Weak;
+-
+ use super::*;
+ 
+ #[derive(Default)]
+@@ -20,8 +18,10 @@ impl UdpNat {
+ 
+     pub(super) fn drop_session(&self, session: &Session) {
+         let flows = std::mem::take(&mut *lock(&session.flows));
+-        for id in flows {
+-            self.flows.remove(&id);
++        for (id, flow) in flows {
++            self.flows.remove_if(&id, |_, current| {
++                std::ptr::eq(flow.as_ptr(), Arc::as_ptr(current))
++            });
+         }
+         self.slots.remove_if(&session.key, |_, slot| {
+             slot.get()
 @@ -93,29 +93,27 @@ pub(crate) fn handle(
      if !inner.handles(flow.inbound.kind) {
          return;
@@ -7339,8 +7809,42 @@ index f155c6e..04fe5b8 100644
          connect(&inner, &runtime, &flow, &id, &mut state, reply).await
      };
      match closing.run_until_cancelled(set_up).await {
+@@ -228,10 +234,16 @@ pub(super) async fn establish(
+                 state.source_detail(),
+                 state.remote_text()
+             );
+-            inner.nat.flows.remove(&id);
++            inner
++                .nat
++                .flows
++                .remove_if(&id, |_, current| Arc::ptr_eq(current, &flow));
+         }
+         None => {
+-            inner.nat.flows.remove(&id);
++            inner
++                .nat
++                .flows
++                .remove_if(&id, |_, current| Arc::ptr_eq(current, &flow));
+         }
+     }
+ }
+@@ -277,7 +289,13 @@ pub(super) async fn connect(
+     if let (Some(origin), Some(ip)) = (id.dst.ip(), target.ip()) {
+         session.map_target(unmap(ip), unmap(origin));
+     }
+-    lock(&session.flows).insert(id.clone());
++    {
++        let mut flows = lock(&session.flows);
++        if session.ended.load(Ordering::Acquire) {
++            return Err(io::ErrorKind::NotConnected.into());
++        }
++        flows.insert(id.clone(), Arc::downgrade(flow));
++    }
+     session.update_reply(&reply);
+     flush_pending(inner, flow, session, target).await;
+     Ok(())
 diff --git a/crates/tunnel/src/udp/recv.rs b/crates/tunnel/src/udp/recv.rs
-index 45ee637..e6137a9 100644
+index 45ee637..9b433d3 100644
 --- a/crates/tunnel/src/udp/recv.rs
 +++ b/crates/tunnel/src/udp/recv.rs
 @@ -191,6 +191,7 @@ pub(super) fn delivered(result: io::Result<()>) -> bool {
@@ -7366,14 +7870,14 @@ index 45ee637..e6137a9 100644
 +        if flows.len() != 1 {
 +            return None;
 +        }
-+        flows.iter().next().cloned()?
++        flows.keys().next().cloned()?
 +    };
 +    nat.flows.get(&only).map(|flow| flow.clone())
  }
  
  /// Hands the session's receiving to its reply writer when the session receives in batches and
 diff --git a/crates/tunnel/src/udp/session.rs b/crates/tunnel/src/udp/session.rs
-index 241979c..487f8db 100644
+index 241979c..e9b2282 100644
 --- a/crates/tunnel/src/udp/session.rs
 +++ b/crates/tunnel/src/udp/session.rs
 @@ -20,10 +20,17 @@ pub(super) async fn session_for(
@@ -7483,6 +7987,15 @@ index 241979c..487f8db 100644
  pub(super) async fn new_session(
      inner: &Arc<Inner>,
      runtime: &Arc<Runtime>,
+@@ -97,7 +146,7 @@ pub(super) async fn new_session(
+         first_target,
+         restore: RwLock::new(HashMap::new()),
+         has_restore: AtomicBool::new(false),
+-        flows: Mutex::new(HashSet::new()),
++        flows: Mutex::new(HashMap::new()),
+         last_active: AtomicU32::new(now),
+         overflow: Mutex::new(VecDeque::new()),
+         overflow_len: AtomicUsize::new(0),
 diff --git a/crates/tunnel/src/udp/tests/alloc.rs b/crates/tunnel/src/udp/tests/alloc.rs
 index 2c35aaa..f28ef1b 100644
 --- a/crates/tunnel/src/udp/tests/alloc.rs

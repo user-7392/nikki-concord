@@ -133,8 +133,14 @@ remove_hijack_entries() {
                     [ -z "$remaining" ] || continue
                 fi
                 if ! ip "$family" route del "$first" default dev "$second" table "$table"; then
-                    remaining=$(ip "$family" route show table "$table" exact default dev "$second" type "$first") || failed=1
-                    [ -z "$remaining" ] || failed=1
+                    if remaining=$(LC_ALL=C ip "$family" route show table "$table" exact default dev "$second" type "$first" 2>&1); then
+                        [ -z "$remaining" ] || failed=1
+                    else
+                        case "$remaining" in
+                            *"FIB table does not exist"*) ;;
+                            *) failed=1 ;;
+                        esac
+                    fi
                 fi
                 ;;
             routes:dummy)
