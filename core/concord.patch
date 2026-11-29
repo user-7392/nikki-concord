@@ -13,9 +13,18 @@ index 8f90576..62b26d2 100644
  The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
  (no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index 9281b40..c0cd2b9 100644
+index 9281b40..d79fbcd 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
+@@ -595,7 +595,7 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
+ | `dns::resolver::DEFAULT_IPV6_WAIT` | 100 ms | B | mihomo waits 100 ms for AAAA (`dns/resolver.go:94`, config default IPv6Timeout 100 at `config/config.go:511`); Concord 100 ms matches. |
+ | `dns::resolver::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = 5 s (`component/resolver/resolver.go:38`); Concord 5 s matches. |
+ | `dns::system::REFRESH` | 300 s | B | mihomo re-reads system DNS servers after SystemDnsFlushTime = 5 min (`dns/system.go:16`); Concord 300 s matches. |
+-| `engine::dns_server::MAX_DATAGRAM` | 512 | B | Query buffer of the `dns.listen` UDP server: mihomo's is a miekg/dns `Server` with `UDPSize` unset (`dns/server.go:114`), which takes `MinMsgSize` = 512 (miekg/dns v1.1.63 `server.go:285-286`, `dns.go:15`). Answers are not bounded by it. |
++| `engine::dns_server::MAX_DATAGRAM` | 65535 | A | RFC 768 defines a 16-bit UDP length field. The receive loop allocates one buffer for the UDP listener, sized to hold a complete datagram including EDNS queries (RFC 6891 §6.2). The resolver sizes replies separately. |
+ | `engine::dns_server::STREAM_IDLE` | 8 s | B | mihomo's DNS listener is a miekg/dns Server (`dns/server.go:126`) whose TCP idle timeout defaults to tcpIdleTimeout = 8 s (`miekg/dns@v1.1.63/client.go:17`, used at `server.go:572`); Concord 8 s matches. |
+ | `engine::engine::SHUTDOWN_GRACE` | 5 s | B | How long shutdown waits for the background tasks it stopped before it logs how many still run and returns: sing-box's `StopTimeout` = 5 s (`824dbcf` `constant/timeout.go:17`), after which it warns about a service still closing (`adapter/lifecycle.go:104`, `common/taskmonitor/monitor.go:25`); its process gives up at `FatalStopTimeout` = 10 s (`cmd/sing-box/cmd_run.go:226`). Concord stops waiting at the first bound because the engine is restarted in place. What a stop leaves running is within it (C): a QUIC connection drains for 3 PTO after its close (RFC 9000 §10.2), PTO = smoothed RTT + 4 × RTT variance + 25 ms max ack delay (RFC 9002 §6.2.1), about 1 s at the 100 ms initial RTT `quic::transport_config` sets and under 5 s while RTT plus four variances stays below 1.6 s; gotatun 0.10.2's `Device::stop` aborts and joins its tasks (`device/mod.rs:279`). |
+ | `engine::engine::proxies::DEFAULT_DELAY_TIMEOUT` | 5 s | B | Delay test timeout when none is given: mihomo's health check defaults timeout to 5000 ms (`adapter/provider/healthcheck.go:200-201`); Concord 5 s matches. |
 @@ -769,6 +769,7 @@ MiB, GiB, ns, µs, ms, s, min, h), or as the source text in backticks; `cfg` var
  | `proxy::anytls::session::CHUNK_QUEUE` | 1 | B | sing-anytls holds one pending read buffer per stream and blocks the session reader until the stream takes it (`stream.go:24`, `:59-83`); mihomo uses an unbuffered pipe (`transport/anytls/pipe/io_pipe.go:209-210`). Same depth, same blocking. |
  | `proxy::anytls::session::OUT_QUEUE` | 1 | B | sing-anytls writes a frame synchronously under the session's one-slot write lock (`session.go:78`, `:446`, `:477`), as mihomo writes under connLock (`transport/anytls/session/session.go:445-447`): a writer waits for the frame before it. One queued frame, with the writer waiting for a slot, is the same back-pressure. |
