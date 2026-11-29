@@ -30,18 +30,24 @@ function publish_editor_write(edit) {
     let guard = null;
     if (index(edit.target, subscriptions) == 0) {
         guard = open(subscriptions + '.update.lock', 'a', 0600);
-        if (!guard?.lock('xn') || lstat(subscriptions + '.update.pending')) {
-            guard?.close();
+        if (!guard || !guard.lock('xn') || lstat(subscriptions + '.update.pending')) {
+            if (guard) guard.close();
             return false;
         }
     }
     const staged = lstat(edit.temp);
     const previous = lstat(edit.target);
-    const published = staged?.type == 'file' && staged.size == edit.offset &&
-        editor_target(edit.path) == edit.target &&
-        (!previous || (chown(edit.temp, previous.uid, previous.gid) && chmod(edit.temp, previous.mode & 0777))) &&
-        rename(edit.temp, edit.target);
-    guard?.close();
+    let published = false;
+    if (staged?.type == 'file' && staged.size == edit.offset && editor_target(edit.path) == edit.target) {
+        if (edit.create) {
+            published = !previous && system(['/bin/ln', '-T', edit.temp, edit.target]) == 0;
+            if (published) unlink(edit.temp);
+        } else {
+            published = (!previous || (chown(edit.temp, previous.uid, previous.gid) &&
+                chmod(edit.temp, previous.mode & 0777))) && rename(edit.temp, edit.target);
+        }
+    }
+    if (guard) guard.close();
     return published;
 }
 
@@ -50,9 +56,11 @@ function apply_editor_write(args, sid) {
     for (let id in keys(editor_writes))
         if (editor_writes[id].expires <= now) discard_editor_write(id);
 
-    if (args.op == 'begin') {
+    if (args.op == 'begin' || args.op == 'create') {
         const target = editor_target(args.path);
         if (!target) return { ok: false };
+        const create = args.op == 'create';
+        if (create && lstat(target)) return { ok: false, exists: true };
         mkdir(editor_stage, 0700);
         if (lstat(editor_stage)?.type != 'directory' || realpath(editor_stage) != editor_stage)
             return { ok: false };
@@ -67,7 +75,7 @@ function apply_editor_write(args, sid) {
         const file = open(temp, 'wx', 0600);
         if (!file) return { ok: false };
         file.close();
-        editor_writes[id] = { sid, target, temp, path: args.path, expires: now + editor_expiry, offset: 0 };
+        editor_writes[id] = { sid, target, temp, create, path: args.path, expires: now + editor_expiry, offset: 0 };
         return { ok: true, id };
     }
 
@@ -97,8 +105,9 @@ function apply_editor_write(args, sid) {
         delete editor_writes[id];
         return { ok: true };
     }
+    const exists = args.op == 'commit' && edit.create && !!lstat(edit.target);
     discard_editor_write(id);
-    return { ok: false };
+    return { ok: false, exists };
 }
 
 function editor_write(req) {
@@ -107,17 +116,19 @@ function editor_write(req) {
     if (type(sid) != 'string' || !match(sid, /^[a-f0-9]{32}$/))
         return { ok: false };
 
-    if (args.op != 'begin' && args.op != 'commit')
+    const beginning = args.op == 'begin' || args.op == 'create';
+    if (!beginning && args.op != 'commit')
         return apply_editor_write(args, sid);
 
     const edit = editor_writes[args.id];
-    const path = args.op == 'begin' ? args.path : (edit?.sid == sid ? edit.path : null);
+    const path = beginning ? args.path : (edit?.sid == sid ? edit.path : null);
     if (type(path) != 'string' || !editor_target(path))
         return { ok: false };
 
     // The same rpcd process serves session.access, so let its event loop dispatch it.
     const bus = connect();
-    return bus?.defer('session', 'access', {
+    if (!bus) return { ok: false };
+    return bus.defer('session', 'access', {
         ubus_rpc_session: sid, scope: 'file', object: path, function: 'write'
     }, function(status, response) {
         if (status == 0 && response?.access) {

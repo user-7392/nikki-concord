@@ -2373,7 +2373,7 @@ index 5ec0ca9..1f5853e 100644
      fn adopt_keeps_the_mappings_and_the_cursor() {
          let old = pool("198.18.0.1/16");
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index 98f310d..4607010 100644
+index 98f310d..aac871b 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
 @@ -687,7 +687,7 @@ async fn build_dns(
@@ -2407,6 +2407,15 @@ index 98f310d..4607010 100644
      Ok(dns)
  }
  
+@@ -730,7 +733,7 @@ fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
+             (&old.def.source, old.def.behavior, old.def.format)
+                 == (&def.source, def.behavior, def.format)
+         }) {
+-            provider.handle.take_from(&old.handle);
++            provider.carry_set_from(old);
+         }
+     }
+ }
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
 index 0037a27..9a0c912 100644
 --- a/crates/engine/src/engine.rs
@@ -3381,6 +3390,180 @@ index 876717d..a354f6d 100644
          }
      }
  
+diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
+index c7d0fc9..ed39d1c 100644
+--- a/crates/engine/src/resources/rule_providers.rs
++++ b/crates/engine/src/resources/rule_providers.rs
+@@ -1,5 +1,5 @@
+ use std::path::PathBuf;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, SystemTime};
+ 
+@@ -61,6 +61,7 @@ pub(crate) struct RuleProvider {
+     path: Option<PathBuf>,
+     updated_at: Mutex<Option<SystemTime>>,
+     hash: Mutex<Option<Hash>>,
++    carried_loaded_set: AtomicBool,
+     updating: Arc<tokio::sync::Mutex<()>>,
+     gate: Arc<tokio::sync::Mutex<()>>,
+ }
+@@ -108,6 +109,14 @@ impl RuleProvider {
+         }
+     }
+ 
++    pub fn carry_set_from(&self, previous: &Self) {
++        if (previous.carried_loaded_set.load(Ordering::Relaxed) || lock(&previous.hash).is_some())
++            && self.handle.take_from(&previous.handle)
++        {
++            self.carried_loaded_set.store(true, Ordering::Relaxed);
++        }
++    }
++
+     fn holds(&self, hash: Hash) -> bool {
+         *lock(&self.hash) == Some(hash)
+     }
+@@ -164,6 +173,7 @@ impl RuleProviders {
+                 path,
+                 updated_at: Mutex::new(None),
+                 hash: Mutex::new(None),
++                carried_loaded_set: AtomicBool::new(false),
+                 updating: Arc::new(tokio::sync::Mutex::new(())),
+                 gate: Arc::new(tokio::sync::Mutex::new(())),
+             }));
+@@ -331,7 +341,8 @@ impl RuleProviders {
+             provider.remember(None, SystemTime::now());
+             return Ok(false);
+         }
+-        if !provider.def.fallback.is_empty() {
++        if !provider.def.fallback.is_empty() && !provider.carried_loaded_set.load(Ordering::Relaxed)
++        {
+             let parsed = self.parse_entries(provider, &provider.def.fallback).await;
+             for warning in &parsed.warnings {
+                 tracing::warn!("[Provider] {}: {warning}", provider.def.name);
+@@ -468,11 +479,17 @@ impl RuleProviders {
+ 
+     pub fn claim(self: &Arc<Self>, provider: &Arc<RuleProvider>) -> Option<ProviderRefresh> {
+         let claim = provider.updating.clone().try_lock_owned().ok()?;
++        Some(self.report_refresh(provider, claim))
++    }
++
++    fn report_refresh(
++        self: &Arc<Self>,
++        provider: &Arc<RuleProvider>,
++        claim: tokio::sync::OwnedMutexGuard<()>,
++    ) -> ProviderRefresh {
+         let providers = self.clone();
+         let provider = provider.clone();
+-        Some(ProviderRefresh::start(claim, move |phase| {
+-            providers.report(&provider, phase)
+-        }))
++        ProviderRefresh::start(claim, move |phase| providers.report(&provider, phase))
+     }
+ 
+     /// `answered` holds back every step of each first load, as
+@@ -556,7 +573,11 @@ impl RuleProviders {
+         if let Some(mut watch) = watch {
+             loop {
+                 watch.changed().await;
+-                self.pull_with_log(provider).await;
++                // The watcher has acknowledged this change. Wait for the manual refresh
++                // and read the current file rather than dropping the notification.
++                let claim = provider.updating.clone().lock_owned().await;
++                self.refresh_with_log(provider, self.report_refresh(provider, claim))
++                    .await;
+             }
+         }
+         if provider.def.interval == 0 || !matches!(provider.def.source, RuleSource::Http(_)) {
+@@ -581,7 +602,11 @@ impl RuleProviders {
+         let Some(claimed) = self.claim(provider) else {
+             return false;
+         };
+-        let pulled = self.refresh(provider, claimed).await;
++        self.refresh_with_log(provider, claimed).await
++    }
++
++    async fn refresh_with_log(&self, provider: &Arc<RuleProvider>, claim: ProviderRefresh) -> bool {
++        let pulled = self.refresh(provider, claim).await;
+         if let Err(err) = &pulled {
+             tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
+         }
+@@ -708,4 +733,74 @@ mod tests {
+         tasks.close();
+         tasks.wait().await;
+     }
++
++    #[tokio::test]
++    async fn a_watched_file_update_waits_for_a_busy_manual_refresh() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("r.txt");
++        std::fs::write(&path, "10.0.0.0/8\n").unwrap();
++        let home = Arc::new(HomeDir::new(dir.path()));
++        let events = Arc::new(WriteOnFailure {
++            path: path.clone(),
++            body: "",
++            phases: Mutex::new(Vec::new()),
++        });
++        let route = Arc::new(RouteCounters::new(events.clone()));
++        let geo_store = Arc::new(GeoStore::new(dir.path()));
++        let geo = GeoUpdater::new(geo_store.clone(), events.clone(), route.clone());
++        let store = Arc::new(RuleSetStore::default());
++        let defs = vec![RuleProviderDef {
++            name: "local".to_string(),
++            behavior: RuleBehavior::IpCidr,
++            format: RuleFormat::Text,
++            interval: 0,
++            source: RuleSource::File {
++                path: "r.txt".to_string(),
++            },
++            fallback: Vec::new(),
++            path_in_bundle: String::new(),
++            raw: Default::default(),
++        }];
++        let providers = Arc::new(
++            RuleProviders::new(&defs, &store, &geo, home, Arc::new(NoFetch), events, route)
++                .unwrap(),
++        );
++        let provider = providers.get("local").unwrap();
++        let stop = CancellationToken::new();
++        let answered = CancellationToken::new();
++        answered.cancel();
++        let tasks = TaskTracker::new();
++        providers.start(stop.clone(), answered, &tasks);
++        let localhost = std::net::Ipv4Addr::LOCALHOST.into();
++        let has_old = || {
++            provider
++                .handle
++                .load()
++                .match_ip(std::net::Ipv4Addr::new(10, 0, 0, 1).into(), &geo_store)
++        };
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while !has_old() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++
++        let manual = provider.updating.lock().await;
++        std::fs::write(&path, "127.0.0.1/32\n").unwrap();
++        // Let the two-second poll and settling interval elapse while the manual claim is held.
++        tokio::time::sleep(Duration::from_secs(3)).await;
++        assert!(has_old());
++        drop(manual);
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while !provider.handle.load().match_ip(localhost, &geo_store) {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("the watcher dropped the file update while the manual refresh was busy");
++        stop.cancel();
++        tasks.close();
++        tasks.wait().await;
++    }
+ }
 diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
 index 8d25d48..3d90c75 100644
 --- a/crates/engine/src/tun.rs
@@ -3477,6 +3660,65 @@ index 5bca3ad..1f015eb 100644
      pub current_profile: bool,
      pub fake_ip6_range: Option<concord_config::net::IpCidr>,
  }
+diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
+index 75dbc48..25ed552 100644
+--- a/crates/engine/tests/e2e.rs
++++ b/crates/engine/tests/e2e.rs
+@@ -2309,3 +2309,54 @@ async fn cancelling_a_provider_caller_after_publication_preserves_its_terminal_e
+         rig.engine.shutdown().await;
+     }
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_rule_provider_keeps_the_loaded_file_rules_across_reload_when_the_source_is_missing() {
++    let echo = tcp_echo().await;
++    let rig = Rig::new();
++    let path = rig.home.path().join("r.txt");
++    let config = format!(
++        "rule-providers:\n  local:\n    type: file\n    behavior: ipcidr\n    format: text\n    path: r.txt\n    payload:\n      - {}/32\n\
++         rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n",
++        echo.ip()
++    );
++    std::fs::write(&path, "10.0.0.0/8\n").unwrap();
++    rig.apply(&config).await.unwrap();
++    rig.engine.start_listeners().await;
++    assert!(wait_loaded(&rig, "local").await);
++    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
++    round_trip(&mut stream).await;
++    drop(stream);
++
++    let old_failures = rig
++        .events
++        .phases("local")
++        .iter()
++        .filter(|phase| matches!(phase, ResourcePhase::Failed(_)))
++        .count();
++    std::fs::remove_file(&path).unwrap();
++    rig.apply(&config).await.unwrap();
++    assert!(
++        rig.events
++            .wait_for(PATIENCE, || {
++                rig.events
++                    .phases("local")
++                    .iter()
++                    .filter(|phase| matches!(phase, ResourcePhase::Failed(_)))
++                    .count()
++                    > old_failures
++            })
++            .await
++    );
++    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
++    round_trip(&mut stream).await;
++    drop(stream);
++    std::fs::write(path, format!("{}/32\n", echo.ip())).unwrap();
++    assert!(
++        rig.events
++            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 2)
++            .await
++    );
++    assert!(refused(rig.mixed, echo).await);
++    rig.engine.shutdown().await;
++}
 diff --git a/crates/group/src/outbounds/select.rs b/crates/group/src/outbounds/select.rs
 index bf79bbe..4f62139 100644
 --- a/crates/group/src/outbounds/select.rs
@@ -3939,6 +4181,148 @@ index ec5352e..d5af05f 100644
      #[tokio::test]
      async fn a_file_that_goes_away_and_comes_back_counts_when_it_returns() {
          let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/proxy/src/server/hysteria2/realm/sse.rs b/crates/proxy/src/server/hysteria2/realm/sse.rs
+index 3592e63..b697458 100644
+--- a/crates/proxy/src/server/hysteria2/realm/sse.rs
++++ b/crates/proxy/src/server/hysteria2/realm/sse.rs
+@@ -117,14 +117,23 @@ pub(super) async fn run_sse_loop(
+         }
+         let opened = tokio::select! {
+             () = stop.cancelled() => return,
++            changed = session_rx.changed() => {
++                if changed.is_err() { return; }
++                backoff = SSE_BACKOFF_MIN;
++                continue;
++            }
+             res = timeout(CONTROL_TIMEOUT, runtime.control.open_sse(&sid)) => res,
+         };
+         match opened {
+             Ok(Ok(body)) => {
+                 backoff = SSE_BACKOFF_MIN;
+-                consume_sse(&runtime, body, &stop).await;
+-                if stop.is_cancelled() {
+-                    return;
++                tokio::select! {
++                    () = stop.cancelled() => return,
++                    changed = session_rx.changed() => {
++                        if changed.is_err() { return; }
++                        continue;
++                    }
++                    () = consume_sse(&runtime, body, &stop) => {}
+                 }
+             }
+             Ok(Err(err)) => debug!("hysteria2 realm SSE open failed: {err}"),
+@@ -132,6 +141,10 @@ pub(super) async fn run_sse_loop(
+         }
+         tokio::select! {
+             () = stop.cancelled() => return,
++            changed = session_rx.changed() => {
++                if changed.is_err() { return; }
++                backoff = SSE_BACKOFF_MIN;
++            }
+             () = tokio::time::sleep(backoff) => {
+                 backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
+             }
+diff --git a/crates/proxy/src/server/hysteria2/realm/tests.rs b/crates/proxy/src/server/hysteria2/realm/tests.rs
+index 93fafc6..af8d593 100644
+--- a/crates/proxy/src/server/hysteria2/realm/tests.rs
++++ b/crates/proxy/src/server/hysteria2/realm/tests.rs
+@@ -631,3 +631,95 @@ async fn handle_punch_aborts_immediately_on_stop_during_unresponsive_stun() {
+     );
+     drop(blackhole);
+ }
++
++#[tokio::test]
++async fn sse_moves_to_the_new_session_while_the_old_stream_is_open() {
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    let (observed, mut incoming) = mpsc::channel(2);
++    let (close_first, first_can_close) = tokio::sync::oneshot::channel::<()>();
++    let mock = tokio::spawn(async move {
++        let mut first_can_close = Some(first_can_close);
++        loop {
++            let (mut stream, _) = listener.accept().await.unwrap();
++            let observed = observed.clone();
++            let close = first_can_close.take();
++            tokio::spawn(async move {
++                let mut request = Vec::new();
++                while !request.ends_with(b"\r\n\r\n") {
++                    let byte = stream.read_u8().await.unwrap();
++                    request.push(byte);
++                }
++                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
++                assert!(request.starts_with("get /v1/r1/events "));
++                let auth = request
++                    .lines()
++                    .find(|line| line.starts_with("authorization:"))
++                    .unwrap()
++                    .to_owned();
++                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n: live\n\n\r\n").await.unwrap();
++                observed.send(auth).await.unwrap();
++                if let Some(close) = close {
++                    let _ = close.await;
++                }
++            });
++        }
++    });
++    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++    let raw = quinn::default_runtime()
++        .unwrap()
++        .wrap_udp_socket(udp)
++        .unwrap();
++    let (stun_tx, stun_rx) = mpsc::channel(EVENT_BUFFER);
++    let tasks = Tasks::default();
++    let cx = Arc::new(InboundCx {
++        name: Arc::from("r34-audit"),
++        special: None,
++        handler: Arc::new(DirectTcpHandler),
++        tasks: tasks.clone(),
++    });
++    let cfg = make_realm_config(addr, addr);
++    let (session_tx, session_rx) = watch::channel("sid-1".to_owned());
++    let stop = CancellationToken::new();
++    let runtime = Arc::new(RealmRuntime {
++        cfg: cfg.clone(),
++        control: ControlClient::new(cfg, cx.clone()),
++        shared: Arc::new(PunchShared::new(&raw, stun_tx)),
++        cx,
++        session: Mutex::new(SessionState::default()),
++        session_tx,
++        stun: AsyncMutex::new(StunState {
++            rx: stun_rx,
++            servers: None,
++            addresses: Vec::new(),
++            fetched_at: None,
++        }),
++    });
++    let sse = tokio::spawn(super::sse::run_sse_loop(
++        runtime.clone(),
++        session_rx,
++        stop.clone(),
++    ));
++    let wait = Duration::from_secs(3);
++    assert_eq!(
++        tokio::time::timeout(wait, incoming.recv())
++            .await
++            .unwrap()
++            .unwrap(),
++        "authorization: bearer sid-1"
++    );
++    runtime.session_tx.send("sid-2".to_owned()).unwrap();
++    assert_eq!(
++        tokio::time::timeout(wait, incoming.recv())
++            .await
++            .unwrap()
++            .unwrap(),
++        "authorization: bearer sid-2"
++    );
++    let _ = close_first.send(());
++    stop.cancel();
++    sse.await.unwrap();
++    mock.abort();
++}
 diff --git a/crates/proxy/src/server/mieru/mod.rs b/crates/proxy/src/server/mieru/mod.rs
 index 81bb933..57999ba 100644
 --- a/crates/proxy/src/server/mieru/mod.rs
@@ -3982,10 +4366,35 @@ index 537603d..14736ad 100644
          local: dcx.local,
      };
 diff --git a/crates/proxy/src/server/mieru/stream.rs b/crates/proxy/src/server/mieru/stream.rs
-index b767509..75e1992 100644
+index b767509..88c23e2 100644
 --- a/crates/proxy/src/server/mieru/stream.rs
 +++ b/crates/proxy/src/server/mieru/stream.rs
-@@ -292,7 +292,9 @@ impl TcpUnderlay {
+@@ -8,7 +8,7 @@ use std::time::{Duration, Instant as StdInstant};
+ 
+ use bytes::Bytes;
+ use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
+-use concord_common::{BoxRead, BoxWrite};
++use concord_common::{BoxRead, BoxWrite, Tasks};
+ use rand::RngExt;
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::TcpStream;
+@@ -236,6 +236,7 @@ async fn start_underlay(
+         out,
+         sessions: Mutex::new(HashMap::new()),
+         die: cx.tasks.child_token(),
++        tasks: cx.tasks.clone(),
+         born: Instant::now(),
+         last_activity_ms: AtomicU64::new(0),
+         idle_timeout: shared.tcp_idle_timeout,
+@@ -278,6 +279,7 @@ struct TcpUnderlay {
+     out: mpsc::Sender<ServerOut>,
+     sessions: Mutex<HashMap<u32, Arc<TcpSession>>>,
+     die: CancellationToken,
++    tasks: Tasks,
+     born: Instant,
+     last_activity_ms: AtomicU64,
+     idle_timeout: Option<Duration>,
+@@ -292,7 +294,9 @@ impl TcpUnderlay {
      fn idle_deadline(&self) -> Option<Instant> {
          let limit = self.idle_timeout?;
          let last = self.last_activity_ms.load(Ordering::Relaxed);
@@ -3996,6 +4405,87 @@ index b767509..75e1992 100644
      }
  
      fn idle_expired(&self) -> bool {
+@@ -321,7 +325,18 @@ impl ServerSink for TcpUnderlay {
+     }
+ 
+     fn queue_close(&self, id: u32) {
+-        let _ = self.out.try_send(ServerOut::Close { id });
++        if let Err(mpsc::error::TrySendError::Full(close)) =
++            self.out.try_send(ServerOut::Close { id })
++        {
++            let out = self.out.clone();
++            let stop = self.die.clone();
++            self.tasks.spawn(async move {
++                tokio::select! {
++                    () = stop.cancelled() => {}
++                    _ = out.send(close) => {}
++                }
++            });
++        }
+     }
+ 
+     fn forget(&self, id: u32) {
+@@ -753,3 +768,60 @@ async fn read_loop(
+     }
+     underlay.close();
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn underlay() -> (Arc<TcpUnderlay>, mpsc::Receiver<ServerOut>) {
++        let (out, queue) = mpsc::channel(OUT_QUEUE);
++        (
++            Arc::new(TcpUnderlay {
++                out,
++                sessions: Mutex::new(HashMap::new()),
++                die: CancellationToken::new(),
++                tasks: Tasks::default(),
++                born: Instant::now(),
++                last_activity_ms: AtomicU64::new(0),
++                idle_timeout: None,
++            }),
++            queue,
++        )
++    }
++
++    #[tokio::test]
++    async fn dropping_a_session_sends_close_after_a_full_writer_queue_drains() {
++        for full in [false, true] {
++            let (underlay, mut queue) = underlay();
++            let (events, rx) = mpsc::channel(EVENT_QUEUE);
++            lock(&underlay.sessions).insert(
++                1,
++                Arc::new(TcpSession {
++                    events,
++                    low_entropy: AtomicBool::new(false),
++                }),
++            );
++            let stream = ServerStream::new(1, underlay.clone(), rx, meta::MAX_PDU);
++            if full {
++                for _ in 0..OUT_QUEUE {
++                    assert!(underlay.out.try_send(ServerOut::OpenResp { id: 2 }).is_ok());
++                }
++                assert_eq!(underlay.out.capacity(), 0);
++            }
++            drop(stream);
++            assert!(underlay.session(1).is_none());
++            if full {
++                for _ in 0..OUT_QUEUE {
++                    assert!(matches!(
++                        queue.recv().await,
++                        Some(ServerOut::OpenResp { id: 2 })
++                    ));
++                }
++            }
++            let close = tokio::time::timeout(Duration::from_secs(2), queue.recv())
++                .await
++                .expect("the dropped session's close was lost after draining the writer queue");
++            assert!(matches!(close, Some(ServerOut::Close { id: 1 })));
++        }
++    }
++}
 diff --git a/crates/proxy/src/server/mieru/tests.rs b/crates/proxy/src/server/mieru/tests.rs
 index f224ab2..dfe9351 100644
 --- a/crates/proxy/src/server/mieru/tests.rs

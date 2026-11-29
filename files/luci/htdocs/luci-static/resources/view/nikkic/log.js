@@ -284,14 +284,15 @@ const logSpec = {
 
         ui.attachPolling(function () {
             const tasks = [nikkic.overview('')];
-            if (!paused && activeSrc === 'app') tasks.push(nikkic.getAppLog());
-            else if (!paused && activeSrc === 'core') tasks.push(nikkic.getCoreLog());
+            const source = activeSrc;
+            if (!paused && source === 'app') tasks.push(nikkic.getAppLog());
+            else if (!paused && source === 'core') tasks.push(nikkic.getCoreLog());
             return Promise.all(tasks).then(function (r) {
                 shell.applyStatus(r[0].status);
                 shell.applyWarnings(r[0].warnings);
-                if (!paused && r[1] != null) {
-                    if (activeSrc === 'app' && r[1] !== logs.app) { logs.app = r[1]; renderConsole(); }
-                    else if (activeSrc === 'core' && r[1] !== logs.core) { logs.core = r[1]; renderConsole(); }
+                if (!paused && r[1] != null && r[1] !== logs[source]) {
+                    logs[source] = r[1];
+                    if (activeSrc === source) renderConsole();
                 }
             });
         }, 5);

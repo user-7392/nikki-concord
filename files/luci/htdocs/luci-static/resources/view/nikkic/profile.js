@@ -21,8 +21,7 @@ function isValidHttpUrl(val) {
 
 function sanitizeFileName(name) {
     let base = String(name || '').replace(/^.*[\\/]/, '').replace(/[^A-Za-z0-9._-]/g, '_');
-    if (!/\.(ya?ml)$/i.test(base)) base += '.yaml';
-    return base;
+    return /\.(ya?ml)$/i.test(base) ? base.replace(/\.(ya?ml)$/i, ext => ext.toLowerCase()) : base + '.yaml';
 }
 
 const profileSpec = {
@@ -484,7 +483,7 @@ const profileSpec = {
                 try {
                     const text = await pendingFile.text();
                     const fname = sanitizeFileName(pendingFile.name);
-                    await nikkic.writefile(nikkic.profilesDir + '/' + fname, text);
+                    await nikkic.writefile(nikkic.profilesDir + '/' + fname, text, true);
                     if (!uci.get('nikkic', 'config', 'profile') || uci.get('nikkic', 'config', 'profile') === 'subscription:subscription') {
                         uci.set('nikkic', 'config', 'profile', 'file:' + fname);
                         await ui.commitUci();

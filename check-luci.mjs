@@ -136,6 +136,68 @@ assert.equal(opened.pathname, '/ui/%E9%9D%A2%E6%9D%BF%20A/');
 assert.equal(opened.searchParams.get('secret'), 'fixture');
 console.log('PASS independent LuCI menu, ACL, dashboard link and action wiring');
 
+let collision = 'create';
+const editorRequests = [];
+const writeTool = new Function('baseclass', 'rpc', '_', source)(
+    { extend: (x) => x }, {
+        declare: () => async (op) => {
+            editorRequests.push(op);
+            return op === collision ? { ok: false, exists: true } : { ok: true, id: '123-1' };
+        },
+    }, (message) => message
+);
+await assert.rejects(writeTool.writefile('/profile.yaml', 'new', true), /already exists/);
+assert.deepEqual(editorRequests.splice(0), ['create']);
+collision = 'commit';
+await assert.rejects(writeTool.writefile('/profile.yaml', 'new', true), /already exists/);
+assert.deepEqual(editorRequests.splice(0), ['create', 'append', 'commit', 'abort']);
+collision = '';
+await writeTool.writefile('/profile.yaml', 'edit');
+assert.deepEqual(editorRequests.splice(0), ['begin', 'append', 'commit']);
+console.log('PASS LuCI upload uses create-only transactions and reports filename collisions');
+
+const logSource = await readFile(resources + '/view/nikkic/log.js', 'utf8');
+const logNodes = [];
+function logElement(tag, attrs, children) {
+    const node = {
+        tag, attrs, children, value: '', listeners: {},
+        classList: { toggle() {} },
+        addEventListener(type, cb) { this.listeners[type] = cb; },
+        appendChild() {}, replaceChildren() {},
+    };
+    logNodes.push(node);
+    return node;
+}
+let logPoll;
+let returnCoreLog;
+let copiedLog;
+const logView = new Function('view', 'uci', 'nikkic', 'ui', 'document', 'E', '_', logSource)(
+    { extend: (x) => x }, { get() {} }, {
+        overview: async () => ({}),
+        getCoreLog: () => new Promise((resolve) => { returnCoreLog = resolve; }),
+    }, {
+        isClassicMode: () => false,
+        createShell: () => ({
+            content: logElement('div'), applyStatus() {}, applyWarnings() {}, setSaveVisible() {},
+        }),
+        createSegmented() {}, createOverwriteCard() {}, svgEl() {},
+        attachPolling: (fn) => { logPoll = fn; },
+        copyText: (text) => { copiedLog = text; },
+    }, { createDocumentFragment: () => logElement('fragment') }, logElement, (message) => message
+);
+logView.render([null, {}, 'app-only line', 'core old line']);
+const pendingLogPoll = logPoll();
+const logButton = (label) => logNodes.find((node) => node.tag === 'button' && node.children === label);
+logButton('App Log').attrs.click();
+returnCoreLog('late core line');
+await pendingLogPoll;
+logButton('Copy').listeners.click();
+assert.equal(copiedLog, 'app-only line');
+logButton('Core Log').attrs.click();
+logButton('Copy').listeners.click();
+assert.equal(copiedLog, 'late core line');
+console.log('PASS late log responses stay with their original tab');
+
 const viewSource = await readFile(resources + '/view/nikkic/classic/app.js', 'utf8');
 const statusElement = { style: {}, value: '' };
 let initialStatus;

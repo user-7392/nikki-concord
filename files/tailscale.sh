@@ -35,7 +35,6 @@ status() {
     local supported=false present=false on=false action_state=idle state_sha=''
     if available; then
         supported=true
-        if installed; then present=true; fi
         if [ -f "$state" ]; then
             IFS=' ' read -r state_sha action_state < "$state" || :
             if [ "$state_sha" != "$sha" ]; then action_state=idle; fi
@@ -49,6 +48,18 @@ status() {
                 ;;
             idle|download_failed|verification_failed|restart_failed|storage_failed|not_installed|upgrade_busy|insufficient_space) ;;
             *) action_state=idle ;;
+        esac
+        case "$action_state" in
+            downloading|applying) ;;
+            *)
+                if installed; then
+                    if verified "$library"; then
+                        present=true
+                    elif [ "$action_state" = idle ]; then
+                        action_state=verification_failed
+                    fi
+                fi
+                ;;
         esac
     fi
     if enabled; then on=true; fi

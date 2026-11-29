@@ -360,18 +360,26 @@ wait_running_profile() {
 }
 
 record_profile_reload() (
-    local candidate="$1" run="$2" previous="$3"
+    local candidate="$1" run="$2" previous="$3" mode="$4"
     mkdir "$candidate/rollback" || return 1
     printf '%s\\n' "$previous" > "$candidate/rollback/previous" || return 1
     cp -p "$run/core/config.yaml" "$candidate/rollback/core.yaml" || return 1
+    if [ "$mode" = restart ]; then
+        touch "$candidate/rollback/restart" || return 1
+    fi
     mv "$candidate/rollback" "$run/.profile-reload"
 )
 
 recover_profile_reload() {
-    local run="$1" journal="$1/.profile-reload" previous restore
+    local run="$1" journal="$1/.profile-reload" previous restore stop_failed=0
     [ -d "$journal" ] || return 0
     IFS= read -r previous < "$journal/previous" || return 1
-    if service_running nikkic; then
+    if [ -f "$journal/restart" ] && [ -f "$journal/activation" ] && service_running nikkic; then
+        stop_service_checked || stop_failed=1
+    fi
+    if [ "$stop_failed" = 1 ]; then
+        : # Restore the published snapshot, keeping the journal for a later retry.
+    elif service_running nikkic; then
         if ! running_profile_matches "$journal/core.yaml" "$run"; then
             apply_running_profile "$journal/core.yaml" "$journal" >/dev/null || :
             running_profile_matches "$journal/core.yaml" "$run" || return 1
@@ -388,6 +396,7 @@ recover_profile_reload() {
             ln -s "$previous" "$journal/restore-link" &&
             rename_profile_link "$journal/restore-link" "$run/.profile" || return 1
     fi
+    [ "$stop_failed" = 0 ] || return 1
     if [ -f "$journal/activation" ]; then
         cleanup || return 1
         if [ "${2:-1}" = 1 ]; then
@@ -460,8 +469,10 @@ publish_service_profile() (
     fi
     target=".profiles/${snapshot##*/}"
     ln -s "$target" "$candidate/profile-link" || return 1
+    if [ "$activate" != 0 ]; then
+        record_profile_reload "$candidate" "$run" "$previous" "$activate" || return 1
+    fi
     if [ "$activate" = 1 ]; then
-        record_profile_reload "$candidate" "$run" "$previous" || return 1
         apply_running_profile "$snapshot/core/config.yaml" "$candidate" > "$candidate/apply-error" || return 1
     fi
     # No reader sees any newly published file until the whole snapshot is selected.
@@ -580,28 +591,44 @@ register_service_instance() {
 init = replace_once(
     init,
     'reload_service() {\n\tcleanup\n\tstart\n}',
-    """stop_service_checked() {
-    local service instance="${1:-}" status state
+    """extra_command "stop_for_removal" "Stop the service and check firewall cleanup"
+
+stop_for_removal() {
+    procd_lock || return 1
+    stop_service_checked
+}
+
+stop_service_checked() {
+    local service instance="${1:-}" request status=0 state attempt
     service=$(basename "${basescript:-${initscript:-nikkic}}") || return 1
     stop_service "$@" || return $?
-    if procd_kill "$service" "$instance"; then
-        service_stopped
-        return
-    else
-        status=$?
-    fi
-    # procd rejects deletion of an absent service too. Check the registry before cleanup.
-    state=$(ubus -t 3 call service list) || return "$status"
-    NIKKIC_PROCD_STATE="$state" NIKKIC_PROCD_SERVICE="$service" NIKKIC_PROCD_INSTANCE="$instance" ucode -e '
-        const state = json(getenv("NIKKIC_PROCD_STATE"));
-        const name = getenv("NIKKIC_PROCD_SERVICE");
+    request=$(NIKKIC_PROCD_SERVICE="$service" NIKKIC_PROCD_INSTANCE="$instance" ucode -e '
+        const request = { name: getenv("NIKKIC_PROCD_SERVICE") };
         const instance = getenv("NIKKIC_PROCD_INSTANCE");
-        if (type(state) != "object") exit(1);
-        if (!(name in state)) exit(0);
-        const instances = state[name]?.instances;
-        exit(instance && type(instances) == "object" && !(instance in instances) ? 0 : 1);
-    ' || return "$status"
-    service_stopped
+        if (instance) request.instance = instance;
+        printf("%J", request);
+    ') || return 1
+    # procd_kill can lose the ubus exit status. A successful delete also replies
+    # before procd has reaped the process, so confirm the instance is gone.
+    ubus -t 3 call service delete "$request" >/dev/null 2>&1 || status=$?
+    for attempt in 1 2 3 4 5 6 7; do
+        state=$(ubus -t 3 call service list "$request") || return 1
+        if NIKKIC_PROCD_STATE="$state" NIKKIC_PROCD_SERVICE="$service" NIKKIC_PROCD_INSTANCE="$instance" ucode -e '
+            const state = json(getenv("NIKKIC_PROCD_STATE"));
+            const name = getenv("NIKKIC_PROCD_SERVICE");
+            const instance = getenv("NIKKIC_PROCD_INSTANCE");
+            if (type(state) != "object") exit(1);
+            if (!(name in state)) exit(0);
+            const instances = state[name]?.instances;
+            exit(instance && type(instances) == "object" && !(instance in instances) ? 0 : 1);
+        '; then
+            service_stopped
+            return
+        fi
+        [ "$status" = 0 ] || return "$status"
+        [ "$attempt" = 7 ] || sleep 1
+    done
+    return 1
 }
 
 restart() {
@@ -618,21 +645,20 @@ reload_service() (
     prepare_files
     mkdir -p "$RUN_DIR" || return 1
     config_load nikkic || return 1
-    local enabled
+    local enabled upgrade=0
     config_get_bool enabled "config" "enabled" 0
     if [ "${1:-}" = after-upgrade ]; then
-        local active_pid
-        [ "$enabled" = 1 ] && service_running nikkic || return 0
-        active_pid=$(ubus -t 3 call service list '{"name":"nikkic"}' |
-            jsonfilter -e '@.nikkic.instances.nikkic.pid')
-        [ -n "$active_pid" ] && [ "$active_pid" = "${2:-}" ] || return 0
-        prepare_service_profile || return 1
-        NIKKIC_PROFILE_PREPARED=1 restart || return $?
-        wait_running_profile "$RUN_DIR/.profile/core/config.yaml" "$RUN_DIR"
-        return
+        upgrade=1
     fi
     lock_service_profile "$RUN_DIR" || return 1
     local NIKKIC_PROFILE_LOCKED=1 failed=0 journal="$RUN_DIR/.profile-reload"
+    if [ "$upgrade" = 1 ]; then
+        local active_pid
+        [ "$enabled" = 1 ] && service_running nikkic || return 0
+        active_pid=$(ubus -t 3 call service list '{"name":"nikkic"}') || return 1
+        active_pid=$(printf '%s' "$active_pid" | jsonfilter -e '@.nikkic.instances.nikkic.pid')
+        [ -n "$active_pid" ] && [ "$active_pid" = "${2:-}" ] || return 0
+    fi
     if [ "$enabled" != 1 ]; then
         stop_service_checked
         return
@@ -642,7 +668,10 @@ reload_service() (
         return 1
     fi
     local activate=0
-    if service_running nikkic; then
+    if [ "$upgrade" = 1 ]; then
+        # The old process must keep its configuration until it has stopped.
+        activate=restart
+    elif service_running nikkic; then
         activate=1
     fi
     prepare_service_profile "" "$activate" || failed=1
@@ -651,7 +680,14 @@ reload_service() (
             touch "$journal/activation" || failed=1
         fi
         if [ "$failed" = 0 ]; then
-            cleanup && start_prepared_profile || failed=1
+            if [ "$upgrade" = 1 ]; then
+                stop_service_checked || failed=1
+            else
+                cleanup || failed=1
+            fi
+            if [ "$failed" = 0 ]; then
+                start_prepared_profile || failed=1
+            fi
         fi
         if [ "$failed" = 0 ]; then
             wait_running_profile "$RUN_DIR/.profile/core/config.yaml" "$RUN_DIR" || failed=1
@@ -1818,8 +1854,9 @@ const callDeleteProfile = rpc.declare({
 """ + text[last:]
             first = text.index("    writefile:")
             last = text.index("    version:", first)
-            text = text[:first] + """    writefile: async function(path, data) {
-        const started = await callEditorWrite('begin', '', path, '', 0);
+            text = text[:first] + """    writefile: async function(path, data, create) {
+        const started = await callEditorWrite(create ? 'create' : 'begin', '', path, '', 0);
+        if (started.exists) throw new Error(_('A profile with this filename already exists.'));
         if (!started.ok || !started.id) throw new Error(_('Could not start saving the file'));
         const id = started.id;
         try {
@@ -1836,6 +1873,7 @@ const callDeleteProfile = rpc.declare({
                 offset += new TextEncoder().encode(chunk).length;
             }
             const result = await callEditorWrite('commit', id, '', '', offset);
+            if (result.exists) throw new Error(_('A profile with this filename already exists.'));
             if (!result.ok) throw new Error(_('Could not publish the saved file'));
         } catch (error) {
             await callEditorWrite('abort', id, '', '', 0).catch(function () {});

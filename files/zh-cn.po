@@ -606,3 +606,6 @@ msgstr "无法保存更新计划。"
 
 msgid "Could not read the mainland IP update settings."
 msgstr "无法读取大陆 IP 更新设置。"
+
+msgid "A profile with this filename already exists."
+msgstr "已存在同名配置文件。"
