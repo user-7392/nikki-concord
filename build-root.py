@@ -69,15 +69,17 @@ init = replace_once(
 profile_ports() {
     local specs
     specs=$(yq -M -r '
-        .port, ."socks-port", ."mixed-port", ."redir-port", ."tproxy-port",
-        (.listeners[] | .port),
-        ."external-controller", ."external-controller-tls",
-        (.dns | select(.enable == true) | .listen),
-        (."tuic-server" | select(.enable == true) | .listen),
-        (.tunnels[] | select(tag == "!!str") | split(",") | .[1]),
-        (.tunnels[] | select(tag == "!!map") | .address),
-        ([."ss-config", ."vmess-config"] | .[] | select(tag == "!!str") |
-            split("@") | .[-1])
+        [
+            .port, ."socks-port", ."mixed-port", ."redir-port", ."tproxy-port",
+            (.listeners[] | .port),
+            ."external-controller", ."external-controller-tls",
+            ([.dns, ."tuic-server"] | .[] |
+                select(.enable | to_string | downcase | test("^(true|yes|on|y)$")) | .listen),
+            (.tunnels[] | select(tag == "!!str") | split(",") | .[1]),
+            (.tunnels[] | select(tag == "!!map") | .address),
+            ([."ss-config", ."vmess-config"] | .[] | select(tag == "!!str") |
+                split("@") | .[-1])
+        ] | .[] | ((select(tag == "!!int") | @json), select(tag != "!!int"))
     ' "$1") || return 1
     printf "%s\\n" "$specs" | awk -F "[,/]" '
         {
@@ -143,6 +145,40 @@ remove_hijack_entries() {
         esac
     done < "$TEMP_DIR/hijack-entries" >/dev/null 2>&1
     return "$failed"
+}
+
+remove_legacy_hijack() {
+    host_has_nikki && return 1
+    local family table previous_proxy previous_tun previous_dummy remaining
+    config_get previous_proxy "routing" "tproxy_route_table" "80"
+    config_get previous_tun "routing" "tun_route_table" "81"
+    config_get previous_dummy "routing" "dummy_device" "nikkic-dummy"
+    if [ -f "$TEMP_DIR/hijack-routing" ]; then
+        {
+            IFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
+        } < "$TEMP_DIR/hijack-routing" || return 1
+    fi
+    for family in -4 -6; do
+        for table in "$previous_proxy" "$previous_tun"; do
+            remaining=$(ip "$family" rule show table "$table") || return 1
+            if [ -n "$remaining" ]; then
+                ip "$family" rule del table "$table" || return 1
+                remaining=$(ip "$family" rule show table "$table") || return 1
+                [ -z "$remaining" ] || return 1
+            fi
+            if ! remaining=$(LC_ALL=C ip "$family" route show table "$table" 2>&1); then
+                case "$remaining" in *"FIB table does not exist"*) continue ;; esac
+                return 1
+            fi
+            if [ -n "$remaining" ]; then
+                ip "$family" route flush table "$table" || return 1
+            fi
+        done
+    done
+    if ip link show dev "$previous_dummy" >/dev/null 2>&1; then
+        ip link del dev "$previous_dummy" || return 1
+    fi
+    rm -f "$TEMP_DIR/hijack-routing"
 }
 
 start_service() {
@@ -318,6 +354,10 @@ init = replace_once(
 init = replace_once(
     init,
     '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
+    '\t\tif [ -f "$TEMP_DIR/hijack-routing" ] && ! remove_legacy_hijack; then\n'
+    '\t\t\tlog "Proxy" "Could not reclaim the old routing resources."\n'
+    '\t\t\treturn 1\n'
+    '\t\tfi\n'
     '\t\t: >> "$TEMP_DIR/hijack-entries" || return 1\n'
     '\t\ttouch "$TEMP_DIR/hijack-owned"\n',
 )
@@ -354,37 +394,32 @@ init = replace_once(
     '\t\t\tprintf \'%s\\n\' "$tun_device" > "$TEMP_DIR/tun-device"\n'
     '\t\t\t$FIREWALL_INCLUDE_SH',
 )
-init = replace_once(
-    init,
-    '\t\t# delete routing policy\n',
-    """\t\tlocal device previous_proxy previous_tun previous_dummy
+begin = init.index('\t\t# delete routing policy\n')
+end = init.index('\t\t# delete hijack\n', begin)
+init = init[:begin] + """\t\tlocal device shared=0 current=0 legacy_failed=0
 \t\tdevice=$(cat "$TEMP_DIR/tun-device" 2>/dev/null || :)
 \t\tif [ -n "$device" ]; then
 \t\t\tip -6 rule del pref 9000 oif "$device" lookup 2022 >/dev/null 2>&1 || :
 \t\tfi
+\t\thost_has_nikki && shared=1
 \t\tif [ -f "$TEMP_DIR/hijack-entries" ]; then
-\t\t\tlocal shared=0
-\t\t\thost_has_nikki && shared=1
+\t\t\tcurrent=1
 \t\t\tif remove_hijack_entries rules "$shared" && remove_hijack_entries routes "$shared"; then
-\t\t\t\trm -f "$TEMP_DIR/hijack-entries" "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
+\t\t\t\trm -f "$TEMP_DIR/hijack-entries"
 \t\t\telse
 \t\t\t\tlog "Proxy" "Could not remove all owned routes. Keeping their cleanup records."
 \t\t\tfi
-\t\telif ! host_has_nikki; then
-\t\t\tif [ -r "$TEMP_DIR/hijack-routing" ] && {
-\t\t\t\tIFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
-\t\t\t} < "$TEMP_DIR/hijack-routing"; then
-\t\t\t\ttproxy_route_table=$previous_proxy
-\t\t\t\ttun_route_table=$previous_tun
-\t\t\t\tdummy_device=$previous_dummy
-\t\t\tfi
-\t\t\trm -f "$TEMP_DIR/hijack-routing" "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
-\t\t# delete routing policy
-""",
-)
-begin = init.index('\t\t# delete routing policy\n')
-end = init.index('\t\t# delete hijack\n', begin)
-init = init[:begin] + ''.join('\t' + line for line in init[begin:end].splitlines(keepends=True)) + '\t\tfi\n' + init[end:]
+\t\tfi
+\t\tif [ "$shared" = 0 ] && { [ -f "$TEMP_DIR/hijack-routing" ] || [ "$current" = 0 ]; } && ! remove_legacy_hijack; then
+\t\t\tlog "Proxy" "Could not remove the old routes. Keeping their cleanup record."
+\t\t\tlegacy_failed=1
+\t\tfi
+\t\tif [ "$legacy_failed" = 0 ] && [ ! -f "$TEMP_DIR/hijack-routing" ] && [ ! -f "$TEMP_DIR/hijack-entries" ] && { [ "$shared" = 0 ] || [ "$current" = 1 ]; }; then
+\t\t\trm -f "$TEMP_DIR/tun-device" "$TEMP_DIR/hijack-owned"
+\t\tfi
+""" + init[end:]
+init = replace_once(init, '\tif [ -f "$TEMP_DIR/hijack-owned" ]; then\n',
+                    '\tif [ -f "$TEMP_DIR/hijack-owned" ] || [ -f "$TEMP_DIR/hijack-routing" ]; then\n')
 init = replace_once(init, '\t\trm -f "$TEMP_DIR/hijack-owned"\n\tfi\n', '\tfi\n')
 for flag in ("BRIDGE_NF_CALL_IPTABLES_FLAG_PATH", "BRIDGE_NF_CALL_IP6TABLES_FLAG_PATH"):
     init = replace_once(

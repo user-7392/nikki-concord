@@ -610,10 +610,26 @@ index ddc84d4..dca6f84 100644
 +    });
 +}
 diff --git a/crates/api/src/control/provider.rs b/crates/api/src/control/provider.rs
-index 3d7c0bf..59a321e 100644
+index 3d7c0bf..8eb7be6 100644
 --- a/crates/api/src/control/provider.rs
 +++ b/crates/api/src/control/provider.rs
-@@ -80,6 +80,14 @@ impl Control {
+@@ -6,6 +6,15 @@ use super::{Control, core_error, data_error};
+ use crate::convert;
+ 
+ impl Control {
++    pub async fn refresh_provider(&self, kind: ProviderKind, name: &str) -> Result<(), ApiError> {
++        let providers = self.engine.providers();
++        match kind {
++            ProviderKind::Proxy => providers.update_proxy(name).await,
++            ProviderKind::Rule => providers.update_rule(name).await,
++        }
++        .map_err(core_error)
++    }
++
+     pub(super) async fn provider_list(&self, _params: Empty) -> Result<ProviderList, ApiError> {
+         Ok(ProviderList {
+             providers: self
+@@ -80,6 +89,14 @@ impl Control {
          })
      }
  
@@ -850,7 +866,7 @@ index ed02d4a..cd6b156 100644
      ("interface-name", "interface-name: en9"),
      ("routing-mark", "routing-mark: 6666"),
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 48dc96b..179c494 100644
+index 48dc96b..37f9f3e 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
 @@ -38,6 +38,7 @@ impl Routes {
@@ -921,7 +937,48 @@ index 48dc96b..179c494 100644
      }
  
      async fn connections(
-@@ -697,7 +713,11 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
+@@ -405,7 +421,11 @@ impl Routes {
+         };
+         match (method, tail) {
+             (&Method::GET, []) => json(&catalog.provider(info)),
+-            (&Method::PUT, []) => match self.control.provider_update(params()).await {
++            (&Method::PUT, []) => match self
++                .control
++                .refresh_provider(ProviderKind::Proxy, name)
++                .await
++            {
+                 Ok(_) => empty(StatusCode::NO_CONTENT),
+                 Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
+             },
+@@ -450,18 +470,15 @@ impl Routes {
+                     .collect();
+                 json(&json!({ "providers": map }))
+             }
+-            (&Method::PUT, [name]) => {
+-                if !providers.iter().any(|info| info.name == *name) {
+-                    return not_found();
+-                }
+-                let params = ProviderNameParams {
+-                    name: name.to_string(),
+-                };
+-                match self.control.provider_update(params).await {
+-                    Ok(_) => empty(StatusCode::NO_CONTENT),
+-                    Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
+-                }
+-            }
++            (&Method::PUT, [name]) if providers.iter().any(|info| info.name == *name) => match self
++                .control
++                .refresh_provider(ProviderKind::Rule, name)
++                .await
++            {
++                Ok(_) => empty(StatusCode::NO_CONTENT),
++                Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
++            },
++            (&Method::PUT, [_]) => not_found(),
+             _ => method_not_allowed(),
+         }
+     }
+@@ -697,7 +714,11 @@ fn patch_params(body: &Map<String, Value>, host_owned: bool) -> Result<ConfigPat
                      .map(|(key, _)| format!("tun.{key}")),
              );
              params.tun = Some(TunPatch {
@@ -934,7 +991,7 @@ index 48dc96b..179c494 100644
                  device: tun
                      .get("device")
                      .and_then(Value::as_str)
-@@ -838,7 +858,7 @@ mod tests {
+@@ -838,7 +859,7 @@ mod tests {
              Err(Refusal::Unsupported(keys)) if keys == ["tun"]
          ));
          let params = patch_params(&body, false).ok().unwrap();
@@ -1135,25 +1192,93 @@ index 21f8344..1abe100 100644
      let connections = rig.call("GET", "/connections", None).await.json();
      for key in ["downloadTotal", "uploadTotal", "connections", "memory"] {
 diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
-index f7e857c..53c7fe3 100644
+index f7e857c..29d6f3c 100644
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
-@@ -335,11 +335,10 @@ impl Resolver {
+@@ -244,12 +244,12 @@ fn skipper(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Skipper, DnsError>
+ 
+ fn enhancer(
+     config: &DnsConfig,
+-    ipv6: bool,
++    live_ipv6: bool,
+     stored: bool,
+     rules: &dyn RuleEnv,
+ ) -> Result<Enhancer, DnsError> {
+     let pool = |range| FakeIpPool::with_size(range, if stored { STORED_SIZE } else { STORE_SIZE });
+-    let mut enhancer = Enhancer::plain(config.use_hosts, ipv6);
++    let mut enhancer = Enhancer::plain(config.use_hosts, config.ipv6);
+     match config.enhanced_mode {
+         EnhancedMode::Normal => return Ok(enhancer),
+         EnhancedMode::RedirHost => enhancer.mode = DnsMode::RedirHost,
+@@ -258,8 +258,12 @@ fn enhancer(
+             enhancer.skipper = Some(skipper(config, rules)?);
+             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
+             enhancer.pool4 = config.fake_ip_range.map(pool).transpose()?;
+-            if ipv6 {
+-                enhancer.pool6 = config.fake_ip_range6.map(pool).transpose()?;
++            if config.ipv6 {
++                match config.fake_ip_range6.map(pool).transpose() {
++                    Ok(pool6) => enhancer.pool6 = pool6,
++                    Err(err) if !live_ipv6 => enhancer.pool6_error = Some(err),
++                    Err(err) => return Err(err),
++                }
+             }
+             if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
+                 return Err(DnsError::config(
+@@ -335,11 +339,10 @@ impl Resolver {
              Group::new(parts, Arc::clone(events))
          };
  
 -        let ipv6 = config.ipv6 && deps.ipv6;
          let enhancer = if config.enable {
 -            enhancer(config, ipv6, deps.store_fake_ip, deps.rules.as_ref())?
-+            enhancer(config, config.ipv6, deps.store_fake_ip, deps.rules.as_ref())?
++            enhancer(config, deps.ipv6, deps.store_fake_ip, deps.rules.as_ref())?
          } else {
 -            Enhancer::plain(config.use_hosts, ipv6)
 +            Enhancer::plain(config.use_hosts, config.ipv6)
          };
          let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
  
+diff --git a/crates/dns/src/engine.rs b/crates/dns/src/engine.rs
+index d89c701..29c20a6 100644
+--- a/crates/dns/src/engine.rs
++++ b/crates/dns/src/engine.rs
+@@ -54,6 +54,10 @@ pub struct Resolver {
+ }
+ 
+ impl Resolver {
++    pub fn check_ipv6_enable(&self) -> Result<(), &crate::DnsError> {
++        self.enhancer.pool6_error.as_ref().map_or(Ok(()), Err)
++    }
++
+     pub fn set_ipv6(&self, enabled: bool) {
+         self.ipv6.store(enabled, Ordering::Relaxed);
+     }
+@@ -75,7 +79,10 @@ impl Resolver {
+     }
+ 
+     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
+-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
++        self.enhancer.fake_ip_enabled()
++            && self.enhancer.pools().any(|pool| {
++                pool.is_fake(ip) && (ip.is_ipv4() || self.answers_ipv6() || pool.exists(ip))
++            })
+     }
+ 
+     pub fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
+@@ -83,7 +90,9 @@ impl Resolver {
+     }
+ 
+     pub fn is_fake_broadcast_ip(&self, ip: IpAddr) -> bool {
+-        self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_broadcast(ip))
++        self.enhancer.fake_ip_enabled()
++            && (ip.is_ipv4() || self.answers_ipv6())
++            && self.enhancer.pools().any(|pool| pool.is_broadcast(ip))
+     }
+ 
+     pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {
 diff --git a/crates/dns/src/enhance.rs b/crates/dns/src/enhance.rs
-index 56a493a..c46c01b 100644
+index 56a493a..a9487ad 100644
 --- a/crates/dns/src/enhance.rs
 +++ b/crates/dns/src/enhance.rs
 @@ -3,6 +3,7 @@ use std::io;
@@ -1164,18 +1289,34 @@ index 56a493a..c46c01b 100644
  
  use concord_common::query_trail::traced;
  use concord_common::scripts::DnsScriptAnswer;
-@@ -106,6 +107,10 @@ fn query_host(req: &Message) -> String {
+@@ -32,6 +33,7 @@ pub(crate) struct Enhancer {
+     pub mode: DnsMode,
+     pub pool4: Option<FakeIpPool>,
+     pub pool6: Option<FakeIpPool>,
++    pub pool6_error: Option<crate::DnsError>,
+     pub skipper: Option<Skipper>,
+     pub fake_ttl: u32,
+     pub mapping: Option<Mutex<Mapping>>,
+@@ -45,6 +47,7 @@ impl Enhancer {
+             mode: DnsMode::Normal,
+             pool4: None,
+             pool6: None,
++            pool6_error: None,
+             skipper: None,
+             fake_ttl: 1,
+             mapping: None,
+@@ -106,6 +109,10 @@ fn query_host(req: &Message) -> String {
  }
  
  impl Resolver {
-+    fn answers_ipv6(&self) -> bool {
++    pub(crate) fn answers_ipv6(&self) -> bool {
 +        self.enhancer.ipv6 && self.ipv6.load(Ordering::Relaxed)
 +    }
 +
      fn stage_after(&self, from: Option<Stage>) -> Stage {
          let en = &self.enhancer;
          let order = [
-@@ -268,14 +273,16 @@ impl Resolver {
+@@ -268,14 +275,16 @@ impl Resolver {
                  };
                  msg::a_record(&query.name, FAKE_RECORD_TTL, ip)
              }
@@ -1194,7 +1335,7 @@ index 56a493a..c46c01b 100644
              _ => return self.next_stage(Stage::FakeIp, req, initiator).await,
          };
          let mut resp = msg::empty_answer(&req);
-@@ -302,7 +309,7 @@ impl Resolver {
+@@ -302,7 +311,7 @@ impl Resolver {
  
      async fn resolver_stage(&self, req: Message, initiator: Initiator) -> io::Result<Message> {
          let qtype = msg::first_query(&req).map(|q| q.query_type);
@@ -1203,7 +1344,7 @@ index 56a493a..c46c01b 100644
              return Ok(msg::empty_answer(&req));
          }
          let group: &Arc<Group> = &self.main;
-@@ -310,7 +317,7 @@ impl Resolver {
+@@ -310,7 +319,7 @@ impl Resolver {
          let rcode = resp.metadata.response_code;
          msg::set_reply(&mut resp, &req, rcode);
          resp.metadata.authoritative = true;
@@ -1574,6 +1715,57 @@ index 63fc7f0..0e2f700 100644
              }
          };
          self.own.spawn_to_end(update);
+diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
+index 8bd3a00..f7c59c3 100644
+--- a/crates/engine/src/engine/providers.rs
++++ b/crates/engine/src/engine/providers.rs
+@@ -60,16 +60,37 @@ impl Providers<'_> {
+         if let Some(rules) = self.rule_providers()
+             && let Some(provider) = rules.get(name)
+         {
+-            let provider: Arc<RuleProvider> = provider.clone();
+-            if !rules.claim(&provider) {
+-                return Err(updating_failure(name));
+-            }
+-            let outcome = rules.reported(&provider, rules.pull(&provider)).await;
+-            rules.release(&provider);
+-            outcome.map_err(|err| request_failure(err, Some(name)))?;
+-            self.refresh_route();
+-            return Ok(());
++            return self.refresh_rule(name, &rules, provider).await;
++        }
++        self.update_proxy(name).await
++    }
++
++    pub async fn update_rule(&self, name: &str) -> Result<(), Failure> {
++        let rules = self.rule_providers().ok_or_else(|| not_found(name))?;
++        let provider = rules
++            .get(name)
++            .filter(|provider| provider.is_listed())
++            .ok_or_else(|| not_found(name))?;
++        self.refresh_rule(name, &rules, provider).await
++    }
++
++    async fn refresh_rule(
++        &self,
++        name: &str,
++        rules: &RuleProviders,
++        provider: &RuleProvider,
++    ) -> Result<(), Failure> {
++        if !rules.claim(provider) {
++            return Err(updating_failure(name));
+         }
++        let outcome = rules.reported(provider, rules.pull(provider)).await;
++        rules.release(provider);
++        outcome.map_err(|err| request_failure(err, Some(name)))?;
++        self.refresh_route();
++        Ok(())
++    }
++
++    pub async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
+         self.proxy_provider(name)?
+             .update()
+             .await
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 new file mode 100644
 index 0000000..4ef528a
@@ -1879,10 +2071,10 @@ index f9f31cd..0fbadcc 100644
                  &self.shared.tunnel,
                  &self.shared.sockets,
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 953888e..a831ef7 100644
+index 953888e..d9be0c2 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -14,17 +14,51 @@ use crate::lan::LanPatch;
+@@ -14,17 +14,59 @@ use crate::lan::LanPatch;
  use crate::resources::GeoUrls;
  
  impl Engine {
@@ -1916,6 +2108,14 @@ index 953888e..a831ef7 100644
 -        };
 +        }
          let lan = LanPatch::of(&request)?;
++        if request.ipv6 == Some(true)
++            && let Some(runtime) = self.runtime()
++        {
++            runtime
++                .dns
++                .check_ipv6_enable()
++                .map_err(|err| Failure::InvalidArguments(format!("dns.fake-ip-range6: {err}")))?;
++        }
 +        let engine = self.clone();
 +        let (finished, result) = tokio::sync::oneshot::channel();
 +        self.own.spawn_to_end(async move {
@@ -1939,7 +2139,7 @@ index 953888e..a831ef7 100644
          let before = Settled::of(applied, &self.shared.geo.urls.load());
          let general = &mut applied.general;
          if let Some(port) = request.mixed_port {
-@@ -78,7 +112,9 @@ impl Engine {
+@@ -78,7 +120,9 @@ impl Engine {
                  .set_dial_flags(general.tcp_concurrent, general.ipv6);
          }
          if let Some(patch) = request.tun {
@@ -1950,7 +2150,7 @@ index 953888e..a831ef7 100644
              if let Some(auto_route) = patch.auto_route {
                  applied.tun.auto_route = auto_route;
              }
-@@ -128,7 +164,7 @@ impl Engine {
+@@ -128,7 +172,7 @@ impl Engine {
          if !change.is_empty() {
              self.publish_change(&mut seq, origin, Change::General(change));
          }
