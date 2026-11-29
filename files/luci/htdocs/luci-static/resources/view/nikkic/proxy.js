@@ -5,6 +5,7 @@
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
 'require tools.nikkic-cn-bypass as cnBypass';
+'require tools.nikkic-tailscale as tailscale';
 
 function asList(val) {
     if (Array.isArray(val)) return val.filter(Boolean).map(String);
@@ -183,7 +184,8 @@ const proxySpec = {
             { id: 'router', label: _('Router Proxy') },
             { id: 'lan', label: _('LAN Proxy') },
             { id: 'bypass', label: _('Bypass') },
-            { id: 'misc', label: _('Misc') }
+            { id: 'misc', label: _('Misc') },
+            { id: 'tailscale', label: _('Tailscale') }
         ];
         let activeTab = 'main';
         let rendered = {};
@@ -360,6 +362,7 @@ const proxySpec = {
                     { key: 'bypass_fwmark', label: _('Bypass FWMark'), type: 'chips', list: true, placeholder: '0x...' }
                 ], ctx), cnBypass.render()]);
             }
+            if (id === 'tailscale') return tailscale.render(false);
             return ui.renderFieldGrid([
                 { key: 'reserved_ip', label: _('Reserved IP'), type: 'chips', list: true, span: 3, placeholder: 'CIDR...' },
                 { key: 'reserved_ip6', label: _('Reserved IP6'), type: 'chips', list: true, span: 3, placeholder: 'IPv6 CIDR...' },
@@ -373,7 +376,7 @@ const proxySpec = {
         function renderTab(id) {
             activeTab = id;
             Object.keys(tabBtns).forEach(function (k) { tabBtns[k].classList.toggle('is-active', k === id); });
-            if (!rendered[id]) rendered[id] = buildTab(id);
+            if (!rendered[id] || id === 'tailscale') rendered[id] = buildTab(id);
             panelHost.replaceChildren(rendered[id]);
         }
 

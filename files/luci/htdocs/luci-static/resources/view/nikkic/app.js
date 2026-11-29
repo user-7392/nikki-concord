@@ -3,7 +3,6 @@
 'require uci';
 'require tools.nikkic as nikkic';
 'require tools.nikkic-ui as ui';
-'require tools.nikkic-tailscale as tailscale';
 
 const RLIMIT_FIELDS = [
     { key: 'rlimit_nofile_soft', label: () => _('Number of Open Files Soft Limit'), ph: '65536' },
@@ -614,7 +613,6 @@ const appSpec = {
         }, 5);
 
         shell.content.appendChild(E('div', { class: 'nk-deck' }, [cardBasic, cardRlimit]));
-        shell.content.appendChild(tailscale.render(false));
         shell.content.appendChild(bottomBand);
         return shell.root;
     }

@@ -167,36 +167,119 @@ remove_hijack_entries() {
     return "$failed"
 }
 
+remove_legacy_rules() {
+    local family="$1" table="$2" pref="$3" mark="$4"
+    local context="$1 legacy rule pref $3 fwmark $4 table $2"
+    local rules own next error budget mark_text mask_text
+    mark_text=$(printf '%#x' "${mark%/*}") && mask_text=$(printf '%#x' "${mark#*/}") ||
+        { log "Proxy" "Invalid $context."; return 1; }
+    [ "$mask_text" = 0xffffffff ] || mark_text="$mark_text/$mask_text"
+    rules=$(LC_ALL=C ip "$family" rule show pref "$pref" fwmark "$mark" table "$table" 2>&1) ||
+        { log "Proxy" "Could not read $context: $rules"; return 1; }
+    budget=$(printf '%s\\n' "$rules" | wc -l)
+    while [ -n "$rules" ]; do
+        # The kernel delete selector can also match rules with extra qualifiers.
+        own=$(printf '%s\\n' "$rules" | awk -v mark="$mark_text" '
+            NF == 7 && $2 == "from" && $3 == "all" &&
+                $4 == "fwmark" && $5 == mark && $6 == "lookup" { print }
+        ')
+        [ -n "$own" ] || return 0
+        if [ "$own" != "$rules" ] || [ "$budget" -le 0 ]; then
+            log "Proxy" "Could not safely distinguish all matches for $context."
+            return 1
+        fi
+        error=$(LC_ALL=C ip "$family" rule del pref "$pref" fwmark "$mark" table "$table" 2>&1) || :
+        next=$(LC_ALL=C ip "$family" rule show pref "$pref" fwmark "$mark" table "$table" 2>&1) ||
+            { log "Proxy" "Could not verify removal of $context: $next"; return 1; }
+        if [ "$next" = "$rules" ]; then
+            log "Proxy" "Could not remove $context: ${error:-rule still present}"
+            return 1
+        fi
+        rules="$next"
+        budget=$((budget - 1))
+    done
+}
+
+legacy_default_route_present() {
+    local output status=0
+    if ! output=$(LC_ALL=C ip "$1" route show table "$4" exact default type "$2" proto boot 2>&1); then
+        case "$output" in
+            *"FIB table does not exist"*|*"No such file or directory"*) return 1 ;;
+        esac
+        log "Proxy" "Could not read $1 legacy route table $4: $output"
+        return 2
+    fi
+    printf '%s\\n' "$output" | awk -v device="$3" '
+        {
+            for (i = 1; i < NF; i++) {
+                if ($i != "dev" || $(i+1) != device) continue
+                if ($0 ~ /(^|[[:space:]])(via|from|nexthop|encap|nhid)([[:space:]]|$)/)
+                    foreign = 1
+                else
+                    owned = 1
+            }
+        }
+        END { exit !owned ? 1 : foreign ? 2 : 0 }
+    ' || status=$?
+    if [ "$status" = 2 ]; then
+        log "Proxy" "Could not safely distinguish $1 legacy $2 defaults via device $3 in table $4."
+    fi
+    return "$status"
+}
+
+remove_legacy_default_route() {
+    local family="$1" kind="$2" device="$3" table="$4" remaining status error
+    [ -n "$device" ] || return 0
+    remaining=$(LC_ALL=C ip "$family" rule show table "$table" 2>&1) ||
+        { log "Proxy" "Could not check users of $family legacy table $table: $remaining"; return 1; }
+    [ -z "$remaining" ] || return 0
+    status=0
+    legacy_default_route_present "$@" || status=$?
+    [ "$status" != 1 ] || return 0
+    [ "$status" = 0 ] || return 1
+    error=$(LC_ALL=C ip "$family" route del "$kind" default dev "$device" table "$table" proto boot 2>&1) || :
+    legacy_default_route_present "$@" || {
+        status=$?
+        [ "$status" = 1 ]
+        return
+    }
+    log "Proxy" "Could not remove $family legacy $kind default dev $device table $table: ${error:-route still present}"
+    return 1
+}
+
 remove_legacy_hijack() {
     host_has_nikki && return 1
-    local family table previous_proxy previous_tun previous_dummy remaining
+    local family previous_proxy previous_tun previous_dummy device
+    local proxy_pref proxy_mark proxy_mask tun_pref tun_mark tun_mask details error
     config_get previous_proxy "routing" "tproxy_route_table" "80"
     config_get previous_tun "routing" "tun_route_table" "81"
     config_get previous_dummy "routing" "dummy_device" "nikkic-dummy"
+    config_get proxy_pref "routing" "tproxy_rule_pref" "1024"
+    config_get proxy_mark "routing" "tproxy_fw_mark" "0x80"
+    config_get proxy_mask "routing" "tproxy_fw_mask" "0xFF"
+    config_get tun_pref "routing" "tun_rule_pref" "1025"
+    config_get tun_mark "routing" "tun_fw_mark" "0x81"
+    config_get tun_mask "routing" "tun_fw_mask" "0xFF"
+    device=$(cat "$TEMP_DIR/tun-device" 2>/dev/null || :)
     if [ -f "$TEMP_DIR/hijack-routing" ]; then
         {
             IFS= read -r previous_proxy && IFS= read -r previous_tun && IFS= read -r previous_dummy
-        } < "$TEMP_DIR/hijack-routing" || return 1
+        } < "$TEMP_DIR/hijack-routing" ||
+            { log "Proxy" "Could not read the legacy routing record."; return 1; }
     fi
+    # Remove the owned rules first, including when both modes used the same table.
     for family in -4 -6; do
-        for table in "$previous_proxy" "$previous_tun"; do
-            remaining=$(ip "$family" rule show table "$table") || return 1
-            if [ -n "$remaining" ]; then
-                ip "$family" rule del table "$table" || return 1
-                remaining=$(ip "$family" rule show table "$table") || return 1
-                [ -z "$remaining" ] || return 1
-            fi
-            if ! remaining=$(LC_ALL=C ip "$family" route show table "$table" 2>&1); then
-                case "$remaining" in *"FIB table does not exist"*) continue ;; esac
-                return 1
-            fi
-            if [ -n "$remaining" ]; then
-                ip "$family" route flush table "$table" || return 1
-            fi
-        done
+        remove_legacy_rules "$family" "$previous_proxy" "$proxy_pref" "$proxy_mark/$proxy_mask" || return 1
+        remove_legacy_rules "$family" "$previous_tun" "$tun_pref" "$tun_mark/$tun_mask" || return 1
+        remove_legacy_default_route "$family" local lo "$previous_proxy" || return 1
+        remove_legacy_default_route "$family" unicast "$device" "$previous_tun" || return 1
     done
-    if ip link show dev "$previous_dummy" >/dev/null 2>&1; then
-        ip link del dev "$previous_dummy" || return 1
+    if details=$(LC_ALL=C ip -details -oneline link show dev "$previous_dummy" 2>/dev/null) &&
+        printf '%s\\n' "$details" | grep -Eq '[[:space:]]dummy([[:space:]]|$)' &&
+        ! error=$(LC_ALL=C ip link del dev "$previous_dummy" 2>&1) &&
+        ip link show dev "$previous_dummy" >/dev/null 2>&1; then
+        log "Proxy" "Could not remove legacy dummy device $previous_dummy: $error"
+        return 1
     fi
     rm -f "$TEMP_DIR/hijack-routing"
 }
@@ -2064,12 +2147,19 @@ const callDeleteProfile = rpc.declare({
             )
         elif source.name == "proxy.js":
             text = replace_once(text, "'require tools.nikkic as nikkic';",
-                "'require tools.nikkic as nikkic';\n'require tools.nikkic-cn-bypass as cnBypass';")
+                "'require tools.nikkic as nikkic';\n'require tools.nikkic-cn-bypass as cnBypass';\n"
+                "'require tools.nikkic-tailscale as tailscale';")
             bypass = "        s.tab('bypass', _('Bypass'));"
             text = replace_once(text, bypass, bypass + """
 
         o = s.taboption('bypass', form.DummyValue, '_cn_bypass_sources', _('Mainland IP Lists'));
         o.renderWidget = function () { return cnBypass.render(); };""")
+            text = replace_once(text, "        return m.render();", """        s.tab('tailscale', _('Tailscale'));
+
+        o = s.taboption('tailscale', form.DummyValue, '_tailscale', _('Tailscale'));
+        o.renderWidget = function () { return tailscale.render(true); };
+
+        return m.render();""")
         elif source.name == "app.js":
             text = text.replace("_('Nikki')", "_('Nikki Concord')")
             fast_reload = "        o = s.taboption('general', form.Flag, 'fast_reload', _('Fast Reload'));"
@@ -2277,9 +2367,7 @@ const callDeleteProfile = rpc.declare({
             return nikkic.checkUpdate().then(showCheckResult);
         };""",
             )
-            text = replace_once(text, "'require tools.nikkic as nikkic';",
-                "'require tools.nikkic as nikkic';\n'require tools.nikkic-tailscale as tailscale';")
-            text = replace_once(text, "        return m.render();", """        return Promise.resolve(m.render()).then(node => [warningBox, updateBox, node, tailscale.render(true)]);""")
+            text = replace_once(text, "        return m.render();", """        return Promise.resolve(m.render()).then(node => [warningBox, updateBox, node]);""")
             text = replace_once(
                 text,
                 "_('Transparent Proxy with Mihomo on OpenWrt.')",

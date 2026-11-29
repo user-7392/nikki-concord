@@ -226,8 +226,7 @@ function section(type) {
         },
     };
 }
-const renderTailscale = [];
-const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'document', '_', 'L', 'tailscale', viewSource)(
+const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'document', '_', 'L', viewSource)(
     { extend: (x) => x },
     { Map: class {
         section(_sectionType, type) {
@@ -250,11 +249,9 @@ const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'documen
     }),
     { getElementById: () => statusElement },
     (message) => message,
-    luci,
-    { render: (classic) => { renderTailscale.push(classic); } }
+    luci
 );
 const [warningBox, updateBox] = await view.render(await view.load());
-assert.deepEqual(renderTailscale, [true]);
 assert.equal(warningBox.hidden, false);
 assert.equal(updateBox.hidden, true);
 assert.equal(warningBox.children[0].children, 'Concord configuration warnings (1)');
@@ -441,7 +438,8 @@ for (const ignored of ['api_tls_ech_key', 'tun_gso_max_size', 'geoip_format', 'g
 assert.doesNotMatch(classicMixinSrc, /tun_stack/);
 const modernAppSrc = await readFile(resources + '/view/nikkic/app.js', 'utf8');
 assert.match(modernAppSrc, /Switch to Classic UI/);
-assert.match(modernAppSrc, /tailscale\.render\(false\)/);
+assert.doesNotMatch(modernAppSrc, /tailscale\.render/);
+assert.doesNotMatch(viewSource, /tailscale\.render/);
 const tsnetSrc = await readFile(resources + '/tools/nikkic-tailscale.js', 'utf8');
 for (const classic of [false, true]) {
     let state = { supported: true, installed: false, enabled: false, state: 'idle' };
@@ -468,8 +466,9 @@ for (const classic of [false, true]) {
         (callback) => { scheduled = callback; },
         () => { scheduled = null; }
     );
-    const card = component.render(classic);
-    assert.match(card.attrs.class, classic ? /cbi-section/ : /nk-deck-card/);
+    const row = component.render(classic);
+    assert.match(row.attrs.style, /display:flex.*flex-wrap:wrap/);
+    assert.deepEqual(row.children.map((n) => n.tag), ['button', 'label', 'span', 'span']);
     await Promise.resolve();
     const toggle = nodes.find((n) => n.attrs?.type === 'checkbox');
     const download = nodes.find((n) => n.tag === 'button');
@@ -493,6 +492,44 @@ console.log('PASS both LuCI settings download, poll, enable and disable Tailscal
 
 const modernProxy = await readFile(resources + '/view/nikkic/proxy.js', 'utf8');
 const classicProxy = await readFile(resources + '/view/nikkic/classic/proxy.js', 'utf8');
+assert.match(classicProxy, /s\.tab\('misc'[^]*s\.tab\('tailscale',\s*_\('Tailscale'\)\)/);
+assert.match(classicProxy, /s\.taboption\('tailscale',\s*form\.DummyValue,\s*'_tailscale'[^]*return tailscale\.render\(true\)/);
+
+const proxyButtons = [];
+let tsnetRenders = 0;
+function proxyElement(tag, attrs = {}, children = []) {
+    const node = {
+        children, classList: { toggle() {} },
+        appendChild(n) { this.children.push(n); },
+        replaceChildren(...nodes) { this.children = nodes; },
+    };
+    if (tag === 'button') proxyButtons.push([children, attrs.click]);
+    return node;
+}
+const proxyContent = proxyElement('div');
+const proxyView = new Function('view', 'ui', 'uci', 'tailscale', 'E', '_', modernProxy)(
+    { extend: (x) => x },
+    {
+        isClassicMode: () => false,
+        createShell: () => ({
+            content: proxyContent, applyStatus() {}, applyWarnings() {},
+        }),
+        renderFieldGrid: () => proxyElement('div'),
+        attachStatusPoll() {},
+    },
+    { get() {}, sections: () => [] },
+    { render: (classic) => { assert.equal(classic, false); tsnetRenders++; return proxyElement('div'); } },
+    proxyElement,
+    (s) => s
+);
+proxyView.render([]);
+assert.deepEqual(proxyButtons.slice(-2).map(([label]) => label), ['Misc', 'Tailscale']);
+assert.equal(tsnetRenders, 0, 'Tailscale status is first requested when its tab opens');
+proxyButtons.at(-1)[1]();
+proxyButtons.at(-2)[1]();
+proxyButtons.at(-1)[1]();
+assert.equal(tsnetRenders, 2, 'reopening Tailscale refreshes its status after leaving the tab');
+console.log('PASS both Proxy Config views put Tailscale after Misc');
 assert.match(modernProxy, /cnBypass\.render\(\)/);
 assert.match(classicProxy, /'bypass',\s*form\.DummyValue,\s*'_cn_bypass_sources'/);
 assert.match(classicProxy, /renderWidget\s*=\s*function\s*\(\)\s*\{\s*return cnBypass\.render\(\);\s*\}/);

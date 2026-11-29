@@ -491,18 +491,28 @@ run_worker() {
     complete_upgrade
 }
 
+legacy_worker_running() {
+    local pid
+    IFS= read -r pid 2>/dev/null < "${LOCK_DIR}/pid" || return 1
+    case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null
+}
+
 acquire_lock() {
-    exec 9>>"$LOCK_FILE"
-    flock -n 9 || return 1
-    [ ! -r "${LOCK_DIR}/pid" ] ||
-        ! kill -0 "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" 2>/dev/null
+    exec 9>>"$LOCK_FILE" || return 1
+    flock -n 9 && ! legacy_worker_running
 }
 
 read_status() (
     locked=false
     exec 9>>"$LOCK_FILE" || return 1
     if flock -n 9; then
-        recover_upgrade || return 0
+        # LuCI can load this script before an r32 worker has finished installing it.
+        if legacy_worker_running; then
+            locked=true
+        else
+            recover_upgrade || return 0
+        fi
     else
         locked=true
     fi

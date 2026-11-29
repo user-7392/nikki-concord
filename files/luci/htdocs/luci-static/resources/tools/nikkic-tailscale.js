@@ -10,22 +10,17 @@ return baseclass.extend({
             disabled: '',
             click: function () { return run('download'); }
         }, _('Download Tailscale'));
-        const toggle = E('input', { type: 'checkbox', disabled: '', change: function () {
+        const toggle = E('input', { type: 'checkbox', class: classic ? '' : 'nk-check', disabled: '', change: function () {
             return run(toggle.checked ? 'enable' : 'disable');
         } });
-        const message = E('div', { role: 'status', 'aria-live': 'polite' });
-        const title = E('h3', { class: classic ? '' : 'nk-deck-title' }, _('Tailscale'));
-        const controls = [
+        const message = E('span', { role: 'status', 'aria-live': 'polite' });
+        const root = E('div', { style: 'display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap' }, [
+            download,
+            E('label', { style: 'display:inline-flex;align-items:center;gap:6px' }, [toggle, _('Enable Tailscale')]),
             message,
-            E('p', {}, _('Changing this setting restarts the service if it is running.')),
-            E('div', { style: 'display:flex;align-items:center;gap:12px;flex-wrap:wrap' }, [
-                download,
-                E('label', {}, [toggle, ' ', _('Enable Tailscale')])
-            ])
-        ];
-        const root = E('section', { class: classic ? 'cbi-section' : 'nk-deck-card is-open' }, classic
-            ? [title, E('div', { class: 'cbi-section-node' }, controls)]
-            : [E('div', { class: 'nk-deck-head' }, [title]), E('div', { class: 'nk-deck-body' }, controls)]);
+            E('span', { class: classic ? 'cbi-value-description' : 'nk-field-desc' },
+                _('Changing this setting restarts the service if it is running.'))
+        ]);
         let last = {};
         let timer;
         const messages = {
