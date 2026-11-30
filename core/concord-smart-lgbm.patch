@@ -70,10 +70,10 @@ index e5ffb55..f2b15e6 100644
              warned(json!({"collectdata": true, "sample-rate": 0.5, "prefer-asn": true})),
              ["collectdata", "sample-rate", "prefer-asn"]
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
-index a7c9e01..1d0ed33 100644
+index 70616ff..f7b46a2 100644
 --- a/crates/config/src/keys.rs
 +++ b/crates/config/src/keys.rs
-@@ -78,7 +78,6 @@ pub const GROUP: Tiers = tiers(
+@@ -80,7 +80,6 @@ pub const GROUP: Tiers = tiers(
          "routing-mark",
          "interface-name",
          "dialer-proxy",
@@ -81,7 +81,7 @@ index a7c9e01..1d0ed33 100644
          "collectdata",
          "sample-rate",
          "prefer-asn",
-@@ -110,6 +109,7 @@ pub const GROUP_T0: &[&str] = &[
+@@ -112,6 +111,7 @@ pub const GROUP_T0: &[&str] = &[
      "icon",
      "tolerance",
      "policy-priority",
@@ -89,7 +89,7 @@ index a7c9e01..1d0ed33 100644
      "default-selected",
      "strategy",
      "hash-key",
-@@ -158,6 +158,9 @@ pub const TOP_T0: &[&str] = &[
+@@ -162,6 +162,9 @@ pub const TOP_T0: &[&str] = &[
      "geox-url",
      "geo-auto-update",
      "geo-update-interval",
@@ -99,7 +99,7 @@ index a7c9e01..1d0ed33 100644
      "profile",
      "mitm",
  ];
-@@ -197,9 +200,6 @@ pub const TOP_T2: &[&str] = &[
+@@ -202,9 +205,6 @@ pub const TOP_T2: &[&str] = &[
      "external-ui-name",
      "external-doh-server",
      "global-client-fingerprint",
@@ -110,7 +110,7 @@ index a7c9e01..1d0ed33 100644
  
  pub const DNS_T0: &[&str] = &[
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index 21d9a76..cab2589 100644
+index d076a4a..a34c9a8 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
 @@ -172,6 +172,9 @@ const SAMPLES: &[(&str, &str)] = &[
@@ -123,7 +123,7 @@ index 21d9a76..cab2589 100644
      (
          "tun.auto-detect-interface",
          "tun: {auto-detect-interface: false}",
-@@ -467,7 +470,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -515,7 +518,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
      let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
      assert_ne!(changed.groups[0], base.groups[0]);
      assert!(changed.report.warnings.is_empty());
@@ -139,7 +139,7 @@ index 21d9a76..cab2589 100644
          assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
          let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
          assert!(
-@@ -483,13 +493,23 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -531,13 +541,23 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
  
  #[test]
  fn smart_collector_and_lgbm_keys_are_warned_as_unsupported() {
@@ -205,44 +205,32 @@ index 9407c9b..b0d9e13 100644
              ) => method_not_allowed(),
              _ => not_found_text(),
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index aac871b..5100820 100644
+index 41e008f..f3fc910 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -410,6 +410,8 @@ pub(crate) struct Shared {
-     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
+@@ -365,6 +365,8 @@ pub(crate) struct Shared {
      pub scripts: Arc<concord_common::scripts::ScriptSlot>,
      pub carried: Arc<crate::inbounds::Carried>,
+     pub mesh: Option<Arc<dyn MeshClaims>>,
 +    pub smart_model: Arc<ArcSwapOption<concord_group::WeightModel>>,
 +    pub smart_model_loading: Arc<AtomicBool>,
  }
  
  /// Why a config could not be applied. Only the text reaches the host, as the failure message.
-diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
-index 44f297b..3f06238 100644
---- a/crates/engine/src/engine/setup.rs
-+++ b/crates/engine/src/engine/setup.rs
-@@ -371,6 +371,7 @@ impl Engine {
-         self.start_ntp(&applied, &outbounds);
-         let answered = lock(&self.answered).clone();
-         outbounds.start_background(applied.stop.clone(), answered.clone());
-+        self.sync_smart_model(&home, &applied.general, &outbounds, applied.stop.clone());
-         self.own.spawn_to_end(proxies::report_selection_changes(
-             selections,
-             self.intent.clone(),
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 9a0c912..f14413c 100644
+index 7b21fe8..0ca7c95 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
-@@ -239,6 +239,8 @@ impl Engine {
-             proxy_tasks,
+@@ -254,6 +254,8 @@ impl Engine {
              scripts: Arc::default(),
              carried: Arc::default(),
+             mesh,
 +            smart_model: Arc::new(ArcSwapOption::empty()),
 +            smart_model_loading: Arc::new(AtomicBool::new(false)),
          };
          Arc::new(Engine {
              home: ArcSwapOption::empty(),
-@@ -349,6 +351,154 @@ impl Engine {
+@@ -367,6 +369,154 @@ impl Engine {
          concord_platform::release_free_memory();
      }
  
@@ -354,7 +342,7 @@ index 9a0c912..f14413c 100644
 +            };
 +            let spilled = tokio::select! {
 +                () = stop.cancelled() => return,
-+                res = crate::resources::download_spilled(fetcher.as_ref(), req, home.root()) => match res {
++                res = crate::resources::download_spilled(fetcher.as_ref(), req, &home, home.root()) => match res {
 +                    Ok(spilled) => spilled,
 +                    Err(err) => {
 +                        tracing::warn!("[Smart] Failed to download Model.bin: {err}");
@@ -397,22 +385,36 @@ index 9a0c912..f14413c 100644
      fn apply_options(&self, options: &CoreOptions) {
          let mut current = (**self.shared.options.current.load()).clone();
          if !options.test_url.is_empty() {
+diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
+index 99fee48..9812c4c 100644
+--- a/crates/engine/src/engine/setup.rs
++++ b/crates/engine/src/engine/setup.rs
+@@ -366,6 +366,7 @@ impl Engine {
+         self.start_ntp(&applied, &outbounds);
+         let answered = lock(&self.answered).clone();
+         outbounds.start_background(applied.stop.clone(), answered.clone());
++        self.sync_smart_model(&home, &applied.general, &outbounds, applied.stop.clone());
+         self.own.spawn_to_end(proxies::report_selection_changes(
+             selections,
+             self.intent.clone(),
 diff --git a/crates/engine/src/resources.rs b/crates/engine/src/resources.rs
-index 43f51fa..68be12d 100644
+index 0e84876..52db555 100644
 --- a/crates/engine/src/resources.rs
 +++ b/crates/engine/src/resources.rs
-@@ -2,8 +2,6 @@ mod fetch;
+@@ -2,10 +2,8 @@ mod fetch;
  mod geo;
  mod rule_providers;
  
 -#[cfg(feature = "mitm")]
 -pub(crate) use self::fetch::download_spilled;
+ #[cfg(all(test, unix))]
+ pub(crate) use self::fetch::file_digest;
 -pub(crate) use self::fetch::{Identity, TunnelFetcher, download};
 +pub(crate) use self::fetch::{Identity, TunnelFetcher, download, download_spilled};
  pub(crate) use self::geo::{GeoUpdater, GeoUrls, geo_file_of};
  pub(crate) use self::rule_providers::{RuleProvider, RuleProviders, behavior_of, rule_set_request};
 diff --git a/crates/group/src/group.rs b/crates/group/src/group.rs
-index 9191106..619e630 100644
+index 68146a7..2ae35fe 100644
 --- a/crates/group/src/group.rs
 +++ b/crates/group/src/group.rs
 @@ -29,9 +29,17 @@ pub enum Touch {
@@ -480,7 +482,7 @@ index 2d3616b..3168160 100644
          GroupKind::Fallback => Policy::Fallback,
          GroupKind::LoadBalance => {
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index 7047acc..f3cbe99 100644
+index 0df864e..83a4925 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
 @@ -6,7 +6,7 @@ use concord_common::{CoreError, FlowMeta, Network};
@@ -492,7 +494,7 @@ index 7047acc..f3cbe99 100644
  use crate::node::Node;
  use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
  use crate::strategy::destination_key;
-@@ -115,16 +115,73 @@ impl Outbounds {
+@@ -116,16 +116,73 @@ impl Outbounds {
      }
  
      pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>, tls: bool) -> Option<SmartFlow> {
