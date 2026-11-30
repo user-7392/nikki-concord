@@ -47,11 +47,20 @@ if manifest.is_file():
 
 core = root / "usr/libexec/nikkic/concord"
 core_stream = core.open("rb") if core.exists() else gzip.open(core.with_suffix(".gz"), "rb")
+host_paths = re.compile(
+    rb"/(?:Users/[^/\s\x00]+/|home/[^/\s\x00]+/\.(?:cargo|rustup)/"
+    rb"|root/\.(?:cargo|rustup)/|(?:private/)?var/folders/|private/tmp/"
+    rb"|opt/homebrew/|Library/Developer/|Applications/Xcode"
+    rb"|tmp/(?:nikkic-|nikki-concord-)|(?:root|var/tmp)/nikki-r[0-9]+-release\.)"
+)
 with core_stream as executable, (root / "usr/libexec/nikkic-log").open("rb") as logger:
     for name, stream in (("Concord", executable), ("nikkic-log", logger)):
         header = stream.read(20)
         if not header.startswith(b"\x7fELF\x02\x01") or int.from_bytes(header[18:20], "little") != machines[arch]:
             raise SystemExit(f"{name} binary does not match package architecture {arch}")
+        binary = stream.read()
+        if os.fsencode(Path.home()) + b"/" in binary or host_paths.search(binary):
+            raise SystemExit(f"{name} contains host paths. Rebuild with source path remapping before packaging.")
 
 depends = [
     "luci-base",
