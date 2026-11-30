@@ -48,6 +48,23 @@ load_subscription_profile() {
     subscription_profile "$1" "$2" "$3"
 }
 
+download_subscription_file() {
+    local url="$1" agent="$2" headers="$3" output="$4" pidfile="$5" status=0
+    : > "$headers" && : > "$output" || return 1
+    set -- -sf -m 120 --connect-timeout 15 --speed-limit 1 --speed-time 15 \
+        -L -A "$agent" -D "$headers" -o "$output" -- "$url"
+    curl "$@" || status=$?
+    # A different route can help transport and HTTP failures; local I/O failures cannot.
+    case "$status" in
+        0) return 0 ;;
+        5|6|7|16|18|22|28|35|52|55|56|60|92|95|96|97) ;;
+        *) return "$status" ;;
+    esac
+    log "Profile" "Subscription request failed on the current route. Retrying directly."
+    : > "$headers" && : > "$output" || return 1
+    start-stop-daemon -S -p "$pidfile" -c "root:$SUBSCRIPTION_DIRECT_GID" -x /usr/bin/curl -- --noproxy '*' "$@"
+}
+
 refresh_subscription() (
     local section="$1" stage="$2" journal="$3" subscription_file="$4"
 
@@ -67,11 +84,11 @@ refresh_subscription() (
 
     local headers="$stage/headers" info="$stage/info" pending="$stage/profile.yaml"
     if [ -n "$info_url" ]; then
-        if ! curl -sf -m 120 --connect-timeout 15 --retry 3 -L -A "$agent" -D "$info" "$info_url" >/dev/null; then
+        if ! download_subscription_file "$info_url" "$agent" "$info" /dev/null "$stage/curl.pid"; then
             rm -f "$info"
         fi
     fi
-    if ! curl -sf -m 120 --connect-timeout 15 --retry 3 -L -A "$agent" -D "$headers" -o "$pending" "$url"; then
+    if ! download_subscription_file "$url" "$agent" "$headers" "$pending" "$stage/curl.pid"; then
         log "Profile" "Subscription download failed."
         commit_metadata 0
         return 1

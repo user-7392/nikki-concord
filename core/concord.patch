@@ -8385,11 +8385,53 @@ index 44237a3..374ba60 100644
      server.write_all(b"late").await.unwrap();
      server.shutdown().await.unwrap();
      assert_eq!(reader.await.unwrap(), b"late");
+diff --git a/crates/transport/src/xhttp/h1.rs b/crates/transport/src/xhttp/h1.rs
+index 08073ff..c2eb332 100644
+--- a/crates/transport/src/xhttp/h1.rs
++++ b/crates/transport/src/xhttp/h1.rs
+@@ -328,6 +328,10 @@ impl H1Transport {
+         }
+     }
+ 
++    pub(super) fn close_idle(&self) {
++        lock(&self.idle).clear();
++    }
++
+     async fn connection(&self, allow_idle: bool) -> io::Result<(BoxStream, bool)> {
+         if allow_idle {
+             let reused = lock(&self.idle).pop();
 diff --git a/crates/transport/src/xhttp/mod.rs b/crates/transport/src/xhttp/mod.rs
-index da12dbe..f8f840d 100644
+index da12dbe..ec256a0 100644
 --- a/crates/transport/src/xhttp/mod.rs
 +++ b/crates/transport/src/xhttp/mod.rs
-@@ -269,11 +269,15 @@ impl XhttpClient {
+@@ -19,7 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
+ 
+ use config::{SessionIds, Settings, effective_mode, session_id_generator};
+ pub use config::{XhttpOptions, XhttpReuse};
+-use packet_up::PacketUp;
++use packet_up::{PacketUp, UploadTransport};
+ use request::RequestFactory;
+ use transport::{Lease, Maker, Pending, ReuseManager, Transport};
+ 
+@@ -65,7 +65,7 @@ enum Mode {
+ struct Side {
+     factory: Arc<RequestFactory>,
+     make: Maker,
+-    manager: Option<ReuseManager>,
++    manager: Option<Arc<ReuseManager>>,
+ }
+ 
+ impl Side {
+@@ -112,7 +112,7 @@ fn side(
+     let manager = opts
+         .reuse
+         .as_ref()
+-        .map(|reuse| ReuseManager::new(reuse, make.clone()))
++        .map(|reuse| ReuseManager::new(reuse, make.clone()).map(Arc::new))
+         .transpose()?;
+     Ok(Side {
+         factory: Arc::new(RequestFactory::new(opts.clone(), settings, browser.clone())),
+@@ -269,20 +269,40 @@ impl XhttpClient {
      }
  
      fn upload_lease(&self, download: &Lease) -> (Lease, bool) {
@@ -8399,17 +8441,44 @@ index da12dbe..f8f840d 100644
 -            (self.up.lease(), false)
 +        if self.down.is_some() {
 +            return (self.up.lease(), false);
-         }
++        }
 +        if download.can_share_download() {
 +            return (Lease::owned(download.shared()), true);
-+        }
+         }
 +        // A cold pooled transport could be reserved for another download
 +        // before the first packet is written, occupying its only H2 stream.
 +        (Lease::owned((self.up.make)()), false)
      }
  
      async fn dial_packet_up(&self) -> io::Result<BoxStream> {
-@@ -514,6 +518,11 @@ mod tests {
+         let session = self.ids.generate();
++        let pooled = self
++            .up
++            .manager
++            .as_ref()
++            .map(|manager| (manager, manager.generation()));
+         let (download, down_lease) = self.start_download(&session).await?;
+-        let (up_lease, _) = self.upload_lease(&down_lease);
++        let down_lease = Arc::new(down_lease);
++        let upload = if let Some((manager, generation)) = pooled {
++            let shared = self.down.is_none() && down_lease.can_share_download();
++            UploadTransport::Pooled {
++                manager: manager.clone(),
++                generation,
++                current: shared.then(|| down_lease.clone()),
++                dedicated: self.down.is_none() && !shared,
++            }
++        } else {
++            UploadTransport::Fixed(self.upload_lease(&down_lease).0)
++        };
+         let writer = PacketUp::start(
+             self.up.factory.clone(),
+-            up_lease,
++            upload,
+             session,
+             self.settings.sc_max_each_post_bytes.rand(),
+             self.settings.sc_min_posts_interval_ms,
+@@ -514,13 +534,25 @@ mod tests {
  
      #[tokio::test]
      async fn packet_up_reuse_opens_another_connection_so_uploads_never_stall() {
@@ -8417,12 +8486,32 @@ index da12dbe..f8f840d 100644
 +        packet_up_reuse_with_peer_limit(1).await;
 +    }
 +
-+    async fn packet_up_reuse_with_peer_limit(limit: u32) {
++    type Post = (usize, String, Vec<u8>);
++
++    fn packet_up_server(
++        limit: u32,
++    ) -> (
++        DialFn,
++        Arc<std::sync::atomic::AtomicUsize>,
++        tokio::sync::mpsc::UnboundedReceiver<Post>,
++    ) {
          use std::sync::atomic::AtomicUsize;
-         use std::time::Duration;
+-        use std::time::Duration;
  
-@@ -531,7 +540,7 @@ mod tests {
-                     connections.fetch_add(1, Ordering::SeqCst);
+         use bytes::Bytes;
+ 
+         let connections = Arc::new(AtomicUsize::new(0));
+-        let (posted_tx, mut posted_rx) = tokio::sync::mpsc::unbounded_channel();
++        let (posted_tx, posted_rx) = tokio::sync::mpsc::unbounded_channel();
+         let dial: DialFn = {
+             let connections = connections.clone();
+             Arc::new(move || {
+@@ -528,10 +560,10 @@ mod tests {
+                 let posted_tx = posted_tx.clone();
+                 Box::pin(async move {
+                     let (near, far) = duplex(1 << 20);
+-                    connections.fetch_add(1, Ordering::SeqCst);
++                    let connection = connections.fetch_add(1, Ordering::SeqCst);
                      tokio::spawn(async move {
                          let Ok(mut conn) = h2::server::Builder::new()
 -                            .max_concurrent_streams(2)
@@ -8430,7 +8519,38 @@ index da12dbe..f8f840d 100644
                              .handshake::<_, Bytes>(far)
                              .await
                          else {
-@@ -590,11 +599,19 @@ mod tests {
+@@ -541,6 +573,7 @@ mod tests {
+                             let posted_tx = posted_tx.clone();
+                             tokio::spawn(async move {
+                                 let is_get = request.method() == http::Method::GET;
++                                let path = request.uri().path().to_owned();
+                                 let mut body = request.into_body();
+                                 if is_get {
+                                     let Ok(mut send) = respond.send_response(
+@@ -557,7 +590,7 @@ mod tests {
+                                     got.extend_from_slice(&chunk);
+                                     let _ = body.flow_control().release_capacity(chunk.len());
+                                 }
+-                                let _ = posted_tx.send(got);
++                                let _ = posted_tx.send((connection, path, got));
+                                 let _ = respond.send_response(
+                                     http::Response::builder().status(200).body(()).unwrap(),
+                                     true,
+@@ -569,6 +602,13 @@ mod tests {
+                 })
+             })
+         };
++        (dial, connections, posted_rx)
++    }
++
++    async fn packet_up_reuse_with_peer_limit(limit: u32) {
++        use std::time::Duration;
++
++        let (dial, connections, mut posted_rx) = packet_up_server(limit);
+         let opts = XhttpOptions {
+             host: "example.com".into(),
+             path: "/xh".into(),
+@@ -590,12 +630,90 @@ mod tests {
  
          tokio::time::timeout(Duration::from_secs(2), async {
              conn1.write_all(b"hello").await.unwrap();
@@ -8439,7 +8559,8 @@ index da12dbe..f8f840d 100644
 +                connections.load(Ordering::SeqCst)
 +            );
              conn1.shutdown().await.unwrap();
-             assert_eq!(posted_rx.recv().await.as_deref(), Some(b"hello".as_slice()));
+-            assert_eq!(posted_rx.recv().await.as_deref(), Some(b"hello".as_slice()));
++            assert_eq!(posted_rx.recv().await.unwrap().2, b"hello");
          })
          .await
 -        .expect("packet-up upload stalled behind another lease's GET");
@@ -8451,8 +8572,197 @@ index da12dbe..f8f840d 100644
  
          drop((conn1, conn2));
      }
++
++    #[tokio::test]
++    async fn packet_up_rotates_after_expiry_without_renumbering_posts() {
++        for limit in [2, 1] {
++            let posts = packet_up_posts(limit, "1", "0", 2).await;
++            let first = if limit == 1 { 1 } else { 0 };
++            assert_eq!(posts, [first, first + 1]);
++        }
++    }
++
++    #[tokio::test]
++    async fn packet_up_rotates_when_the_http_request_budget_is_spent() {
++        let posts = packet_up_posts(2, "0", "2", 3).await;
++        assert_eq!(posts, [1, 1, 2]);
++        let posts = packet_up_posts(1, "0", "1", 3).await;
++        assert_eq!(posts, [1, 2, 3]);
++    }
++
++    async fn packet_up_posts(
++        limit: u32,
++        seconds: &str,
++        requests: &str,
++        count: usize,
++    ) -> Vec<usize> {
++        use std::time::Duration;
++
++        let (dial, _, mut posted) = packet_up_server(limit);
++        let options = XhttpOptions {
++            host: "example.com".into(),
++            path: "/xh".into(),
++            mode: "packet-up".into(),
++            sc_min_posts_interval_ms: "1".into(),
++            reuse: Some(XhttpReuse {
++                max_connections: "1".into(),
++                h_max_reusable_secs: seconds.into(),
++                h_max_request_times: requests.into(),
++                ..XhttpReuse::default()
++            }),
++            ..XhttpOptions::default()
++        };
++        let client = XhttpClient::new(options, dial, None, Tasks::default()).unwrap();
++        tokio::time::timeout(Duration::from_secs(5), async {
++            let mut conn = client.dial().await.unwrap();
++            let mut marker = [0];
++            conn.read_exact(&mut marker).await.unwrap();
++            assert_eq!(&marker, b"d");
++
++            let mut connections = Vec::with_capacity(count);
++            let mut session = None;
++            for seq in 0..count {
++                if seq == 1 && seconds != "0" {
++                    tokio::time::sleep(Duration::from_millis(1050)).await;
++                }
++                let payload = format!("packet {seq}");
++                conn.write_all(payload.as_bytes()).await.unwrap();
++                let (connection, path, body) = posted.recv().await.unwrap();
++                assert_eq!(body, payload.as_bytes());
++                let path_prefix = path.strip_suffix(&format!("/{seq}")).unwrap();
++                assert_eq!(
++                    path_prefix,
++                    session.get_or_insert_with(|| path_prefix.to_owned())
++                );
++                connections.push(connection);
++            }
++            conn.shutdown().await.unwrap();
++            connections
++        })
++        .await
++        .expect("packet-up did not finish its POSTs across XMUX rotation")
++    }
+ }
+diff --git a/crates/transport/src/xhttp/packet_up.rs b/crates/transport/src/xhttp/packet_up.rs
+index 4b561b3..500c6b2 100644
+--- a/crates/transport/src/xhttp/packet_up.rs
++++ b/crates/transport/src/xhttp/packet_up.rs
+@@ -10,7 +10,7 @@ use tokio::sync::Notify;
+ 
+ use super::config::Range;
+ use super::request::RequestFactory;
+-use super::transport::Lease;
++use super::transport::{Lease, ReuseManager, Transport};
+ 
+ #[derive(Default)]
+ struct State {
+@@ -28,9 +28,33 @@ struct Shared {
+     max_bytes: usize,
+ }
+ 
++pub(super) enum UploadTransport {
++    Fixed(Lease),
++    Pooled {
++        manager: Arc<ReuseManager>,
++        generation: u64,
++        current: Option<Arc<Lease>>,
++        dedicated: bool,
++    },
++}
++
++impl UploadTransport {
++    fn for_post(&mut self) -> io::Result<&Transport> {
++        match self {
++            Self::Fixed(lease) => Ok(lease),
++            Self::Pooled {
++                manager,
++                generation,
++                current,
++                dedicated,
++            } => manager.reserve_post(*generation, current, *dedicated),
++        }
++    }
++}
++
+ struct Launcher {
+     factory: Arc<RequestFactory>,
+-    transport: Lease,
++    transport: UploadTransport,
+     session: String,
+     interval: Range,
+     tasks: concord_common::Tasks,
+@@ -55,7 +79,7 @@ pub(crate) struct PacketUp {
+ impl PacketUp {
+     pub fn start(
+         factory: Arc<RequestFactory>,
+-        transport: Lease,
++        transport: UploadTransport,
+         session: String,
+         max_bytes: usize,
+         interval: Range,
+@@ -84,7 +108,7 @@ impl PacketUp {
+ async fn upload_loop(
+     shared: Arc<Shared>,
+     factory: Arc<RequestFactory>,
+-    transport: Lease,
++    mut transport: UploadTransport,
+     session: String,
+     interval: Range,
+ ) {
+@@ -132,22 +156,22 @@ async fn upload_loop(
+             std::mem::take(&mut state.buf)
+         };
+         shared.space.wake();
+-        let outcome = match factory.packet_request(&session, seq, &payload) {
+-            Ok((request, body)) => match transport.fixed(&request, body).await {
+-                Ok(200) => Ok(()),
+-                Ok(status) => Err((
+-                    io::ErrorKind::Other,
+-                    format!("xhttp packet-up bad status: {status}"),
+-                )),
+-                Err(err) => Err((err.kind(), err.to_string())),
+-            },
+-            Err(err) => Err((err.kind(), err.to_string())),
+-        };
++        let outcome = async {
++            let (request, body) = factory.packet_request(&session, seq, &payload)?;
++            let status = transport.for_post()?.fixed(&request, body).await?;
++            if status != 200 {
++                return Err(io::Error::other(format!(
++                    "xhttp packet-up bad status: {status}"
++                )));
++            }
++            Ok(())
++        }
++        .await;
+         seq += 1;
+         let mut state = lock(&shared);
+         state.posting = false;
+         if let Err(failure) = outcome {
+-            state.failure = Some(failure);
++            state.failure = Some((failure.kind(), failure.to_string()));
+             state.buf.clear();
+             drop(state);
+             shared.space.wake();
+@@ -239,7 +263,6 @@ mod tests {
+     use crate::DialFn;
+     use crate::xhttp::browser::Browser;
+     use crate::xhttp::config::{Settings, XhttpOptions};
+-    use crate::xhttp::transport::Transport;
+ 
+     fn test_packet_up(interval_ms: usize) -> PacketUp {
+         let opts = XhttpOptions {
+@@ -255,7 +278,7 @@ mod tests {
+         let transport = Lease::owned(Transport::new(false, dial, 0, tasks.clone()));
+         PacketUp::start(
+             factory,
+-            transport,
++            UploadTransport::Fixed(transport),
+             "session-1".into(),
+             1024,
+             Range {
 diff --git a/crates/transport/src/xhttp/transport.rs b/crates/transport/src/xhttp/transport.rs
-index 0107a73..e8fdf09 100644
+index 0107a73..f5cc49f 100644
 --- a/crates/transport/src/xhttp/transport.rs
 +++ b/crates/transport/src/xhttp/transport.rs
 @@ -38,8 +38,12 @@ pub(crate) struct H2Transport {
@@ -8479,20 +8789,367 @@ index 0107a73..e8fdf09 100644
          Ok(Box::pin(async move {
              let response = response.await.map_err(h2_io_error)?;
              let status = response.status().as_u16();
-@@ -169,6 +176,13 @@ impl Transport {
-         }
+@@ -161,11 +168,17 @@ impl Transport {
      }
  
+     fn close(&self) {
+-        if let Transport::H3(t) = self {
+-            t.close();
++        match self {
++            Transport::H1(t) => t.close_idle(),
++            Transport::H2(t) => t.slot.close(),
++            Transport::H3(t) => t.close(),
+         }
+-        if let Transport::H2(t) = self {
+-            t.slot.close();
++    }
++
 +    pub(super) fn can_share_download(&self) -> bool {
 +        match self {
 +            Transport::H2(t) => t.slot.peer_max_streams() > 1,
 +            Transport::H1(_) | Transport::H3(_) => true,
-+        }
+         }
+     }
+ 
+@@ -198,6 +211,7 @@ struct Entry {
+     reuse_count: AtomicI32,
+     max_reuse_times: i32,
+     unreusable_at: Option<Instant>,
++    dedicated: bool,
+     closed: AtomicBool,
+ }
+ 
+@@ -208,20 +222,42 @@ impl Entry {
+         }
+     }
+ 
+-    fn release(&self) {
+-        let remaining = self.open_usage.fetch_sub(1, Ordering::SeqCst) - 1;
+-        if remaining < 0 {
+-            self.open_usage.store(0, Ordering::SeqCst);
++    fn expired(&self, now: Instant) -> bool {
++        self.unreusable_at.is_some_and(|deadline| now > deadline)
 +    }
 +
-     fn has_h2_capacity(&self, need: usize) -> bool {
-         match self {
-             Transport::H2(t) => t.slot.has_capacity_for(need),
++    fn retired(&self, now: Instant) -> bool {
++        self.expired(now)
++            || self.left_requests.load(Ordering::SeqCst) <= 0
++            || (self.max_reuse_times > 0
++                && self.reuse_count.load(Ordering::SeqCst) >= self.max_reuse_times)
++    }
++
++    fn close_if_idle(&self) -> bool {
++        // An idle entry must stop admitting leases before its transport is closed.
++        if self
++            .open_usage
++            .compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst)
++            .is_ok()
++        {
++            self.close();
++            return true;
+         }
+-        if remaining <= 0 {
+-            let expired = self.unreusable_at.is_some_and(|t| Instant::now() > t);
+-            if self.left_requests.load(Ordering::SeqCst) <= 0
+-                || (self.max_reuse_times > 0
+-                    && self.reuse_count.load(Ordering::SeqCst) >= self.max_reuse_times)
+-                || expired
+-            {
+-                self.close();
+-            }
++        false
++    }
++
++    fn acquire(&self) -> bool {
++        self.open_usage
++            .try_update(Ordering::SeqCst, Ordering::SeqCst, |usage| {
++                (usage >= 0).then_some(usage + 1)
++            })
++            .is_ok()
++    }
++
++    fn release(&self) {
++        let was = self.open_usage.fetch_sub(1, Ordering::SeqCst);
++        if was == 1 && (self.dedicated || self.retired(Instant::now())) {
++            self.close_if_idle();
+         }
+     }
+ }
+@@ -266,6 +302,12 @@ impl Drop for Lease {
+ 
+ pub(crate) type Maker = Arc<dyn Fn() -> Arc<Transport> + Send + Sync>;
+ 
++#[derive(Default)]
++struct Pool {
++    entries: Vec<Arc<Entry>>,
++    generation: u64,
++}
++
+ /// `xhttp.ReuseManager`: XMUX, which decides when a dial may share a connection.
+ pub(crate) struct ReuseManager {
+     max_concurrency: usize,
+@@ -274,7 +316,7 @@ pub(crate) struct ReuseManager {
+     h_max_request_times: Range,
+     h_max_reusable_secs: Range,
+     maker: Maker,
+-    entries: Mutex<Vec<Arc<Entry>>>,
++    pool: Mutex<Pool>,
+ }
+ 
+ impl ReuseManager {
+@@ -289,17 +331,20 @@ impl ReuseManager {
+             h_max_request_times: parse("h-max-request-times", &cfg.h_max_request_times)?,
+             h_max_reusable_secs: parse("h-max-reusable-secs", &cfg.h_max_reusable_secs)?,
+             maker,
+-            entries: Mutex::new(Vec::new()),
++            pool: Mutex::new(Pool::default()),
+         })
+     }
+ 
+     pub fn close(&self) {
+-        for entry in lock(&self.entries).drain(..) {
++        let mut pool = lock(&self.pool);
++        pool.generation = pool.generation.wrapping_add(1);
++        for entry in pool.entries.drain(..) {
+             entry.close();
+         }
+     }
+ 
+-    fn cleanup(entries: &mut Vec<Arc<Entry>>, now: Instant) {
++    fn cleanup(entries: &mut Vec<Arc<Entry>>, now: Instant) -> usize {
++        let mut reusable = 0;
+         entries.retain(|entry| {
+             if entry.closed.load(Ordering::SeqCst) {
+                 return false;
+@@ -308,61 +353,110 @@ impl ReuseManager {
+                 entry.close();
+                 return false;
+             }
+-            let idle = entry.open_usage.load(Ordering::SeqCst) == 0;
+-            if (entry.left_requests.load(Ordering::SeqCst) <= 0 && idle)
+-                || (idle && entry.unreusable_at.is_some_and(|t| now > t))
+-            {
+-                entry.close();
+-                return false;
++            if entry.dedicated || entry.retired(now) {
++                // The manager still owns draining entries for explicit shutdown.
++                return !entry.close_if_idle();
+             }
++            reusable += 1;
+             true
+         });
++        reusable
+     }
+ 
+-    fn pick(&self, entries: &[Arc<Entry>], need: usize) -> Option<Arc<Entry>> {
++    fn pick(&self, entries: &[Arc<Entry>], now: Instant, need: usize) -> Option<Arc<Entry>> {
+         let mut best: Option<&Arc<Entry>> = None;
+         for entry in entries {
+-            if entry.closed.load(Ordering::SeqCst)
++            let usage = entry.open_usage.load(Ordering::SeqCst);
++            if usage < 0
++                || entry.closed.load(Ordering::SeqCst)
++                || entry.dedicated
+                 || entry.transport.is_dead()
+-                || entry.left_requests.load(Ordering::SeqCst) <= 0
+-                || (entry.max_reuse_times > 0
+-                    && entry.reuse_count.load(Ordering::SeqCst) >= entry.max_reuse_times)
+-                || (self.max_concurrency > 0
+-                    && usize::try_from(entry.open_usage.load(Ordering::SeqCst))
+-                        .is_ok_and(|n| n >= self.max_concurrency))
++                || entry.retired(now)
++                || (self.max_concurrency > 0 && usage as usize >= self.max_concurrency)
+                 || !entry.transport.has_h2_capacity(need)
+             {
+                 continue;
+             }
+-            if best.is_none_or(|b| {
+-                entry.open_usage.load(Ordering::SeqCst) < b.open_usage.load(Ordering::SeqCst)
+-            }) {
++            if best.is_none_or(|b| usage < b.open_usage.load(Ordering::SeqCst)) {
+                 best = Some(entry);
+             }
+         }
+         best.cloned()
+     }
+ 
++    pub(super) fn generation(&self) -> u64 {
++        lock(&self.pool).generation
++    }
++
+     pub fn lease(&self, need: usize) -> Lease {
++        let mut pool = lock(&self.pool);
++        self.lease_locked(&mut pool.entries, Instant::now(), need, false, true)
++    }
++
++    pub(super) fn reserve_post<'a>(
++        &self,
++        generation: u64,
++        current: &'a mut Option<Arc<Lease>>,
++        dedicated: bool,
++    ) -> io::Result<&'a Transport> {
++        let mut pool = lock(&self.pool);
++        if pool.generation != generation {
++            return Err(io::Error::new(
++                io::ErrorKind::BrokenPipe,
++                "xhttp connection pool was reset",
++            ));
++        }
+         let now = Instant::now();
+-        let mut entries = lock(&self.entries);
+-        Self::cleanup(&mut entries, now);
+-        let should_create = entries.is_empty()
+-            || (self.max_connections > 0 && entries.len() < self.max_connections);
++        let reuse = current
++            .as_ref()
++            .and_then(|lease| lease.entry.as_ref())
++            .is_some_and(|entry| {
++                !entry.closed.load(Ordering::SeqCst)
++                    && !entry.transport.is_dead()
++                    && !entry.expired(now)
++                    && entry.left_requests.fetch_sub(1, Ordering::SeqCst) > 1
++            });
++        if !reuse {
++            *current = None;
++        }
++        // Xray checks the old client's budget before a POST. The POST that
++        // switches to a replacement does not decrement the replacement.
++        Ok(current.get_or_insert_with(|| {
++            Arc::new(self.lease_locked(&mut pool.entries, now, 1, dedicated, false))
++        }))
++    }
++
++    fn lease_locked(
++        &self,
++        entries: &mut Vec<Arc<Entry>>,
++        now: Instant,
++        need: usize,
++        dedicated: bool,
++        charge_request: bool,
++    ) -> Lease {
++        let reusable = Self::cleanup(entries, now);
++        let should_create = dedicated
++            || reusable == 0
++            || (self.max_connections > 0 && reusable < self.max_connections);
+         let picked = if should_create {
+             None
+         } else {
+-            self.pick(&entries, need)
++            self.pick(entries, now, need)
++                .filter(|entry| entry.acquire())
+         };
+-        let reused = picked.is_some();
+-        let entry = picked.unwrap_or_else(|| {
++        let entry = if let Some(entry) = picked {
++            entry.reuse_count.fetch_add(1, Ordering::SeqCst);
++            entry
++        } else {
++            let requests = self.h_max_request_times.rand();
++            let seconds = self.h_max_reusable_secs.rand();
+             let entry = Arc::new(Entry {
+                 transport: (self.maker)(),
+-                open_usage: AtomicI32::new(0),
+-                left_requests: AtomicI32::new(if self.h_max_request_times.max > 0 {
+-                    i32::try_from(self.h_max_request_times.rand()).unwrap_or(i32::MAX)
++                open_usage: AtomicI32::new(1),
++                left_requests: AtomicI32::new(if requests > 0 {
++                    i32::try_from(requests).unwrap_or(i32::MAX)
+                 } else {
+-                    (1 << 30) - 1
++                    i32::MAX
+                 }),
+                 reuse_count: AtomicI32::new(0),
+                 max_reuse_times: if self.c_max_reuse_times.max > 0 {
+@@ -370,18 +464,14 @@ impl ReuseManager {
+                 } else {
+                     0
+                 },
+-                unreusable_at: (self.h_max_reusable_secs.max > 0)
+-                    .then(|| now + Duration::from_secs(self.h_max_reusable_secs.rand() as u64)),
++                unreusable_at: (seconds > 0).then(|| now + Duration::from_secs(seconds as u64)),
++                dedicated,
+                 closed: AtomicBool::new(false),
+             });
+             entries.push(entry.clone());
+             entry
+-        });
+-        if reused {
+-            entry.reuse_count.fetch_add(1, Ordering::SeqCst);
+-        }
+-        entry.open_usage.fetch_add(1, Ordering::SeqCst);
+-        if entry.left_requests.load(Ordering::SeqCst) > 0 {
++        };
++        if charge_request {
+             entry.left_requests.fetch_sub(1, Ordering::SeqCst);
+         }
+         let reserved = entry.transport.reserve_h2_streams(need);
+@@ -442,6 +532,66 @@ mod tests {
+         drop(leases);
+     }
+ 
++    #[test]
++    fn an_expired_active_entry_drains_outside_the_reusable_count() {
++        let (manager, made) = manager(XhttpReuse {
++            max_connections: "2".into(),
++            h_max_reusable_secs: "30".into(),
++            ..XhttpReuse::default()
++        });
++        let expired = manager.lease_locked(
++            &mut lock(&manager.pool).entries,
++            Instant::now() - Duration::from_secs(31),
++            1,
++            false,
++            true,
++        );
++        let old = expired.entry.as_ref().unwrap().clone();
++        let first = manager.lease(1);
++        let second = manager.lease(1);
++        assert_eq!(made.load(Ordering::SeqCst), 3);
++        assert!(!Arc::ptr_eq(&old, first.entry.as_ref().unwrap()));
++        assert!(!Arc::ptr_eq(
++            first.entry.as_ref().unwrap(),
++            second.entry.as_ref().unwrap()
++        ));
++        assert!(!old.closed.load(Ordering::SeqCst));
++        drop(expired);
++        assert!(old.closed.load(Ordering::SeqCst));
++    }
++
++    #[test]
++    fn reset_closes_draining_entries_and_rejects_posts_from_old_sessions() {
++        let (manager, _) = manager(XhttpReuse {
++            h_max_reusable_secs: "1".into(),
++            ..XhttpReuse::default()
++        });
++        let expired = manager.lease_locked(
++            &mut lock(&manager.pool).entries,
++            Instant::now() - Duration::from_secs(2),
++            1,
++            false,
++            true,
++        );
++        let old = expired.entry.as_ref().unwrap().clone();
++        let mut upload = Some(Arc::new(manager.lease(1)));
++        assert!(!old.closed.load(Ordering::SeqCst));
++        let generation = manager.generation();
++        manager.close();
++        assert!(old.closed.load(Ordering::SeqCst));
++        assert!(
++            manager
++                .reserve_post(generation, &mut upload, false)
++                .is_err()
++        );
++        assert!(manager.reserve_post(generation, &mut None, true).is_err());
++        assert!(
++            manager
++                .reserve_post(manager.generation(), &mut None, true)
++                .is_ok()
++        );
++    }
++
+     #[tokio::test]
+     async fn h_max_request_times_retires_a_transport() {
+         let (m, made) = manager(XhttpReuse {
 diff --git a/crates/tun/src/stack/driver/dispatch.rs b/crates/tun/src/stack/driver/dispatch.rs
 index cb786d6..b15e959 100644
 --- a/crates/tun/src/stack/driver/dispatch.rs

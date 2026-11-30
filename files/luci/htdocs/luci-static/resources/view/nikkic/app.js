@@ -231,6 +231,7 @@ const appSpec = {
 
         // Profile horizontal strip
         const profileCardNodes = [];
+        const profileCounters = new Map();
         const profileStrip = E('div', { class: 'nk-profile-strip' });
         if (isFresh) {
             const addBtn = E('button', {
@@ -247,8 +248,9 @@ const appSpec = {
                 const remainGb = hasTraffic ? Math.max(0, totalGb - (usedGb || 0)) : 0;
                 const pct = hasTraffic ? Math.max(0, Math.min(100, (remainGb / totalGb) * 100)) : 0;
                 const barCls = pct < 10 ? ' is-empty' : pct < 25 ? ' is-low' : '';
-                const nodesCount = p.stat.nodes || 0;
-                const rulesetsCount = p.stat.rulesets || 0;
+                const nodesCount = E('strong', {}, String(p.stat.nodes || 0));
+                const rulesetsCount = E('strong', {}, String(p.stat.rulesets || 0));
+                profileCounters.set(p.id, { nodesCount, rulesetsCount });
 
                 const card = E('button', {
                     type: 'button',
@@ -279,9 +281,9 @@ const appSpec = {
                             E('span', {}, _('Unlimited Traffic'))
                         ]) : E('div', { class: 'nk-field-desc' }, p.type === 'file' ? (_('Local Profile') + (p.size ? ' · ' + ui.formatSize(p.size) : '')) : _('Subscription'))),
                         E('div', { class: 'nk-profile-stats' }, [
-                            E('span', {}, [E('strong', {}, String(nodesCount)), ' ' + _('Nodes')]),
+                            E('span', {}, [nodesCount, ' ' + _('Nodes')]),
                             E('span', {}, '·'),
-                            E('span', {}, [E('strong', {}, String(rulesetsCount)), ' ' + _('Rule Sets')])
+                            E('span', {}, [rulesetsCount, ' ' + _('Rule Sets')])
                         ])
                     ])
                 ]);
@@ -535,6 +537,19 @@ const appSpec = {
             click: function () { return nikkic.openDashboard(); }
         }, [E('span', {}, _('Open Dashboard')), ui.svgEl('external')]);
 
+        async function refreshServiceStatus() {
+            const overview = await nikkic.overview('s');
+            shell.endBusy(overview.status);
+            shell.applyWarnings(overview.warnings);
+            syncRunningUI(overview.status);
+            for (const [id, counters] of profileCounters) {
+                const stat = overview.stats?.files?.[id];
+                if (!stat) continue;
+                counters.nodesCount.textContent = String(stat.nodes || 0);
+                counters.rulesetsCount.textContent = String(stat.rulesets || 0);
+            }
+        }
+
         const bottomBand = E('div', { class: 'nk-bottom-band' }, [
             E('div', { class: 'nk-bottom-left' }, [
                 E('button', {
@@ -551,10 +566,7 @@ const appSpec = {
                     click: async function () {
                         shell.setBusy(_('Reloading...'), 'var(--sp-cobalt)');
                         try { await nikkic.reload(); } catch (_) {}
-                        const ov = await nikkic.overview('');
-                        shell.endBusy(ov.status);
-                        shell.applyWarnings(ov.warnings);
-                        syncRunningUI(ov.status);
+                        await refreshServiceStatus();
                     }
                 }, [ui.svgEl('refresh'), E('span', {}, _('Reload Service'))]),
                 E('button', {
@@ -563,10 +575,7 @@ const appSpec = {
                     click: async function () {
                         shell.setBusy(_('Restarting...'), 'var(--sp-warning)');
                         try { await nikkic.restart(); } catch (_) {}
-                        const ov = await nikkic.overview('');
-                        shell.endBusy(ov.status);
-                        shell.applyWarnings(ov.warnings);
-                        syncRunningUI(ov.status);
+                        await refreshServiceStatus();
                     }
                 }, [ui.svgEl('power'), E('span', {}, _('Restart Service'))]),
                 E('button', {
