@@ -1,5 +1,5 @@
 diff --git a/.agents/architecture.md b/.agents/architecture.md
-index 99af46b..d45d5c1 100644
+index 9163f8a..79d4d70 100644
 --- a/.agents/architecture.md
 +++ b/.agents/architecture.md
 @@ -141,8 +141,10 @@ trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling"
@@ -16,10 +16,10 @@ index 99af46b..d45d5c1 100644
  shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
  nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index 0800f1c..a0f8041 100644
+index e857d43..8e09e44 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -597,7 +597,7 @@ Concord already takes these from the references; keep them unless the reference
+@@ -605,7 +605,7 @@ Concord already takes these from the references; keep them unless the reference
  | TCP-carried UDP loopback check | language-neutral | mihomo `v1.19.33` stamps a UDP flow carried over a TCP server connection—VMess, VLESS, Trojan, AnyTLS, and Shadowsocks over UoT, sing-mux or mux.cool—with the client's TCP peer address (`listener/trojan/server.go:332`, `:346`, `:352`; `listener/sing/sing.go:106-121`, `:198`, `:206`) and passes it to `CheckPacketConn` (`adapter/outbound/direct.go:39`), which compares that TCP port against the UDP port table of open DIRECT sockets when the source IP is local to the machine (`component/loopback/detector.go:90-111`). TCP and UDP port numbers are independent, so any client on this machine (loopback, unspecified, or a local interface address) whose TCP ephemeral port happens to equal an active DIRECT UDP socket port is rejected as a loopback. Concord marks stream-carried UDP flows at the producer via `InboundInfo::tcp_carried` (`crates/proxy/src/server/packets.rs` (`serve`), `crates/proxy/src/server/vmess.rs`) and checks them against the TCP loopback table (`crates/tunnel/src/udp/session.rs` (`check_loopback`)) while keeping UDP-source port checks for UDP-carried inbounds (including native Shadowsocks UDP, TUIC and Hysteria2). `ss_uot_and_mux_mark_udp_flows_as_tcp_carried`, `tcp_carried_udp_ignores_direct_udp_port_collision` and `tcp_carried_udp_still_rejects_true_tcp_loopback` hold it. | None (behaviour, no performance effect) |
  | .mrs IP-CIDR range normalization | language-neutral | mihomo `v1.19.33` stores each range decoded from a binary `.mrs` IP-CIDR set as read (`component/cidr/ipcidr_set_bin.go:60-76`), without sorting or coalescing. Concord feeds decoded ranges through `IpCidrSet::from_ranges` (`crates/rules/src/cidr_set.rs` (`read_bin`), `crates/common/src/cidr.rs`), which sorts and merges overlapping or adjacent ranges; well-formed `.mrs` files produce the same set, while unsorted or overlapping inputs normalize their range count and re-exported prefixes. `read_bin_sorts_and_merges_unsorted_or_overlapping_ranges` holds it. | None (behaviour, no performance effect) |
  | Hysteria2 and Hysteria v1 port-hopping local socket | language-neutral | mihomo `v1.19.33` Hysteria2 keeps one local UDP socket and only updates the server port via `SetRemoteAddr` (`metacubex/sing-quic` `hysteria2/client.go:178-203`, `metacubex/quic-go` `send_conn.go:124-133`), whereas the official apernet/hysteria `7040c167` client (`extras/transport/udphop/conn.go:148-225`), sing-box's `sing-quic` (`hysteria/hop.go:39-188`, `hysteria2/client.go:304`) and mihomo's own Hysteria v1 (`transport/hysteria/conns/udp/hop.go:131-181`) open a fresh local UDP socket on each hop, keep the previous socket readable until the next hop, skip a hop if binding fails and keep the hop timer running while the connection is alive (so if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet). Concord follows that socket rotation for direct Hysteria2 and Hysteria v1 connections and alternates reads between the current and previous sockets (`crates/quic/src/socket.rs::WrappedSocket`). Nikki Concord requires a send attempt between hop ticks so repeated idle intervals keep the port reached by the server, and picks a different destination port when the list provides an alternative. Over `dialer-proxy`, mihomo Hysteria v1 opens a new UDP association per hop (`adapter/outbound/hysteria.go:73-79`, `:261`), whereas Concord keeps `SessionSocket` and hops only the destination port (`crates/proxy/src/quic.rs` (`QuicLink::open`)). Client Quinn RTT and congestion state stay intact and answer server `PATH_CHALLENGE` frames automatically (`vendor/quinn-proto/src/connection/mod.rs:2846-2856`). On the server side, `quic-go` Hysteria2 servers disable path validation (`DisablePathManager`, `hysteria2/service.go:85`, `connection.go:1276-1280`) and switch peer addresses directly (and `MigratedPath` keeps injected controllers and their state while resetting `RTTStats` to `DefaultInitialRTT = 100 ms` in `metacubex/quic-go` `internal/ackhandler/sent_packet_handler.go:1177-1201`, `internal/utils/rtt_stats.go:141-148`, and `sagernet/quic-go` `internal/ackhandler/sent_packet_handler.go:1288-1301`); Quinn servers (`vendor/quinn-proto/src/connection/mod.rs:3068-3129`) handle IPv4 same-IP port changes via `PathData::from_previous` (`vendor/quinn-proto/src/connection/paths.rs:155-182`, cloning an independent `SwitchState` in `crates/quic/src/congestion.rs:375-395`), keeping the congestion controller and RTT while starting unvalidated (`:171`) under the 3x anti-amplification limit (`:205`) until `PATH_RESPONSE`, and take `PathData::migrated` on IPv6 or an IPv4 IP change (`mod.rs:3101-3109`, `paths.rs:83-105`), which calls `SwitchFactory::build_migrated` (`crates/quic/src/congestion.rs:517-525`) to clone the active Brutal/BBR controller state from the latest live path, reset Brutal's cached RTT to `INITIAL_RTT` (100 ms) and update MTU to the new path's initial MTU so the controller chosen at auth (`crates/proxy/src/server/hysteria2/mod.rs:334-343`) and its loss/bandwidth state survive migration without restarting, while `PathData::reset` (`paths.rs:187-200`) still calls `SwitchFactory::build` (`crates/quic/src/congestion.rs:510-515`) to restart fresh from the negotiated policy. `datagrams_follow_the_hop_schedule_but_replies_keep_the_base_port`, `idle_hop_intervals_keep_the_last_advertised_source_port`, `hop_skips_when_socket_opener_fails`, `poll_recv_does_not_starve_current_while_prev_is_busy`, `prev_socket_ignores_connection_reset_and_keeps_receiving`, `hop_poller_switches_to_new_socket_and_releases_old_one`, `client_port_hopping_rotates_source_port_across_two_hops`, `migration_preserves_brutal_loss_state_and_bbr_state_without_sharing_prev_path`, `path_reset_build_starts_fresh_without_inheriting_prior_state`, `ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr` and `ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr` hold it. | Unmeasured on Linux, macOS, Windows and Android (behavioural alignment with official Hysteria2, sing-box and direct mihomo Hysteria v1; non-hopping path stays on `SocketTransport::Fixed` with no lock). Known server-side downstream impact against Quinn servers: IPv4 same-IP hops and IPv6/IP-change migrations start unvalidated under the 3x anti-amplification cap for ~1 RTT until `PATH_RESPONSE`, while retaining the auth-negotiated Brutal/BBR controller and its state. |
@@ -28,7 +28,7 @@ index 0800f1c..a0f8041 100644
  | Group delay concurrency and per-probe timeout | language-neutral | mihomo `v1.19.33` `GET /group/:name/delay` probes every member concurrently under one request-wide timeout (`hub/route/groups.go:83-86`, `adapter/outboundgroup/groupbase.go:237-263`). sing-box `v1.15.0-alpha.13` caps concurrency at 10 via `batch.WithConcurrencyNum[any](10)` (`experimental/clashapi/api_meta_group.go:78-89`, `protocol/group/urltest.go:415-416`), also under one request-wide timeout so 10 leading dead members starve every queued live member until the deadline. Concord adopts sing-box's per-request cap of 10 (`crates/controller/src/routes.rs` (`GROUP_DELAY_CONCURRENCY`), matching mihomo's health-check `SetLimit(10)` at `adapter/provider/healthcheck.go:131-132` and `group::urltest::ROUND_CONCURRENCY`) while keeping `timeout` per probe (`crates/engine/src/engine/proxies.rs` (`test_delay_expecting`), preferring the longest matching health-check timeout in `crates/group/src/urltest.rs` (`configured_timeout`)): live members queued behind 10 timing-out members are still tested and report delays, at the cost that total request duration can exceed `timeout` (roughly timeouts / 10 × timeout). `group_delay_caps_concurrent_probes` and `group_delay_timeout_applies_per_probe_after_queueing` hold it. | macOS loopback (TLS HTTP proxies, `unified-delay: true`, 25 ms RTT, 2 s timeout): single 500-node group (100 timeouts) peak phys_footprint delta +2.23 MiB at cap 10 vs +38.02 MiB unbounded (24.5 s vs 2.0 s); single 100-node group (20 timeouts) +1.66 vs +7.63 MiB (5.5 s vs 2.0 s); 6 concurrent 50-node groups (10 timeouts/group) +6.05 MiB with 240/240 healthy probes succeeding vs +25.19 MiB and 204/240 unbounded (3.0 s vs 2.0 s). |
  | `simple-obfs` server streaming, `Date`, and long TLS SNI | language-neutral | mihomo `v1.19.33` reads the obfuscated HTTP request with `http.ReadRequest` and `io.ReadAll(req.Body)` (`transport/simple-obfs/http_server.go:42-65`), buffering the full `Content-Length` or decoding `Transfer-Encoding: chunked` before handing off the raw stream, and formats the 101 response `Date` with `time.Now().Format(time.RFC1123)` (`:83`, emitting the host's local timezone abbreviation). Concord matches `http.ReadRequest` request-line and header syntax in `crates/transport/src/go_request.rs` (including multi-colon host parsing under mihomo `go.mod`'s `go 1.20` where Go 1.26+ `urlstrictcolons` defaults to `0`), streams everything past the validated HTTP head directly without allocating for `Content-Length`—preventing unbounded memory growth on a forged large `Content-Length`—and rejects `Transfer-Encoding: chunked` (`crates/transport/src/simple_obfs_server.rs` (`validate_http_head`)), which real `simple-obfs` clients never send (`transport/simple-obfs/http.go:81-82`). Its 101 response `Date` always uses UTC `GMT` (RFC 9110 §5.6.7) so the server does not leak its local timezone (`rfc1123_utc`). For TLS mode, mihomo skips the SNI extension through a fixed 256-byte buffer (`transport/simple-obfs/tls_server.go:54-64`), so an SNI longer than 256 bytes leaves trailing bytes unskipped and misaligns the stream; Concord stream-skips the full 16-bit SNI length (`TlsRead::server()`). `http_server_matches_mihomo_header_validation_and_bounds_head_size`, `http_server_streams_without_buffering_huge_content_length`, `http_server_keeps_one_nginx_version_and_formats_fixed_dates` and `tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length` hold it. | None (behaviour, no performance effect) |
  | Hysteria2 stale session `open_bi` retry | language-neutral | Both Hysteria2 references return any `OpenStream()` error without clearing the cached session or retrying: `mihomo` `v1.19.33` (`adapter/outbound/hysteria2.go:92-98`) delegates to `sing-quic 20260904234848` (`hysteria2/client.go:581-594`), and `sing-box` `v1.15.0-alpha.13` delegates to `sagernet/sing-quic` (`hysteria2/client.go:627-643`). Concord intentionally retries once via the helper `crates/proxy/src/quic.rs` (`open_bi`) shared with Hysteria v1: quinn's `open_bi` waits for stream credit and errors only once the connection has terminated (`vendor/quinn/src/connection.rs:724-748`), so a request parked on or handed a closing cached session fails before any request bytes are written; forgetting only that session by pointer identity and retrying once within the remaining dial deadline recovers transparently with no duplicate application request and no wire change, matching `mihomo` Hysteria v1's permanent-error reconnect (`transport/hysteria/core/client.go:155-185`). If the retry fails or the dial deadline is already spent after the first `open_bi` error, that underlying `open_bi` error is returned; if the caller's deadline expires while waiting for stream credit on a live session, `TimedOut` is returned without forgetting it. Other QUIC outbounds without a retry in their reference do not share this helper (for example, ShadowQUIC follows `mihomo` `transport/shadowquic/client.go:97-138` and does not retry). `connect_retries_once_when_cached_session_closes_before_open_bi`, `connect_retry_does_not_evict_concurrently_replaced_session`, `connect_preserves_error_when_retry_open_bi_also_fails` and `connect_respects_dial_deadline_on_open_bi_retry_and_wait` hold it. | None (behaviour, no performance effect) |
-@@ -628,6 +628,8 @@ each row's value to the code.
+@@ -651,6 +651,8 @@ each row's value to the code.
  
  | Item | Value | Basis | Citation or derivation |
  |---|---|---|---|
@@ -38,7 +38,7 @@ index 0800f1c..a0f8041 100644
  | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
  | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
 diff --git a/Cargo.lock b/Cargo.lock
-index fedb298..543c011 100644
+index 8dd65af..f9e569d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -553,7 +553,7 @@ dependencies = [
@@ -79,7 +79,7 @@ index fedb298..543c011 100644
  ]
  
  [[package]]
-@@ -1615,6 +1623,15 @@ version = "0.4.2"
+@@ -1629,6 +1637,15 @@ version = "0.4.2"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
  
@@ -95,7 +95,7 @@ index fedb298..543c011 100644
  [[package]]
  name = "convert_case"
  version = "0.12.0"
-@@ -2185,6 +2202,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+@@ -2199,6 +2216,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -103,7 +103,7 @@ index fedb298..543c011 100644
  ]
  
  [[package]]
-@@ -2508,7 +2526,7 @@ dependencies = [
+@@ -2522,7 +2540,7 @@ dependencies = [
   "blake2 0.10.6",
   "bytes",
   "chacha20poly1305 0.10.1",
@@ -112,7 +112,7 @@ index fedb298..543c011 100644
   "duplicate",
   "either",
   "eyre",
-@@ -5251,8 +5269,6 @@ dependencies = [
+@@ -5267,8 +5285,6 @@ dependencies = [
  [[package]]
  name = "ssh-key"
  version = "0.7.0-rc.11"
@@ -121,7 +121,7 @@ index fedb298..543c011 100644
  dependencies = [
   "argon2",
   "bcrypt-pbkdf",
-@@ -5738,6 +5754,12 @@ dependencies = [
+@@ -5754,6 +5770,12 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -134,7 +134,7 @@ index fedb298..543c011 100644
  [[package]]
  name = "typenum"
  version = "1.20.1"
-@@ -6499,6 +6521,31 @@ dependencies = [
+@@ -6515,6 +6537,31 @@ dependencies = [
   "syn 3.0.9",
  ]
  
@@ -180,7 +180,7 @@ index a46cba7..97ce4bd 100644
  [lints]
  workspace = true
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
-index 68a6668..5b73b61 100644
+index e766892..dff3337 100644
 --- a/bins/desktop/src/main.rs
 +++ b/bins/desktop/src/main.rs
 @@ -47,10 +47,26 @@ fn main() -> ExitCode {
@@ -379,7 +379,7 @@ index 0e350e5..d05faa0 100644
                      Err(message) => eprintln!("[ERROR] reload: {message}"),
                  }
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index 0b4ab02..0bc1c22 100644
+index b0218b8..f08d500 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
 @@ -1,3 +1,4 @@
@@ -424,7 +424,7 @@ index 0b4ab02..0bc1c22 100644
      ) -> Result<ConfigApplyResult, ApiError> {
          self.require_initialized()?;
          if self.host_owned() {
-@@ -98,18 +117,25 @@ impl Control {
+@@ -103,18 +122,25 @@ impl Control {
          .await
          .map_err(|err| ApiError::internal(err.to_string()))??;
          let _answering = self.engine.hold_first_loads();
@@ -508,10 +508,10 @@ index 5b41ec5..57bfdf0 100644
  #[cfg(unix)]
  pub use fds::AdoptedFds;
 diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
-index f30282d..d903bbc 100644
+index 026bee8..247919a 100644
 --- a/crates/config/src/raw.rs
 +++ b/crates/config/src/raw.rs
-@@ -280,7 +280,6 @@ impl RawConfig {
+@@ -294,7 +294,6 @@ impl RawConfig {
                      // Kept, it would return in the overlay as a plain map that no longer reads as a template.
                      None if doc.anchored.contains(other) => {}
                      None => {
@@ -519,7 +519,7 @@ index f30282d..d903bbc 100644
                          raw.extra.insert(key, value);
                      }
                  },
-@@ -647,7 +646,7 @@ mod tests {
+@@ -667,7 +666,7 @@ mod tests {
      }
  
      #[test]
@@ -528,7 +528,7 @@ index f30282d..d903bbc 100644
          let raw = parse_raw(
              b"iptables:\n  enable: true\nfoo: bar\ntun:\n  enable: true\n  icmp-timeout: 4\n",
          )
-@@ -663,7 +662,7 @@ mod tests {
+@@ -683,7 +682,7 @@ mod tests {
              .map(|w| w.path.as_str())
              .collect();
          assert!(paths.contains(&"iptables"));
@@ -537,7 +537,7 @@ index f30282d..d903bbc 100644
          assert!(paths.contains(&"tun.icmp-timeout"));
      }
  
-@@ -683,7 +682,8 @@ mod tests {
+@@ -703,7 +702,8 @@ mod tests {
              .iter()
              .map(|w| w.path.as_str())
              .collect();
@@ -571,10 +571,10 @@ index 2f02a87..b4e98de 100644
      }
  }
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index 917f744..21d9a76 100644
+index d78deba..d076a4a 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
-@@ -370,9 +370,16 @@ fn every_unsupported_key_is_warned() {
+@@ -418,9 +418,16 @@ fn every_unsupported_key_is_warned() {
              }
          }
          let path = path(section, "no-such-key");
@@ -2080,10 +2080,10 @@ index f0d19af..64a99c4 100644
  
      let connections = rig.call("GET", "/connections", None).await.json();
 diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
-index b1af835..ac5bc6a 100644
+index dd43a3b..0a1db4b 100644
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
-@@ -248,7 +248,9 @@ fn enhancer(
+@@ -245,7 +245,9 @@ fn enhancer(
      stored: bool,
      rules: &dyn RuleEnv,
  ) -> Result<Enhancer, DnsError> {
@@ -2095,10 +2095,10 @@ index b1af835..ac5bc6a 100644
      if let Some(error) = &config.fake_ip_range6_error {
          enhancer.pool6_error = Some(DnsError::config(error.to_string()));
 diff --git a/crates/dns/src/engine.rs b/crates/dns/src/engine.rs
-index 3a78007..751c630 100644
+index 8789084..458ae7e 100644
 --- a/crates/dns/src/engine.rs
 +++ b/crates/dns/src/engine.rs
-@@ -124,20 +124,20 @@ impl Resolver {
+@@ -159,20 +159,20 @@ impl Resolver {
          let v4 = self
              .enhancer
              .pool4
@@ -2123,7 +2123,7 @@ index 3a78007..751c630 100644
          }
      }
  
-@@ -151,8 +151,14 @@ impl Resolver {
+@@ -186,8 +186,14 @@ impl Resolver {
          self.enhancer.pools().any(FakeIpPool::has_pending)
      }
  
@@ -2141,7 +2141,7 @@ index 3a78007..751c630 100644
  
      /// An answer to a raw DNS message, going through hosts, fake-ip and the
 diff --git a/crates/dns/src/enhance.rs b/crates/dns/src/enhance.rs
-index a9487ad..bfc999d 100644
+index a365c98..f44c398 100644
 --- a/crates/dns/src/enhance.rs
 +++ b/crates/dns/src/enhance.rs
 @@ -31,12 +31,12 @@ type Mapping = LruCache<IpAddr, (String, Option<u64>)>;
@@ -2373,19 +2373,19 @@ index 5ec0ca9..1f5853e 100644
      fn adopt_keeps_the_mappings_and_the_cursor() {
          let old = pool("198.18.0.1/16");
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index 98f310d..aac871b 100644
+index 1570be5..41e008f 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -687,7 +687,7 @@ async fn build_dns(
-     let upstream: Arc<dyn UpstreamDialer> = shared.upstream.clone();
-     let weak: Weak<dyn UpstreamDialer> = Arc::downgrade(&upstream);
+@@ -660,7 +660,7 @@ async fn build_dns(
+         None => weak.clone(),
+     };
      let mut fetched = HashSet::new();
 -    let dns = loop {
 +    let mut dns = loop {
          let deps = ResolverDeps {
              sockets: shared.sockets.clone(),
              trust: trust.clone(),
-@@ -711,13 +711,16 @@ async fn build_dns(
+@@ -686,13 +686,16 @@ async fn build_dns(
              },
          }
      };
@@ -2404,10 +2404,10 @@ index 98f310d..aac871b 100644
 +            .expect("new resolver has no other owners")
 +            .share_mappings(previous);
 +    }
-     Ok(dns)
+     Ok((dns, upstreams))
  }
  
-@@ -730,7 +733,7 @@ fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
+@@ -705,7 +708,7 @@ fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
              (&old.def.source, old.def.behavior, old.def.format)
                  == (&def.source, def.behavior, def.format)
          }) {
@@ -2417,10 +2417,10 @@ index 98f310d..aac871b 100644
      }
  }
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 0037a27..9a0c912 100644
+index d61a2af..7b21fe8 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
-@@ -13,7 +13,6 @@ use concord_common::{
+@@ -14,7 +14,6 @@ use concord_common::{
  };
  use concord_config::Profile;
  use concord_config::general::ControllerCors;
@@ -2428,7 +2428,7 @@ index 0037a27..9a0c912 100644
  use concord_dns::{QueryError, QueryView};
  use concord_group::{Outbounds, SelectionStore};
  use concord_inbound::Listeners;
-@@ -21,7 +20,7 @@ use concord_net::{LoopbackGuard, Sockets};
+@@ -22,7 +21,7 @@ use concord_net::{LoopbackGuard, Sockets};
  use concord_platform::{HomeDir, Platform, mmap};
  use concord_rules::geo::GeoStore;
  use concord_tls::TrustStore;
@@ -2437,7 +2437,7 @@ index 0037a27..9a0c912 100644
  use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
  use tokio::sync::Mutex as AsyncMutex;
  use tokio_util::sync::{CancellationToken, DropGuard};
-@@ -122,7 +121,8 @@ pub struct Engine {
+@@ -127,7 +126,8 @@ pub struct Engine {
      state: Arc<AsyncMutex<Option<Applied>>>,
      /// Taken after `state`, never the other way round.
      tun: AsyncMutex<Option<TunRunner>>,
@@ -2447,7 +2447,7 @@ index 0037a27..9a0c912 100644
      dns_server: AsyncMutex<Option<DnsServer>>,
      faults: Faults,
      warnings: ArcSwap<Vec<WarningView>>,
-@@ -141,9 +141,8 @@ pub struct Engine {
+@@ -146,9 +146,8 @@ pub struct Engine {
      /// Whether the profile's `external-controller` and `secret` count, as they do
      /// when the core runs on its own; a host sets them through `config.patch`.
      profile_controller: AtomicBool,
@@ -2459,7 +2459,7 @@ index 0037a27..9a0c912 100644
      /// The launcher supplies selections from its own file instead of the native cache.
      external_selections: AtomicBool,
      selected_file: selected_file::SelectedFile,
-@@ -156,6 +155,18 @@ pub struct Engine {
+@@ -161,6 +160,18 @@ pub struct Engine {
      answered: StdMutex<CancellationToken>,
  }
  
@@ -2478,7 +2478,7 @@ index 0037a27..9a0c912 100644
  const NOT_INITIALIZED: &str = "not initialized";
  
  /// Past this, shutdown reports the tasks still running and returns rather than hang on one.
-@@ -241,6 +252,7 @@ impl Engine {
+@@ -256,6 +267,7 @@ impl Engine {
              state: Arc::new(AsyncMutex::new(None)),
              tun: AsyncMutex::new(None),
              tun_config: StdMutex::new(None),
@@ -2486,7 +2486,7 @@ index 0037a27..9a0c912 100644
              dns_server: AsyncMutex::new(None),
              faults: Faults::default(),
              warnings: ArcSwap::from_pointee(Vec::new()),
-@@ -252,7 +264,7 @@ impl Engine {
+@@ -267,7 +279,7 @@ impl Engine {
              tasks,
              intent: Arc::new(AsyncMutex::new(0)),
              profile_controller: AtomicBool::new(false),
@@ -2495,7 +2495,7 @@ index 0037a27..9a0c912 100644
              external_selections: AtomicBool::new(false),
              selected_file: Default::default(),
              host_credential: StdMutex::new(None),
-@@ -565,12 +577,7 @@ impl Engine {
+@@ -583,12 +595,7 @@ impl Engine {
          }
          self.stop_dns_server().await;
          self.shared.geo.close();
@@ -2510,7 +2510,7 @@ index 0037a27..9a0c912 100644
          if let Some(applied) = state.take() {
              applied.stop.cancel();
 diff --git a/crates/engine/src/engine/proxies.rs b/crates/engine/src/engine/proxies.rs
-index 8f61525..415face 100644
+index 98491eb..2414e81 100644
 --- a/crates/engine/src/engine/proxies.rs
 +++ b/crates/engine/src/engine/proxies.rs
 @@ -43,11 +43,21 @@ impl Engine {
@@ -2537,7 +2537,7 @@ index 8f61525..415face 100644
          if after != before {
              let group = group.to_string();
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
-index e068d21..44f297b 100644
+index c315c33..99fee48 100644
 --- a/crates/engine/src/engine/setup.rs
 +++ b/crates/engine/src/engine/setup.rs
 @@ -7,10 +7,11 @@ use concord_common::{Change, CoreOptions, Origin};
@@ -2545,9 +2545,9 @@ index e068d21..44f297b 100644
  use concord_group::SelectionStore;
  use concord_inbound::ReservedListeners;
 -use concord_platform::HomeDir;
--use concord_tunnel::{LiveOptions, TunnelStatus};
+-use concord_tunnel::TunnelStatus;
 +use concord_platform::{HomeDir, StringMapFile};
-+use concord_tunnel::{LiveOptions, Runtime, TunnelStatus};
++use concord_tunnel::{Runtime, TunnelStatus};
  
  use super::reconcile::DnsReservation;
 +use super::tun::{PreparedTun, TunSettings};
@@ -2726,7 +2726,7 @@ index e068d21..44f297b 100644
          }: SetupCommit,
          committed: impl FnOnce(concord_common::LogLevel),
      ) -> Result<(), Failure> {
-@@ -253,25 +324,18 @@ impl Engine {
+@@ -253,46 +324,33 @@ impl Engine {
          } = built;
          applied.fell_back = rejected.is_some();
          let standalone = self.profile_controller.load(Ordering::Relaxed);
@@ -2760,9 +2760,8 @@ index e068d21..44f297b 100644
          if let Some(old) = state.take() {
              old.stop.cancel();
          }
-@@ -283,21 +347,15 @@ impl Engine {
-             ..LiveOptions::default()
-         });
+         globals.put_in_force(&self.shared);
+         self.warnings.store(Arc::new(warnings));
          let resolver = runtime.dns.clone();
 -        {
 -            let mut seq = self.intent.lock().await;
@@ -2790,7 +2789,7 @@ index e068d21..44f297b 100644
          self.mitm
              .apply(&mitm, modules, trust, self.shared.proxy_tasks.tasks());
          if applied.store_fake_ip {
-@@ -349,6 +407,45 @@ impl Engine {
+@@ -344,6 +402,45 @@ impl Engine {
          }
      }
  
@@ -2837,7 +2836,7 @@ index e068d21..44f297b 100644
          &self,
          home: &Arc<HomeDir>,
 diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
-index 4f26eec..da5f84e 100644
+index f6566bc..132c04e 100644
 --- a/crates/engine/src/engine/tests.rs
 +++ b/crates/engine/src/engine/tests.rs
 @@ -2,7 +2,7 @@ use std::collections::BTreeMap;
@@ -2849,7 +2848,7 @@ index 4f26eec..da5f84e 100644
  use concord_platform::NativePlatform;
  use tokio::io::{AsyncReadExt, AsyncWriteExt};
  use tokio::net::{TcpListener, TcpStream, UdpSocket};
-@@ -585,7 +585,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
+@@ -597,7 +597,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
          stop.store(true, Ordering::Relaxed);
          toggler.join().unwrap();
  
@@ -2858,7 +2857,7 @@ index 4f26eec..da5f84e 100644
          assert_eq!(flag, expected_end);
          assert_eq!(
              engine.runtime().unwrap().program.stats_enabled(),
-@@ -593,6 +593,21 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
+@@ -605,6 +605,21 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
          );
      }
  
@@ -2880,7 +2879,7 @@ index 4f26eec..da5f84e 100644
      shuts_down_promptly(&engine).await;
  }
  
-@@ -626,6 +641,51 @@ async fn a_queued_named_tun_start_does_not_hold_up_shutdown() {
+@@ -1039,6 +1054,51 @@ async fn a_queued_named_tun_start_does_not_hold_up_shutdown() {
      assert!(named_tun.await.is_err());
  }
  
@@ -3391,7 +3390,7 @@ index 876717d..a354f6d 100644
      }
  
 diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index c7d0fc9..ed39d1c 100644
+index 765aba5..dbd109e 100644
 --- a/crates/engine/src/resources/rule_providers.rs
 +++ b/crates/engine/src/resources/rule_providers.rs
 @@ -1,5 +1,5 @@
@@ -3442,7 +3441,7 @@ index c7d0fc9..ed39d1c 100644
              let parsed = self.parse_entries(provider, &provider.def.fallback).await;
              for warning in &parsed.warnings {
                  tracing::warn!("[Provider] {}: {warning}", provider.def.name);
-@@ -468,11 +479,17 @@ impl RuleProviders {
+@@ -478,11 +489,17 @@ impl RuleProviders {
  
      pub fn claim(self: &Arc<Self>, provider: &Arc<RuleProvider>) -> Option<ProviderRefresh> {
          let claim = provider.updating.clone().try_lock_owned().ok()?;
@@ -3463,7 +3462,7 @@ index c7d0fc9..ed39d1c 100644
      }
  
      /// `answered` holds back every step of each first load, as
-@@ -556,7 +573,11 @@ impl RuleProviders {
+@@ -566,7 +583,11 @@ impl RuleProviders {
          if let Some(mut watch) = watch {
              loop {
                  watch.changed().await;
@@ -3476,7 +3475,7 @@ index c7d0fc9..ed39d1c 100644
              }
          }
          if provider.def.interval == 0 || !matches!(provider.def.source, RuleSource::Http(_)) {
-@@ -581,7 +602,11 @@ impl RuleProviders {
+@@ -591,7 +612,11 @@ impl RuleProviders {
          let Some(claimed) = self.claim(provider) else {
              return false;
          };
@@ -3489,7 +3488,7 @@ index c7d0fc9..ed39d1c 100644
          if let Err(err) = &pulled {
              tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
          }
-@@ -708,4 +733,74 @@ mod tests {
+@@ -718,4 +743,74 @@ mod tests {
          tasks.close();
          tasks.wait().await;
      }
@@ -3661,10 +3660,10 @@ index 5bca3ad..1f015eb 100644
      pub fake_ip6_range: Option<concord_config::net::IpCidr>,
  }
 diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 75dbc48..25ed552 100644
+index e303d63..88d114b 100644
 --- a/crates/engine/tests/e2e.rs
 +++ b/crates/engine/tests/e2e.rs
-@@ -2309,3 +2309,54 @@ async fn cancelling_a_provider_caller_after_publication_preserves_its_terminal_e
+@@ -2424,3 +2424,54 @@ async fn cancelling_a_provider_caller_after_publication_preserves_its_terminal_e
          rig.engine.shutdown().await;
      }
  }
@@ -4015,73 +4014,28 @@ index 0000000..8e7eb8c
 +    }
 +}
 diff --git a/crates/platform/src/home/mod.rs b/crates/platform/src/home/mod.rs
-index 760a047..535b293 100644
+index 236371b..96a34b0 100644
 --- a/crates/platform/src/home/mod.rs
 +++ b/crates/platform/src/home/mod.rs
-@@ -287,6 +287,20 @@ impl HomeDir {
-         path: impl AsRef<Path>,
-         fill: impl FnOnce(&mut File) -> io::Result<()>,
-     ) -> io::Result<()> {
-+        self.write_replacement(path, fill)?.map_or(Ok(()), Err)
-+    }
-+
+@@ -622,6 +622,18 @@ impl HomeDir {
+         Ok(self.replace_with(path.as_ref(), fill)?)
+     }
+ 
 +    /// Replaces the live configuration. A returned warning means the rename committed
 +    /// and readers already see `bytes`, but the parent directory could not be synced.
 +    pub fn replace_config(&self, bytes: &[u8]) -> io::Result<Option<io::Error>> {
-+        self.write_replacement(self.join("config.yaml"), |file| file.write_all(bytes))
++        match self.replace_with(self.join("config.yaml").as_path(), |file| {
++            file.write_all(bytes)
++        }) {
++            Ok(()) => Ok(None),
++            Err(ReplaceError::Unsynced(err)) => Ok(Some(err)),
++            Err(ReplaceError::Kept(err)) => Err(err),
++        }
 +    }
 +
-+    fn write_replacement(
-+        &self,
-+        path: impl AsRef<Path>,
-+        fill: impl FnOnce(&mut File) -> io::Result<()>,
-+    ) -> io::Result<Option<io::Error>> {
-         let confined = self.confine(path)?;
-         let name = confined
-             .file_name()
-@@ -314,11 +328,11 @@ impl HomeDir {
-             drop(file);
-             std::fs::rename(&temp_path, &confined)
-         })();
--        if written.is_err() {
-+        if let Err(err) = written {
-             let _ = std::fs::remove_file(&temp_path);
--            return written;
-+            return Err(err);
-         }
--        sync_parent_dir(parent)
-+        Ok(sync_parent_dir(parent).err())
-     }
- 
-     pub fn append_data(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
-diff --git a/crates/platform/src/home/secure.rs b/crates/platform/src/home/secure.rs
-index 9d5633e..4af2cc2 100644
---- a/crates/platform/src/home/secure.rs
-+++ b/crates/platform/src/home/secure.rs
-@@ -135,7 +135,7 @@ pub fn write_file(
-     temp: &OsStr,
-     owner: Owner,
-     fill: impl FnOnce(&mut File) -> io::Result<()>,
--) -> io::Result<()> {
-+) -> io::Result<Option<io::Error>> {
-     let (parents, name) = split_name(names)?;
-     let dir = open_dir(base, parents, Some(owner))?;
-     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
-@@ -146,11 +146,11 @@ pub fn write_file(
-         file.sync_all()?;
-         renameat(dir.as_fd(), temp, name)
-     })();
--    if written.is_err() {
-+    if let Err(err) = written {
-         let _ = unlinkat(dir.as_fd(), temp);
--        return written;
-+        return Err(err);
-     }
--    sync_dir(dir.as_fd())
-+    Ok(sync_dir(dir.as_fd()).err())
- }
- 
- pub fn append_file(base: &Path, names: &[OsString], owner: Owner, bytes: &[u8]) -> io::Result<()> {
+     fn replace_with(
+         &self,
+         path: &Path,
 diff --git a/crates/platform/src/watch.rs b/crates/platform/src/watch.rs
 index ec5352e..d5af05f 100644
 --- a/crates/platform/src/watch.rs
@@ -4528,10 +4482,10 @@ index f224ab2..dfe9351 100644
                  .spawn(service.clone().serve(stream, peer, cx.clone()));
          }
 diff --git a/crates/proxy/src/stack/egress.rs b/crates/proxy/src/stack/egress.rs
-index f9b5b72..e6ac2bf 100644
+index 4ec1a9e..a4e27ee 100644
 --- a/crates/proxy/src/stack/egress.rs
 +++ b/crates/proxy/src/stack/egress.rs
-@@ -176,7 +176,7 @@ impl StackRecv {
+@@ -178,7 +178,7 @@ impl StackRecv {
          }
      }
  
@@ -4540,7 +4494,7 @@ index f9b5b72..e6ac2bf 100644
      /// carrier that seals and sends a batch at a time.
      pub(crate) async fn recv_many(&mut self, out: &mut Vec<Packet>, max: usize) -> io::Result<()> {
          if max == 0 {
-@@ -185,13 +185,15 @@ impl StackRecv {
+@@ -187,13 +187,15 @@ impl StackRecv {
          let Some(first) = self.rx.recv().await else {
              return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
          };
@@ -4558,7 +4512,7 @@ index f9b5b72..e6ac2bf 100644
                  Err(_) => break,
              }
 diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
-index 820a5cb..20af309 100644
+index 9b84ff4..f1cabca 100644
 --- a/crates/quic/src/lib.rs
 +++ b/crates/quic/src/lib.rs
 @@ -14,7 +14,7 @@ mod transport;
@@ -5112,10 +5066,10 @@ index 0000000..8555444
 +))
 +(output / "overlay.json").write_text(json.dumps({"Replace": replacements}))
 diff --git a/crates/tsnet/src/lib.rs b/crates/tsnet/src/lib.rs
-index 9b04a00..b1344ba 100644
+index c38774c..ad0ade2 100644
 --- a/crates/tsnet/src/lib.rs
 +++ b/crates/tsnet/src/lib.rs
-@@ -153,6 +153,8 @@ impl Io {
+@@ -158,6 +158,8 @@ impl Io {
  
  #[derive(Debug, thiserror::Error)]
  pub enum LoadError {
@@ -5124,7 +5078,7 @@ index 9b04a00..b1344ba 100644
      #[error(
          "the Tailscale library {name} was not found ({cause}); a tailscale node needs it next to Concord"
      )]
-@@ -218,11 +220,14 @@ pub struct Library {
+@@ -227,11 +229,14 @@ pub struct Library {
  static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
  
  /// Elevated, only paths beside the core remain, which on macOS its caller can still redirect.
@@ -5140,7 +5094,7 @@ index 9b04a00..b1344ba 100644
      if let Some(dir) = std::env::current_exe()
          .ok()
          .and_then(|exe| exe.parent().map(PathBuf::from))
-@@ -254,10 +259,18 @@ impl Library {
+@@ -263,10 +268,18 @@ impl Library {
      fn load() -> Result<Library, LoadError> {
          let mut causes = Vec::new();
          let elevated = concord_platform::is_setuid_elevated();
@@ -5161,7 +5115,7 @@ index 9b04a00..b1344ba 100644
                      Ok(stage::Opened::Loaded(lib)) => Some(
                          kept_on_error(lib, Library::bind).map(|(fns, lib)| fns.into_library(lib)),
                      ),
-@@ -727,11 +740,11 @@ mod tests {
+@@ -770,11 +783,11 @@ mod tests {
  
      #[test]
      fn an_elevated_core_looks_for_the_library_only_beside_itself() {
@@ -5843,7 +5797,7 @@ index 5678938..45d4129 100644
              lock(&self.seen).push(("release", done));
          }
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 402d240..1ac78b0 100644
+index 75e6d82..a76d526 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -22,10 +22,10 @@ stable `code` and are returned by
@@ -5860,26 +5814,8 @@ index 402d240..1ac78b0 100644
  
  ## Deliberate Differences
  
-diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
-index 72b62b8..6ed4629 100644
---- a/fuzz/Cargo.lock
-+++ b/fuzz/Cargo.lock
-@@ -498,10 +498,13 @@ name = "concord-platform"
- version = "0.1.0"
- dependencies = [
-  "async-trait",
-+ "bytes",
-  "concord-common",
-+ "crc32fast",
-  "libc",
-  "rustls-native-certs",
-  "rustls-pki-types",
-+ "serde_json",
-  "socket2",
-  "tokio",
-  "tracing",
 diff --git a/tools/bench/src/cases.rs b/tools/bench/src/cases.rs
-index a49f3fd..49bc244 100644
+index 29e61d0..4e1b19c 100644
 --- a/tools/bench/src/cases.rs
 +++ b/tools/bench/src/cases.rs
 @@ -6,6 +6,8 @@ use std::path::Path;
@@ -5891,7 +5827,7 @@ index a49f3fd..49bc244 100644
  #[derive(Clone, Copy, Debug)]
  pub struct Spec {
      pub name: &'static str,
-@@ -302,6 +304,26 @@ pub fn needs_singbox(spec: Spec) -> bool {
+@@ -303,6 +305,26 @@ pub fn needs_singbox(spec: Spec) -> bool {
      matches!(spec.name, "hysteria-brutal" | "naive" | "naive-quic")
  }
  
@@ -6117,7 +6053,7 @@ index 8c5448f..1dd8f74 100644
      fn tcp(rx: u64, tx: u64, segs_in: u32, data_in: u32, segs_out: u32, data_out: u32) -> Tcp {
          Tcp {
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 2d0080c..5243e86 100644
+index 4181256..cb008a7 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
 @@ -2,14 +2,14 @@
@@ -6126,20 +6062,20 @@ index 2d0080c..5243e86 100644
  file-lines crates/config/src/share_link/decode.rs 917
 -file-lines tools/bench/src/runner.rs 874 raised from 870: the sing-box client arm is handed the bench server certificate, which its naive outbound needs in place of skipping verification; the rig carries the Tailscale tools and the embedded core's log level, and starts the Tailscale peers
 +file-lines tools/bench/src/runner.rs 846
- fn-lines crates/config/src/profile.rs::load_raw 170
+ fn-lines crates/config/src/profile.rs::load_raw 171 raised from 170: the profile carries the mesh section, read where it is built; back down when load_raw is split by section
  fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
  fn-lines crates/config/src/rule.rs::build_cond 125
  fn-lines crates/config/src/share_link/decode.rs::decode_line 269
  fn-lines crates/config/src/share_link/decode.rs::decode_vmess 172
  fn-lines crates/config/src/share_link/decode.rs::v_share_link 148
--fn-lines crates/dns/src/build.rs::Resolver::new 149
-+fn-lines crates/dns/src/build.rs::Resolver::new 144
+-fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this entry replaces Resolver::new 149, whose body measured 144; the body moved here under a new name and takes the resolver a joined network's own lookups use; back down when the nameserver groups are assembled apart from the resolver
++fn-lines crates/dns/src/build.rs::Resolver::assemble 142
  fn-lines crates/proxy/src/link.rs::build_link 150
  fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
  fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
 @@ -20,7 +20,7 @@ fn-lines crates/tun/src/route/linux.rs::rules_for 177
  fn-lines crates/tunnel/src/sniff/http.rs::sniff_http2 122
- fn-lines tools/bench/src/cases.rs::build 287 raised from 284: the tailscale case comes from tailscale::case, as the OpenVPN cases come from openvpn::case
+ fn-lines tools/bench/src/cases.rs::build 280
  fn-lines tools/bench/src/core.rs::Running::start 137
 -fn-lines tools/bench/src/main.rs::run 280
 +fn-lines tools/bench/src/main.rs::run 279
