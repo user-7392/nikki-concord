@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readlink } from 'node:fs/promises';
 
 const root = process.argv[2];
 const resources = root + '/www/luci-static/resources';
+const dashboardDir = root + '/usr/share/nikkic/dashboard';
+const dashboardIndex = await readFile(dashboardDir + '/index.html', 'utf8');
+const dashboardScript = dashboardIndex.match(/src="\.\/(assets\/index-[^"]+\.js)"/)?.[1];
+assert.ok(dashboardScript, 'Zashboard index must link to its application bundle');
+assert.ok((await readFile(dashboardDir + '/' + dashboardScript)).length > 0);
+assert.equal(await readlink(root + '/etc/nikkic/run/dashboard/current'), 'bundled');
+console.log('PASS bundled Zashboard entry point, application bundle and runtime link');
 const menu = JSON.parse(await readFile(root + '/usr/share/luci/menu.d/luci-app-nikkic.json'));
 const acl = JSON.parse(await readFile(root + '/usr/share/rpcd/acl.d/luci-app-nikkic.json'));
 assert.equal(menu['admin/services/nikkic'].title, 'Nikki Concord');
