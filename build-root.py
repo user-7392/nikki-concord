@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 project = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
@@ -2599,26 +2600,27 @@ def zashboard_patches():
 
 patches = zashboard_patches()
 put("usr/share/nikkic/dashboard-patches.json", json.dumps(patches))
-archive = project / "build/dashboard"
-if archive.is_dir():
-    dashboard = root / "etc/nikkic/run/dashboard"
-    dashboard.mkdir(parents=True, exist_ok=True)
-    # Keep the packaged symlink unchanged so apk can preserve an updated panel.
-    (dashboard / "current").symlink_to("bundled")
-    bundled = root / "usr/share/nikkic/dashboard"
-    shutil.copytree(archive, bundled)
-    # Zashboard 3.30.0 treats unrecognized Clash-compatible cores as Mihomo.
-    bundle = bundled / "assets/index-pEas8lRg.js"
-    text = bundle.read_text()
-    for old, new in patches:
-        text = replace_once(text, old, new)
-    bundle.write_text(text)
-    revision = hashlib.sha256(bundle.read_bytes()).hexdigest()
-    worker = bundled / "sw.js"
-    worker.write_text(replace_once(
-        worker.read_text(), f'url:"assets/{bundle.name}",revision:null',
-        f'url:"assets/{bundle.name}",revision:"{revision}"',
-    ))
+bundled = root / "usr/share/nikkic/dashboard"
+with tempfile.TemporaryDirectory() as unpacked:
+    with ZipFile(project / "assets/zashboard-v3.30.0.zip") as archive:
+        archive.extractall(unpacked)
+    shutil.copytree(Path(unpacked) / "dist", bundled)
+dashboard = root / "etc/nikkic/run/dashboard"
+dashboard.mkdir(parents=True, exist_ok=True)
+# Keep the packaged symlink unchanged so apk can preserve an updated panel.
+(dashboard / "current").symlink_to("bundled")
+# Zashboard 3.30.0 treats unrecognized Clash-compatible cores as Mihomo.
+bundle = bundled / "assets/index-pEas8lRg.js"
+text = bundle.read_text()
+for old, new in patches:
+    text = replace_once(text, old, new)
+bundle.write_text(text)
+revision = hashlib.sha256(bundle.read_bytes()).hexdigest()
+worker = bundled / "sw.js"
+worker.write_text(replace_once(
+    worker.read_text(), f'url:"assets/{bundle.name}",revision:null',
+    f'url:"assets/{bundle.name}",revision:"{revision}"',
+))
 
 for path in root.rglob("*"):
     if path.is_file() and path.suffix in {".sh", ".js", ".json", ".uc", ".ut"}:
