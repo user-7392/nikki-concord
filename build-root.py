@@ -1191,6 +1191,20 @@ config['tun']['congestion-controller'] = congestion;""")
                 '',
             )
             content = content.replace('services/{{ cgroup_name }}', 'services/nikkic')
+            # The socket cgroup is unavailable on some kernel-generated TCP ACKs.
+            # Remember the core's outbound connections without changing packet marks.
+            mangle_output = "\t\ttype route hook output priority mangle; policy accept;\n"
+            content = replace_once(content, mangle_output, mangle_output + """
+		{% if (tcp_mode == 'tproxy'): %}
+		{% let core_tcp_bypass = '0x40000000'; %}
+		meta nfproto @proxy_nfproto meta l4proto tcp ct mark & {{ core_tcp_bypass }} == {{ core_tcp_bypass }} counter return
+		{% if (cgroups_version == 1): %}
+		meta nfproto @proxy_nfproto meta l4proto tcp ct direction original meta cgroup {{ cgroup_id }} ct mark set ct mark | {{ core_tcp_bypass }} counter return
+		{% elif (cgroups_version == 2): %}
+		meta nfproto @proxy_nfproto meta l4proto tcp ct direction original socket cgroupv2 level 2 "services/nikkic" ct mark set ct mark | {{ core_tcp_bypass }} counter return
+		{% endif %}
+		{% endif %}
+""".lstrip("\n"))
             content = content.replace("if (profile['redir-port']) {", "if (getenv('NIKKIC_REDIR_PORT')) {\n"
                                       "\t\tredir_port = +getenv('NIKKIC_REDIR_PORT');\n"
                                       "\t} else if (profile['redir-port']) {")
