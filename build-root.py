@@ -1123,7 +1123,10 @@ init = replace_once(
 )
 
 start = init.index('update_subscription() {')
-init = init[:start] + (project / "files/update-subscription.sh").read_text()
+# Give direct subscription downloads a dedicated effective group.
+subscription_direct_gid = 9913
+init = (init[:start] + f"SUBSCRIPTION_DIRECT_GID={subscription_direct_gid}\n"
+        + (project / "files/update-subscription.sh").read_text())
 put("etc/nikkic/ucode/subscription-metadata.uc", project / "files/subscription-metadata.uc")
 # Serialize the existing service cron entries with schedule changes in LuCI.
 for start_marker, end_marker in (("\t# cron\n", "\t# set started flag\n"),
@@ -1191,20 +1194,28 @@ config['tun']['congestion-controller'] = congestion;""")
                 '',
             )
             content = content.replace('services/{{ cgroup_name }}', 'services/nikkic')
+            subscription_socket = f"meta skuid 0 meta skgid {subscription_direct_gid}"
+            nat_output = "\t\ttype nat hook output priority filter; policy accept;\n"
+            content = replace_once(content, nat_output,
+                                   nat_output + f"\t\t{subscription_socket} counter return\n")
             # The socket cgroup is unavailable on some kernel-generated TCP ACKs.
             # Remember the core's outbound connections without changing packet marks.
             mangle_output = "\t\ttype route hook output priority mangle; policy accept;\n"
             content = replace_once(content, mangle_output, mangle_output + """
-		{% if (tcp_mode == 'tproxy'): %}
 		{% let core_tcp_bypass = '0x40000000'; %}
+		{% if (tcp_mode == 'tproxy' || tcp_mode == 'tun'): %}
 		meta nfproto @proxy_nfproto meta l4proto tcp ct mark & {{ core_tcp_bypass }} == {{ core_tcp_bypass }} counter return
+		meta nfproto @proxy_nfproto meta l4proto tcp ct direction original SUBSCRIPTION_SOCKET ct mark set ct mark | {{ core_tcp_bypass }} counter return
+		{% endif %}
+		SUBSCRIPTION_SOCKET counter return
+		{% if (tcp_mode == 'tproxy'): %}
 		{% if (cgroups_version == 1): %}
 		meta nfproto @proxy_nfproto meta l4proto tcp ct direction original meta cgroup {{ cgroup_id }} ct mark set ct mark | {{ core_tcp_bypass }} counter return
 		{% elif (cgroups_version == 2): %}
 		meta nfproto @proxy_nfproto meta l4proto tcp ct direction original socket cgroupv2 level 2 "services/nikkic" ct mark set ct mark | {{ core_tcp_bypass }} counter return
 		{% endif %}
 		{% endif %}
-""".lstrip("\n"))
+""".lstrip("\n").replace("SUBSCRIPTION_SOCKET", subscription_socket))
             content = content.replace("if (profile['redir-port']) {", "if (getenv('NIKKIC_REDIR_PORT')) {\n"
                                       "\t\tredir_port = +getenv('NIKKIC_REDIR_PORT');\n"
                                       "\t} else if (profile['redir-port']) {")

@@ -462,8 +462,22 @@ assert.doesNotMatch(viewSource, /tailscale\.render/);
 let modernPoll;
 let modernStatus;
 let modernFeed;
+let modernSubscriptions = [];
+let modernProfileStats;
+let finishModernReload;
+const modernElements = [];
+const modernOverviewFlags = [];
 const modernApp = new Function('view', 'uci', 'nikkic', 'ui', 'E', '_', modernAppSrc)(
-    { extend: (x) => x }, { get() {}, sections: () => [] }, app, {
+    { extend: (x) => x }, { get() {}, sections: () => modernSubscriptions }, {
+        ...app,
+        reload: () => new Promise((resolve) => { finishModernReload = resolve; }),
+        overview: async (flags) => {
+            modernOverviewFlags.push(flags);
+            const result = await app.overview(flags);
+            if (modernProfileStats) result.stats = flags.includes('s') ? modernProfileStats : undefined;
+            return result;
+        },
+    }, {
         isClassicMode: () => false,
         createShell: () => ({
             content: { appendChild() {} },
@@ -473,12 +487,16 @@ const modernApp = new Function('view', 'uci', 'nikkic', 'ui', 'E', '_', modernAp
             applyWarnings() {}, setBusy() {},
         }),
         createEnableBtn: () => ({ node: {}, setEnabled() {} }),
+        parseSizeToGB: () => 0,
         svgEl() {},
         attachPolling: (callback) => { modernPoll = callback; },
     },
-    (_tag, _attrs, children) => ({
-        children, classList: { toggle() {} }, appendChild() {}, addEventListener() {},
-    }),
+    (tag, attrs, children) => {
+        const element = { tag, attrs, children, textContent: typeof children === 'string' ? children : '',
+            dataset: { profile: attrs?.['data-profile'] }, classList: { toggle() {} }, appendChild() {}, addEventListener() {} };
+        modernElements.push(element);
+        return element;
+    },
     (s) => s
 );
 upgradeState = { state: 'running', phase: 'installing' };
@@ -500,6 +518,25 @@ await modernPoll();
 assert.equal(modernFeed[0].children, 'Upgrade failed: Fixture package installation failure');
 upgradeState = { state: 'idle' };
 console.log('PASS modern upgrade separates transient service health from package completion');
+modernSubscriptions = [{ '.name': 's1', name: 'Test subscription' }];
+modernProfileStats = { files: { 'subscription:s1': { nodes: 15, rulesets: 7 } } };
+modernElements.length = 0;
+modernOverviewFlags.length = 0;
+modernApp.render([null, { status: readStatus(), stats: modernProfileStats }, []]);
+const profileStatsRow = modernElements.find((element) => element.attrs?.class === 'nk-profile-stats');
+const [nodeCounter, ruleSetCounter] = [0, 2].map((index) => profileStatsRow.children[index].children[0]);
+const reloadService = modernElements.find((element) =>
+    element.tag === 'button' && element.children?.[1]?.children === 'Reload Service');
+assert.equal(nodeCounter.textContent, '15');
+const reloading = reloadService.attrs.click();
+assert.deepEqual(modernOverviewFlags, [], 'profile statistics must be read after the reload finishes');
+modernProfileStats = { files: { 'subscription:s1': { nodes: 16, rulesets: 8 } } };
+finishModernReload();
+await reloading;
+assert.deepEqual(modernOverviewFlags, ['s']);
+assert.equal(nodeCounter.textContent, '16');
+assert.equal(ruleSetCounter.textContent, '8');
+console.log('PASS reloading service refreshes the existing profile card in place');
 const tsnetSrc = await readFile(resources + '/tools/nikkic-tailscale.js', 'utf8');
 for (const classic of [false, true]) {
     let state = { supported: true, installed: false, enabled: false, state: 'idle' };

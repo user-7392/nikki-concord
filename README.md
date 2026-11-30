@@ -62,7 +62,7 @@
 
 - **Tailscale 出站**：新旧 LuCI 均可在「代理配置 → Tailscale」下载并启用组件。组件独立下载，安装包保持同一包型。服务运行时切换开关会重启。启用时会在 Concord 启动阶段加载已校验的库，YAML 中的 `type: tailscale` 节点在首次使用时启动。升级后如果组件校验值变化，需在同一设置里重新下载。以 musl C 编译器和 `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh` 构建组件，使用加上 `--features jemalloc` 的动态 musl 核心并以 `CONCORD_TSNET_SHA256` 固定组件校验值，使用 `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` 生成下载文件和包内清单。把下载文件与普通安装包放在同一 GitHub Release。
 - **绕过大陆 IP**：新旧 LuCI 均在「代理配置 → 绕过」显示 CNIP 和 CNIPv6 来源，可按路由器本地时间设定每日更新。两份规则来自同一清单，分别按地址族载入。
-- **本机 TCP TPROXY 与自定义防火墙**。启用路由器本机代理且 TCP 使用 TPROXY 时，Nikki Concord 用 `ct mark` 的 `0x40000000` 位记录 Concord 出站连接的旁路，该位与数据包的 TPROXY 路由标记分开。共存的防火墙规则应使用自己的连接标记掩码，写入时保留这一位，在连接标记和数据包标记之间复制时仅复制自己使用的位。使用同一位或覆盖整个连接标记会干扰旁路识别。
+- **本机代理与自定义防火墙**。Nikki Concord 保留 `ct mark` 的 `0x40000000` 位，用于本机 TCP TPROXY 下 Concord 出站连接的旁路，以及本机 TCP TPROXY 或 TUN 下订阅直连重试的旁路。订阅直连下载进程使用组 ID `9913`。共存的防火墙规则应保留该连接标记位，在连接标记和数据包标记之间仅复制自己使用的位。其他服务应使用自己的组 ID。
 - **面板与快速重载**：对外监听控制器须配置 API 密钥。更新 Zashboard 时会校验 Concord 适配，不兼容的更新会保留现有面板。开启快速重载时，变更控制器地址、密钥、TLS 或面板链接后需点击「重启服务」。
 
 ---
