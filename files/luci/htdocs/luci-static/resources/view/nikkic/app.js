@@ -138,6 +138,7 @@ const appSpec = {
         }
 
         let upgradeActive = false;
+        let upgradeSeenAt = null;
         let previousUpgrade = '';
 
         const shell = ui.createShell({
@@ -431,6 +432,7 @@ const appSpec = {
         // Upgrade workflow UI inside Hero Feed
         function showUpgradeState(st) {
             if (!st || st.state === 'idle') return;
+            if (st.state === 'running') upgradeSeenAt = Date.now();
             const ser = JSON.stringify(st);
             if (ser === previousUpgrade) return;
             previousUpgrade = ser;
@@ -452,7 +454,11 @@ const appSpec = {
                 return;
             }
             upgradeActive = false;
-            nikkic.status().then(function (s) { shell.endBusy(s); syncRunningUI(s); });
+            upgradeSeenAt = st.state === 'done' && st.phase === 'completed' ? Date.now() : null;
+            nikkic.status().then(function (s) {
+                shell.endBusy(nikkic.statusDuringUpgrade(s, upgradeSeenAt));
+                syncRunningUI(s);
+            });
             if (st.state === 'done') {
                 const v = st.current || st.latest || '';
                 const label = st.phase === 'up_to_date' ? _('Already up to date') : _('Upgrade completed');
@@ -598,17 +604,17 @@ const appSpec = {
         }
 
         syncFormUI();
-        shell.applyStatus(initStatus);
+        if (initUpgrade.state === 'running') showUpgradeState(initUpgrade);
+        shell.applyStatus(nikkic.statusDuringUpgrade(initStatus, upgradeSeenAt));
         syncRunningUI(initStatus);
         shell.applyWarnings(initWarnings);
-        if (initUpgrade && initUpgrade.state === 'running') showUpgradeState(initUpgrade);
 
         ui.attachPolling(function () {
             return nikkic.overview(upgradeActive ? 'u' : '').then(function (r) {
-                shell.applyStatus(r.status);
+                if (r.upgrade) showUpgradeState(r.upgrade);
+                shell.applyStatus(nikkic.statusDuringUpgrade(r.status, upgradeSeenAt));
                 syncRunningUI(r.status);
                 shell.applyWarnings(r.warnings);
-                if (r.upgrade) showUpgradeState(r.upgrade);
             });
         }, 5);
 

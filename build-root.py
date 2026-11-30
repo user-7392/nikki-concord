@@ -1923,6 +1923,12 @@ const callDeleteProfile = rpc.declare({
     upgradeStatus: function() {
         return L.resolveDefault(callUpgradeStatus(), { state: 'idle' });
     },
+    statusDuringUpgrade: function(status, upgradeSeenAt) {
+        if (upgradeSeenAt !== null && Date.now() - upgradeSeenAt < 15_000 &&
+            (status.running == null || status.state === 'rules-pending' || status.state === 'runtime-unavailable'))
+            return { ...status, state: 'upgrade-checking' };
+        return status;
+    },
     upgradeApp: function(tag) {
         return L.resolveDefault(callUpgradeApp(tag || ''), { state: 'error', message: _('Failed to start upgrade') });
     },
@@ -2218,6 +2224,7 @@ const callDeleteProfile = rpc.declare({
         const updateBox = E('div', { class: 'alert-message notice', hidden: '' });
         let previousReport;
         let upgradeActive = false;
+        let upgradeSeenAt = null;
         let previousUpgrade;
         function showWarnings(report) {
             const serialized = JSON.stringify(report);
@@ -2265,6 +2272,8 @@ const callDeleteProfile = rpc.declare({
         function showUpgradeState(state) {
             if (!state || state.state === 'idle')
                 return;
+            if (state.state === 'running')
+                upgradeSeenAt = Date.now();
             const serialized = JSON.stringify(state);
             if (serialized === previousUpgrade)
                 return;
@@ -2282,6 +2291,7 @@ const callDeleteProfile = rpc.declare({
                 return;
             }
             upgradeActive = false;
+            upgradeSeenAt = state.state === 'done' && state.phase === 'completed' ? Date.now() : null;
             if (state.state === 'done') {
                 const version = state.current || state.latest || '';
                 const title = state.phase === 'up_to_date' ? _('Already up to date') : _('Upgrade completed');
@@ -2320,6 +2330,7 @@ const callDeleteProfile = rpc.declare({
         function startUpgrade(tag) {
             previousUpgrade = undefined;
             upgradeActive = true;
+            upgradeSeenAt = Date.now();
             setUpdateBox('notice', E('strong', {}, _('Starting upgrade...')));
             return nikkic.upgradeApp(tag).then(function (result) {
                 if (result?.ok === false) {
@@ -2421,7 +2432,10 @@ const callDeleteProfile = rpc.declare({
                 """        element.style.color = running ? 'green' : 'red';
         element.value = running ? _('Running') : _('Not Running');""",
                 """        element.title = '';
-        if (running.running && running.state === 'ready') {
+        if (running.state === 'upgrade-checking') {
+            element.style.color = '';
+            element.value = _('Checking service after update...');
+        } else if (running.running && running.state === 'ready') {
             element.style.color = 'green';
             element.value = _('Running');
         } else if (running.running === false) {
@@ -2453,8 +2467,11 @@ const callDeleteProfile = rpc.declare({
             return Promise.all(tasks).then(function ([running, report, upgrade]) {
                 showWarnings(report);
                 if (upgrade)
-                    showUpgradeState(upgrade);""",
+                    showUpgradeState(upgrade);
+                running = nikkic.statusDuringUpgrade(running, upgradeSeenAt);""",
             )
+            text = replace_once(text, "return renderStatus(running);",
+                                "return renderStatus(nikkic.statusDuringUpgrade(running, upgradeSeenAt));")
             text = replace_once(
                 text,
                 """        o = s.option(form.Flag, 'test_profile', _('Test Profile'));
