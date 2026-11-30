@@ -130,9 +130,47 @@ add_hijack_rule() {
     fi
 }
 
+recorded_default_routes() {
+    local family="$1" kind="$2" device="$3" table="$4" output table_id=""
+    # A TUN device and its routes can disappear before the stop hook runs.
+    if ! output=$(LC_ALL=C ip -o "$family" route show table "$table" exact default type "$kind" 2>&1); then
+        case "$output" in
+            *"FIB table does not exist"*) return 0 ;;
+            "Dump terminated")
+                case "$table" in
+                    main) table_id=254 ;;
+                    default) table_id=253 ;;
+                    local) table_id=255 ;;
+                    ''|*[!0-9]*) printf '%s\\n' "$output"; return 1 ;;
+                    *) table_id="$table" ;;
+                esac
+                if ! output=$(LC_ALL=C ip -N -o "$family" route show table all exact default type "$kind" 2>&1); then
+                    printf '%s\\n' "$output"
+                    return 1
+                fi
+                ;;
+            *) printf '%s\\n' "$output"; return 1 ;;
+        esac
+    fi
+    printf '%s\\n' "$output" | awk -v device="$device" -v wanted="$table_id" '
+        {
+            matches = 0
+            table = 254
+            for (i = 1; i < NF; i++) {
+                if ($i == "dev") {
+                    if ($(++i) == device) matches = 1
+                } else if ($i == "table") {
+                    table = $(++i)
+                }
+            }
+            if (matches && (wanted == "" || table == wanted)) print
+        }
+    '
+}
+
 remove_hijack_entries() {
     local phase="$1" shared="$2" failed=0
-    local kind family first second table remaining
+    local kind family first second table remaining error
     while IFS="$(printf '\\t')" read -r kind family first second table; do
         case "$phase:$kind" in
             rules:rule)
@@ -147,14 +185,13 @@ remove_hijack_entries() {
                     remaining=$(ip "$family" rule show table "$table") || { failed=1; continue; }
                     [ -z "$remaining" ] || continue
                 fi
-                if ! ip "$family" route del "$first" default dev "$second" table "$table"; then
-                    if remaining=$(LC_ALL=C ip "$family" route show table "$table" exact default dev "$second" type "$first" 2>&1); then
-                        [ -z "$remaining" ] || failed=1
-                    else
-                        case "$remaining" in
-                            *"FIB table does not exist"*) ;;
-                            *) failed=1 ;;
-                        esac
+                if ! error=$(LC_ALL=C ip "$family" route del "$first" default dev "$second" table "$table" 2>&1); then
+                    if ! remaining=$(recorded_default_routes "$family" "$first" "$second" "$table" 2>&1); then
+                        log "Proxy" "Could not verify $family $first default dev $second table $table: $remaining (delete: $error)"
+                        failed=1
+                    elif [ -n "$remaining" ]; then
+                        log "Proxy" "Could not remove $family $first default dev $second table $table: $error; remaining: $remaining"
+                        failed=1
                     fi
                 fi
                 ;;
