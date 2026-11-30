@@ -241,6 +241,7 @@ const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'documen
     { status: () => app.status(), version: async () => ({ app: '0.1.0-r24' }), listProfiles: async () => [],
         configWarnings: () => app.configWarnings(), reload: () => app.reload(),
         checkUpdate: () => app.checkUpdate(), upgradeStatus: () => app.upgradeStatus(),
+        statusDuringUpgrade: (...args) => app.statusDuringUpgrade?.(...args) ?? args[0],
         upgradeApp: (tag) => app.upgradeApp(tag) },
     (tag, attrs, children) => ({
         tag, style: {}, value: '', children, className: attrs?.class || '',
@@ -286,14 +287,31 @@ upgradeState = {
 };
 await pollStatus();
 assert.equal(updateBox.children[0].children, 'Downloading package and checksums...');
+readStatus = () => { throw new Error('Temporary RPC failure'); };
+await pollStatus();
+assert.equal(statusElement.value, 'Checking service after update...');
+assert.equal(updateBox.children[0].children, 'Downloading package and checksums...');
 upgradeState = {
     state: 'done',
     phase: 'completed',
     current: '0.1.0-r25',
     latest: '0.1.0-r25',
 };
+readStatus = () => ({ running: true, state: 'rules-pending', pending: 2 });
+const realNow = Date.now;
+let now = realNow();
+Date.now = () => now;
 await pollStatus();
 assert.equal(updateBox.children[0].children, 'Upgrade completed (0.1.0-r25)');
+assert.equal(statusElement.value, 'Checking service after update...');
+readStatus = () => ({ running: true, state: 'listener-unavailable' });
+await pollStatus();
+assert.equal(statusElement.value, 'A core listener failed to start. Check the core log.');
+readStatus = () => ({ running: true, state: 'rules-pending', pending: 2 });
+now += 30_000;
+await pollStatus();
+assert.equal(statusElement.value, 'Rule sets pending (2)');
+readStatus = () => ({ running: true, state: 'ready' });
 const dismissBtn = updateBox.children[1].children.find((node) => node?.children === 'Dismiss');
 assert.ok(dismissBtn?.click);
 dismissBtn.click();
@@ -336,6 +354,7 @@ assert.equal(initialStatus.cfgvalue().value, statusElement.value);
 readStatus = () => ({ running: true, state: 'ready' });
 await pollStatus();
 assert.equal(statusElement.value, 'Running');
+Date.now = realNow;
 console.log('PASS service state distinguishes running, stopped and unavailable, on page load and refresh');
 
 // Verify QR decoder payload parser & pure-JS Version 1 QR matrix decoding (with RS error correction)
@@ -440,6 +459,47 @@ const modernAppSrc = await readFile(resources + '/view/nikkic/app.js', 'utf8');
 assert.match(modernAppSrc, /Switch to Classic UI/);
 assert.doesNotMatch(modernAppSrc, /tailscale\.render/);
 assert.doesNotMatch(viewSource, /tailscale\.render/);
+let modernPoll;
+let modernStatus;
+let modernFeed;
+const modernApp = new Function('view', 'uci', 'nikkic', 'ui', 'E', '_', modernAppSrc)(
+    { extend: (x) => x }, { get() {}, sections: () => [] }, app, {
+        isClassicMode: () => false,
+        createShell: () => ({
+            content: { appendChild() {} },
+            applyStatus: (status) => { modernStatus = status; },
+            endBusy: (status) => { modernStatus = status; },
+            setFeed: (_kind, _wide, nodes) => { modernFeed = nodes; },
+            applyWarnings() {}, setBusy() {},
+        }),
+        createEnableBtn: () => ({ node: {}, setEnabled() {} }),
+        svgEl() {},
+        attachPolling: (callback) => { modernPoll = callback; },
+    },
+    (_tag, _attrs, children) => ({
+        children, classList: { toggle() {} }, appendChild() {}, addEventListener() {},
+    }),
+    (s) => s
+);
+upgradeState = { state: 'running', phase: 'installing' };
+modernApp.render([null, { status: { running: null }, upgrade: upgradeState }, []]);
+assert.equal(modernStatus.state, 'upgrade-checking');
+upgradeState = { state: 'done', phase: 'completed', current: '0.1.0-r25' };
+readStatus = () => ({ running: true, state: 'rules-pending', pending: 2 });
+await modernPoll();
+await new Promise(setImmediate);
+assert.equal(modernStatus.state, 'upgrade-checking');
+assert.equal(modernFeed[0].children, 'Upgrade completed (0.1.0-r25)');
+readStatus = () => ({ running: true, state: 'ready' });
+await modernPoll();
+assert.equal(modernStatus.state, 'ready');
+upgradeState = { state: 'running', phase: 'installing' };
+modernApp.render([null, { status: readStatus(), upgrade: upgradeState }, []]);
+upgradeState = { state: 'error', message: 'Fixture package installation failure' };
+await modernPoll();
+assert.equal(modernFeed[0].children, 'Upgrade failed: Fixture package installation failure');
+upgradeState = { state: 'idle' };
+console.log('PASS modern upgrade separates transient service health from package completion');
 const tsnetSrc = await readFile(resources + '/tools/nikkic-tailscale.js', 'utf8');
 for (const classic of [false, true]) {
     let state = { supported: true, installed: false, enabled: false, state: 'idle' };

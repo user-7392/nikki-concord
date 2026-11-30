@@ -16,6 +16,9 @@ msgstr "连接双栈代理服务器时，TCP 拨号优先尝试 IPv6，失败时
 msgid "Status unavailable"
 msgstr "状态查询失败"
 
+msgid "Checking service after update..."
+msgstr "正在确认更新后的服务状态…"
+
 msgid "Rule sets pending"
 msgstr "规则集未就绪"
 

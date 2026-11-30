@@ -16,6 +16,9 @@ msgstr "僅適用於 Concord TUN 網路堆疊中的 TCP。"
 msgid "Status unavailable"
 msgstr "狀態查詢失敗"
 
+msgid "Checking service after update..."
+msgstr "正在確認更新後的服務狀態…"
+
 msgid "Rule sets pending"
 msgstr "規則集尚未就緒"
 

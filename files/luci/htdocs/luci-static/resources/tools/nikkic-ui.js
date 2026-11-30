@@ -873,10 +873,12 @@ function createShell(opts) {
     }
 
     function applyStatus(st) {
-        if (st && typeof st.running === 'boolean') lastKnownStatus = st;
+        if (st && st.state !== 'upgrade-checking' && typeof st.running === 'boolean') lastKnownStatus = st;
         if (transientLock) return;
         latestRunning = !!(st && st.running);
-        if (st && st.running && st.state === 'ready') {
+        if (st && st.state === 'upgrade-checking') {
+            setLiveState(_('Checking service after update...'), 'var(--sp-muted)', true);
+        } else if (st && st.running && st.state === 'ready') {
             setLiveState(_('Service Running'), 'var(--sp-success)', false);
         } else if (st && st.running === false) {
             setLiveState(_('Service Not Running'), 'var(--sp-danger)', false);
