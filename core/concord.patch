@@ -13,10 +13,10 @@ index 8f90576..62b26d2 100644
  The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
  (no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index e443bd1..e857d43 100644
+index a3949bd..c950e62 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -455,13 +455,6 @@ Concord already takes these from the references; keep them unless the reference
+@@ -459,13 +459,6 @@ Concord already takes these from the references; keep them unless the reference
    substituting the reference window factors into Quinn's default 1.25-window/RTT pacer would overrun the configured
    rate.
  
@@ -30,7 +30,7 @@ index e443bd1..e857d43 100644
  - [language-neutral] **QUIC client connection IDs** have zero length on the proxy's dedicated single-use client
    endpoints (`crates/proxy/src/quic.rs`, `client_endpoint_config`). sing-box's quic-go `v0.61.0-sing-box-mod.12` makes
    `Dial` transports single-use (`client.go:145-148`) and keeps their zero default CID length (`transport.go:395-404`).
-@@ -611,7 +604,8 @@ Concord already takes these from the references; keep them unless the reference
+@@ -678,7 +671,8 @@ Concord already takes these from the references; keep them unless the reference
  | Tailscale dialer-proxy UDP association rebuild | language-neutral | On a UDP send error matching `IsClosedPipeError` or EPERM, `tailscale 20260821153257` triggers a 5 s-throttled `Rebind()` + `ReSTUN()` (`wgengine/magicsock/magicsock.go:1626-1641`, `magicsock_notplan9.go:17-33`); if rebinding fails while the proxy is down, magicsock falls back to `blockForeverConn` until the next link change (`magicsock.go:3840-3847`, `blockforever_conn.go:17-36`), and returning errors from `ReadFromUDPAddrPort` causes `tailscale-wireguard-go 20260725073821` `RoutineReceiveIncoming` to exit permanently after 10 retries (`device/receive.go:116-132`). mihomo `3f27ef39` cannot open a UDP listener through `Base.ResolveUDP`-backed `dialer-proxy` outbounds at all (`adapter/outbound/tailscale.go:162`, `base.go:178-186`). Concord keeps the `via` UDP pipe open across a dropped session—blocking reads and silently dropping writes as `blockForeverConn` does—and rebuilds `associate_via` inside `via` with tailscale's `util/backoff` curve so recovery proceeds as soon as the proxy returns without waiting for a link change (`crates/proxy/src/tailscale/via.rs` (`pump_packets_with_backoff`)). `a_udp_carrier_rebuilds_its_session_with_backoff_and_keeps_the_pipe_open` holds it. | None (behaviour, no performance effect) |
  | TCP-carried UDP loopback check | language-neutral | mihomo `v1.19.33` stamps a UDP flow carried over a TCP server connection—VMess, VLESS, Trojan, AnyTLS, and Shadowsocks over UoT, sing-mux or mux.cool—with the client's TCP peer address (`listener/trojan/server.go:332`, `:346`, `:352`; `listener/sing/sing.go:106-121`, `:198`, `:206`) and passes it to `CheckPacketConn` (`adapter/outbound/direct.go:39`), which compares that TCP port against the UDP port table of open DIRECT sockets when the source IP is local to the machine (`component/loopback/detector.go:90-111`). TCP and UDP port numbers are independent, so any client on this machine (loopback, unspecified, or a local interface address) whose TCP ephemeral port happens to equal an active DIRECT UDP socket port is rejected as a loopback. Concord marks stream-carried UDP flows at the producer via `InboundInfo::tcp_carried` (`crates/proxy/src/server/packets.rs` (`serve`), `crates/proxy/src/server/vmess.rs`) and checks them against the TCP loopback table (`crates/tunnel/src/udp/session.rs` (`check_loopback`)) while keeping UDP-source port checks for UDP-carried inbounds (including native Shadowsocks UDP, TUIC and Hysteria2). `ss_uot_and_mux_mark_udp_flows_as_tcp_carried`, `tcp_carried_udp_ignores_direct_udp_port_collision` and `tcp_carried_udp_still_rejects_true_tcp_loopback` hold it. | None (behaviour, no performance effect) |
  | .mrs IP-CIDR range normalization | language-neutral | mihomo `v1.19.33` stores each range decoded from a binary `.mrs` IP-CIDR set as read (`component/cidr/ipcidr_set_bin.go:60-76`), without sorting or coalescing. Concord feeds decoded ranges through `IpCidrSet::from_ranges` (`crates/rules/src/cidr_set.rs` (`read_bin`), `crates/common/src/cidr.rs`), which sorts and merges overlapping or adjacent ranges; well-formed `.mrs` files produce the same set, while unsorted or overlapping inputs normalize their range count and re-exported prefixes. `read_bin_sorts_and_merges_unsorted_or_overlapping_ranges` holds it. | None (behaviour, no performance effect) |
@@ -40,7 +40,7 @@ index e443bd1..e857d43 100644
  | Group delay concurrency and per-probe timeout | language-neutral | mihomo `v1.19.33` `GET /group/:name/delay` probes every member concurrently under one request-wide timeout (`hub/route/groups.go:83-86`, `adapter/outboundgroup/groupbase.go:237-263`). sing-box `v1.15.0-alpha.13` caps concurrency at 10 via `batch.WithConcurrencyNum[any](10)` (`experimental/clashapi/api_meta_group.go:78-89`, `protocol/group/urltest.go:415-416`), also under one request-wide timeout so 10 leading dead members starve every queued live member until the deadline. Concord adopts sing-box's per-request cap of 10 (`crates/controller/src/routes.rs` (`GROUP_DELAY_CONCURRENCY`), matching mihomo's health-check `SetLimit(10)` at `adapter/provider/healthcheck.go:131-132` and `group::urltest::ROUND_CONCURRENCY`) while keeping `timeout` per probe (`crates/engine/src/engine/proxies.rs` (`test_delay_expecting`), preferring the longest matching health-check timeout in `crates/group/src/urltest.rs` (`configured_timeout`)): live members queued behind 10 timing-out members are still tested and report delays, at the cost that total request duration can exceed `timeout` (roughly timeouts / 10 × timeout). `group_delay_caps_concurrent_probes` and `group_delay_timeout_applies_per_probe_after_queueing` hold it. | macOS loopback (TLS HTTP proxies, `unified-delay: true`, 25 ms RTT, 2 s timeout): single 500-node group (100 timeouts) peak phys_footprint delta +2.23 MiB at cap 10 vs +38.02 MiB unbounded (24.5 s vs 2.0 s); single 100-node group (20 timeouts) +1.66 vs +7.63 MiB (5.5 s vs 2.0 s); 6 concurrent 50-node groups (10 timeouts/group) +6.05 MiB with 240/240 healthy probes succeeding vs +25.19 MiB and 204/240 unbounded (3.0 s vs 2.0 s). |
  | `simple-obfs` server streaming, `Date`, and long TLS SNI | language-neutral | mihomo `v1.19.33` reads the obfuscated HTTP request with `http.ReadRequest` and `io.ReadAll(req.Body)` (`transport/simple-obfs/http_server.go:42-65`), buffering the full `Content-Length` or decoding `Transfer-Encoding: chunked` before handing off the raw stream, and formats the 101 response `Date` with `time.Now().Format(time.RFC1123)` (`:83`, emitting the host's local timezone abbreviation). Concord matches `http.ReadRequest` request-line and header syntax in `crates/transport/src/go_request.rs` (including multi-colon host parsing under mihomo `go.mod`'s `go 1.20` where Go 1.26+ `urlstrictcolons` defaults to `0`), streams everything past the validated HTTP head directly without allocating for `Content-Length`—preventing unbounded memory growth on a forged large `Content-Length`—and rejects `Transfer-Encoding: chunked` (`crates/transport/src/simple_obfs_server.rs` (`validate_http_head`)), which real `simple-obfs` clients never send (`transport/simple-obfs/http.go:81-82`). Its 101 response `Date` always uses UTC `GMT` (RFC 9110 §5.6.7) so the server does not leak its local timezone (`rfc1123_utc`). For TLS mode, mihomo skips the SNI extension through a fixed 256-byte buffer (`transport/simple-obfs/tls_server.go:54-64`), so an SNI longer than 256 bytes leaves trailing bytes unskipped and misaligns the stream; Concord stream-skips the full 16-bit SNI length (`TlsRead::server()`). `http_server_matches_mihomo_header_validation_and_bounds_head_size`, `http_server_streams_without_buffering_huge_content_length`, `http_server_keeps_one_nginx_version_and_formats_fixed_dates` and `tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length` hold it. | None (behaviour, no performance effect) |
  | Hysteria2 stale session `open_bi` retry | language-neutral | Both Hysteria2 references return any `OpenStream()` error without clearing the cached session or retrying: `mihomo` `v1.19.33` (`adapter/outbound/hysteria2.go:92-98`) delegates to `sing-quic 20260904234848` (`hysteria2/client.go:581-594`), and `sing-box` `v1.15.0-alpha.13` delegates to `sagernet/sing-quic` (`hysteria2/client.go:627-643`). Concord intentionally retries once via the helper `crates/proxy/src/quic.rs` (`open_bi`) shared with Hysteria v1: quinn's `open_bi` waits for stream credit and errors only once the connection has terminated (`vendor/quinn/src/connection.rs:724-748`), so a request parked on or handed a closing cached session fails before any request bytes are written; forgetting only that session by pointer identity and retrying once within the remaining dial deadline recovers transparently with no duplicate application request and no wire change, matching `mihomo` Hysteria v1's permanent-error reconnect (`transport/hysteria/core/client.go:155-185`). If the retry fails or the dial deadline is already spent after the first `open_bi` error, that underlying `open_bi` error is returned; if the caller's deadline expires while waiting for stream credit on a live session, `TimedOut` is returned without forgetting it. Other QUIC outbounds without a retry in their reference do not share this helper (for example, ShadowQUIC follows `mihomo` `transport/shadowquic/client.go:97-138` and does not retry). `connect_retries_once_when_cached_session_closes_before_open_bi`, `connect_retry_does_not_evict_concurrently_replaced_session`, `connect_preserves_error_when_retry_open_bi_also_fails` and `connect_respects_dial_deadline_on_open_bi_retry_and_wait` hold it. | None (behaviour, no performance effect) |
-@@ -708,7 +702,7 @@ each row's value to the code.
+@@ -777,7 +771,7 @@ each row's value to the code.
  | `dns::resolver::DEFAULT_IPV6_WAIT` | 100 ms | B | mihomo waits 100 ms for AAAA (`dns/resolver.go:94`, config default IPv6Timeout 100 at `config/config.go:511`); Concord 100 ms matches. |
  | `dns::resolver::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = 5 s (`component/resolver/resolver.go:38`); Concord 5 s matches. |
  | `dns::system::REFRESH` | 300 s | B | mihomo re-reads system DNS servers after SystemDnsFlushTime = 5 min (`dns/system.go:16`); Concord 300 s matches. |
@@ -49,7 +49,7 @@ index e443bd1..e857d43 100644
  | `engine::dns_server::STREAM_IDLE` | 8 s | B | mihomo's DNS listener is a miekg/dns Server (`dns/server.go:126`) whose TCP idle timeout defaults to tcpIdleTimeout = 8 s (`miekg/dns@v1.1.63/client.go:17`, used at `server.go:572`); Concord 8 s matches. |
  | `engine::engine::SHUTDOWN_GRACE` | 5 s | B | How long shutdown waits for the background tasks it stopped before it logs how many still run and returns: sing-box's `StopTimeout` = 5 s (`824dbcf` `constant/timeout.go:17`), after which it warns about a service still closing (`adapter/lifecycle.go:104`, `common/taskmonitor/monitor.go:25`); its process gives up at `FatalStopTimeout` = 10 s (`cmd/sing-box/cmd_run.go:226`). Concord stops waiting at the first bound because the engine is restarted in place. What a stop leaves running is within it (C): a QUIC connection drains for 3 PTO after its close (RFC 9000 §10.2), PTO = smoothed RTT + 4 × RTT variance + 25 ms max ack delay (RFC 9002 §6.2.1), about 1 s at the 100 ms initial RTT `quic::transport_config` sets and under 5 s while RTT plus four variances stays below 1.6 s; gotatun 0.10.2's `Device::stop` aborts and joins its tasks (`device/mod.rs:279`). |
  | `engine::engine::proxies::DEFAULT_DELAY_TIMEOUT` | 5 s | B | Delay test timeout when none is given: mihomo's health check defaults timeout to 5000 ms (`adapter/provider/healthcheck.go:200-201`); Concord 5 s matches. |
-@@ -991,6 +985,7 @@ each row's value to the code.
+@@ -1052,6 +1046,7 @@ each row's value to the code.
  | `proxy::anytls::session::CHUNK_QUEUE` | 1 | B | sing-anytls holds one pending read buffer per stream and blocks the session reader until the stream takes it (`stream.go:24`, `:59-83`); mihomo uses an unbuffered pipe (`transport/anytls/pipe/io_pipe.go:209-210`). Same depth, same blocking. |
  | `proxy::anytls::session::OUT_QUEUE` | 1 | B | sing-anytls writes a frame synchronously under the session's one-slot write lock (`session.go:78`, `:446`, `:477`), as mihomo writes under connLock (`transport/anytls/session/session.go:445-447`): a writer waits for the frame before it. One queued frame, with the writer waiting for a slot, is the same back-pressure. |
  | `proxy::anytls::session::SYNACK_DEADLINE` | 3 s | B | SYNACK wait 3 s for peer version >= 2: mihomo `transport/anytls/session/session.go:148` (`util.NewDeadlineWatcher(time.Second*3, ...)`), same value and condition. |
@@ -58,7 +58,7 @@ index e443bd1..e857d43 100644
  | `proxy::dgram::stream::MAX_QUEUED` | 65536 | C | sing writes each frame synchronously (`common/uot/conn.go::WritePacket`), a backlog of one frame; one frame is at most its 2-byte length, 65535 bytes (`common/uot/conn.go:138`), so a send waits once a frame's worth is queued. |
  | `proxy::dgram::stream::MAX_READ_BUFFER` | 131072 | C | A frame carries a 2-byte length (sing `common/uot/conn.go:138`), so it is at most 65535 bytes plus its header; the read buffer doubles from INITIAL_READ_BUFFER until one fits, and the first power of two above that is 2 x 65536. |
 diff --git a/Cargo.toml b/Cargo.toml
-index e0ad50a..38bc8fb 100644
+index 0d945ac..6bca388 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -33,7 +33,7 @@ members = [
@@ -70,7 +70,7 @@ index e0ad50a..38bc8fb 100644
  
  [workspace.package]
  version = "0.1.0"
-@@ -318,6 +318,7 @@ tun-rs = { path = "vendor/tun-rs" }
+@@ -317,6 +317,7 @@ tun-rs = { path = "vendor/tun-rs" }
  quinn = { path = "vendor/quinn" }
  quinn-proto = { path = "vendor/quinn-proto" }
  shadowsocks = { path = "vendor/shadowsocks" }
@@ -1872,10 +1872,10 @@ index 6414fdc..dd43a3b 100644
  
          if !config.enable {
 diff --git a/crates/dns/src/engine.rs b/crates/dns/src/engine.rs
-index 4bb57f1..8789084 100644
+index 71d2190..12ede5a 100644
 --- a/crates/dns/src/engine.rs
 +++ b/crates/dns/src/engine.rs
-@@ -86,6 +86,10 @@ pub struct Resolver {
+@@ -88,6 +88,10 @@ pub struct Resolver {
  }
  
  impl Resolver {
@@ -1886,7 +1886,7 @@ index 4bb57f1..8789084 100644
      pub fn set_ipv6(&self, enabled: bool) {
          self.ipv6.store(enabled, Ordering::Relaxed);
          if let Some(own) = &self.own {
-@@ -110,7 +114,10 @@ impl Resolver {
+@@ -112,7 +116,10 @@ impl Resolver {
      }
  
      pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
@@ -1898,7 +1898,7 @@ index 4bb57f1..8789084 100644
      }
  
      pub fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
-@@ -118,7 +125,9 @@ impl Resolver {
+@@ -120,7 +127,9 @@ impl Resolver {
      }
  
      pub fn is_fake_broadcast_ip(&self, ip: IpAddr) -> bool {
@@ -2412,7 +2412,7 @@ index 5f4a158..b9ee8af 100644
      )
      .await;
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index cbccf33..d61a2af 100644
+index 2c27a5e..abac9e1 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -31,7 +31,6 @@ use tokio_util::task::TaskTracker;
@@ -2493,7 +2493,7 @@ index cbccf33..d61a2af 100644
              selected_file: Default::default(),
              host_credential: StdMutex::new(None),
              answered: StdMutex::new(released()),
-@@ -301,7 +305,7 @@ impl Engine {
+@@ -305,7 +309,7 @@ impl Engine {
          home.reclaim();
          self.start_mitm(&home);
          self.home.store(Some(home));
@@ -2502,7 +2502,7 @@ index cbccf33..d61a2af 100644
          Ok(())
      }
  
-@@ -337,7 +341,7 @@ impl Engine {
+@@ -341,7 +345,7 @@ impl Engine {
      }
  
      pub fn is_initialized(&self) -> bool {
@@ -2511,7 +2511,7 @@ index cbccf33..d61a2af 100644
      }
  
      pub fn sdk_version(&self) -> i32 {
-@@ -387,150 +391,6 @@ impl Engine {
+@@ -391,150 +395,6 @@ impl Engine {
          Ok(())
      }
  
@@ -2662,7 +2662,7 @@ index cbccf33..d61a2af 100644
      fn start_ntp(&self, applied: &Applied, outbounds: &Outbounds) {
          let ntp = &applied.ntp;
          if !ntp.enable || ntp.server.is_empty() || ntp.interval == 0 {
-@@ -572,9 +432,6 @@ impl Engine {
+@@ -576,9 +436,6 @@ impl Engine {
          let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
          let engine = self.clone();
          let update = async move {
@@ -2672,7 +2672,7 @@ index cbccf33..d61a2af 100644
              tracing::info!("[DNS] updateDns {value}");
              let servers: Vec<SocketAddr> = value
                  .split(',')
-@@ -587,12 +444,12 @@ impl Engine {
+@@ -591,12 +448,12 @@ impl Engine {
                      parsed
                  })
                  .collect();
@@ -2691,7 +2691,7 @@ index cbccf33..d61a2af 100644
              }
          };
          self.own.spawn_to_end(update);
-@@ -619,6 +476,10 @@ impl Engine {
+@@ -623,6 +480,10 @@ impl Engine {
          self.profile_controller.store(owned, Ordering::Relaxed);
      }
  
@@ -2702,7 +2702,7 @@ index cbccf33..d61a2af 100644
      pub async fn dns_query(&self, name: &str, qtype: &str) -> Result<QueryView, Failure> {
          let runtime = self
              .runtime()
-@@ -720,10 +581,14 @@ impl Engine {
+@@ -724,10 +585,14 @@ impl Engine {
              let mut slot = self.tun.lock().await;
              self.close_tun(&mut slot).await;
          }
@@ -2720,7 +2720,7 @@ index cbccf33..d61a2af 100644
          self.shared.rule_providers.store(None);
          if let Some(applied) = state.take() {
              applied.stop.cancel();
-@@ -747,7 +612,11 @@ impl Engine {
+@@ -751,7 +616,11 @@ impl Engine {
              );
          }
          self.tasks.reopen();
@@ -4754,7 +4754,7 @@ index 9f2ae23..e303d63 100644
 +    }
 +}
 diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
-index cc9f414..278a58a 100644
+index 639b3b0..c9f87eb 100644
 --- a/crates/engine/tests/e2e/inbounds.rs
 +++ b/crates/engine/tests/e2e/inbounds.rs
 @@ -6,6 +6,34 @@ async fn closed(port: u16) -> bool {
@@ -4792,8 +4792,8 @@ index cc9f414..278a58a 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn profile_listeners_and_tunnels_open_and_close_with_the_listeners() {
      let echo = tcp_echo().await;
-@@ -1865,3 +1893,45 @@ async fn vless_xhttp_listeners_serve_all_modes_and_rebind_after_stop() {
-     drop(bound);
+@@ -2085,3 +2113,45 @@ async fn socks5_udp_associations_isolate_tunnel_nat_and_in_user_routing() {
+ 
      rig.engine.shutdown().await;
  }
 +
@@ -4839,7 +4839,7 @@ index cc9f414..278a58a 100644
 +    rig.engine.shutdown().await;
 +}
 diff --git a/crates/engine/tests/server_interop.rs b/crates/engine/tests/server_interop.rs
-index 72252cf..f6cb14c 100644
+index e17977a..cd69e75 100644
 --- a/crates/engine/tests/server_interop.rs
 +++ b/crates/engine/tests/server_interop.rs
 @@ -24,7 +24,7 @@ use concord_test_support::tap::{Recorded, Seen, carries, tap};
@@ -4851,7 +4851,7 @@ index 72252cf..f6cb14c 100644
  use tokio::time::timeout;
  
  const PATIENCE: Duration = Duration::from_secs(10);
-@@ -952,7 +952,7 @@ fn start_mihomo(
+@@ -983,7 +983,7 @@ fn start_mihomo(
      cases: &[Case],
      ports: &[(u16, u16)],
      ech_config: &str,
@@ -4860,7 +4860,7 @@ index 72252cf..f6cb14c 100644
      let mut config = format!(
          "log-level: {}\nipv6: false\nproxies:\n",
          std::env::var("CONCORD_MIHOMO_LOG").unwrap_or_else(|_| "info".to_owned())
-@@ -973,6 +973,11 @@ fn start_mihomo(
+@@ -1004,6 +1004,11 @@ fn start_mihomo(
              case.name, case.name
          );
      }
@@ -4872,7 +4872,7 @@ index 72252cf..f6cb14c 100644
      config.push_str("rules:\n  - MATCH,DIRECT\n");
      std::fs::write(dir.join("config.yaml"), config).unwrap();
      let log = dir.join("mihomo.log");
-@@ -987,10 +992,10 @@ fn start_mihomo(
+@@ -1018,10 +1023,10 @@ fn start_mihomo(
          .stderr(Stdio::from(out))
          .spawn()
          .unwrap();
@@ -4885,7 +4885,7 @@ index 72252cf..f6cb14c 100644
  async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
      for port in ports {
          let mut listening = false;
-@@ -1015,6 +1020,34 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
+@@ -1046,6 +1051,34 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
      }
  }
  
@@ -4920,7 +4920,7 @@ index 72252cf..f6cb14c 100644
  /// What the engine logs at warning level and above: a listener that cannot be built or
  /// bound is logged only, as mihomo logs it, and the cases would then fail with no reason.
  #[derive(Clone, Default)]
-@@ -1093,7 +1126,7 @@ async fn start_concord(
+@@ -1124,7 +1157,7 @@ async fn start_concord(
      }
      config.push_str("rules:\n  - MATCH,DIRECT\n");
      std::fs::write(home.join("config.yaml"), config).unwrap();
@@ -4929,7 +4929,7 @@ index 72252cf..f6cb14c 100644
          sink: Arc::new(Quiet),
          android: false,
          platform: Arc::new(NativePlatform::new()),
-@@ -1284,7 +1317,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
+@@ -1315,7 +1348,9 @@ async fn associate(port: u16) -> std::io::Result<Association> {
          Ipv4Addr::LOCALHOST,
          u16::from_be_bytes([reply[8], reply[9]]),
      ));
@@ -4940,7 +4940,7 @@ index 72252cf..f6cb14c 100644
      Ok(Association {
          _control: control,
          socket,
-@@ -1325,6 +1360,81 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
+@@ -1356,6 +1391,81 @@ async fn socks_udp(port: u16, target: SocketAddr) -> std::io::Result<()> {
      Err(std::io::Error::other("no UDP echo"))
  }
  
@@ -5022,7 +5022,7 @@ index 72252cf..f6cb14c 100644
  /// Two associations at once, which mihomo carries over one connection to the server when
  /// the transport multiplexes, each to `targets` in turn: every reply must come back to the
  /// association that sent its datagram.
-@@ -1342,21 +1452,20 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -1373,21 +1483,20 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
                  .await?;
          }
          for (index, association) in pair.iter().enumerate() {
@@ -5053,7 +5053,7 @@ index 72252cf..f6cb14c 100644
                  answered[index] = true;
              }
          }
-@@ -1369,6 +1478,73 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
+@@ -1400,6 +1509,73 @@ async fn socks_udp_pair(port: u16, targets: [SocketAddr; 2]) -> std::io::Result<
      )))
  }
  
@@ -5127,7 +5127,7 @@ index 72252cf..f6cb14c 100644
  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
  #[ignore = "needs CONCORD_MIHOMO"]
  async fn mihomo_clients_reach_every_concord_server() {
-@@ -1423,8 +1599,13 @@ async fn mihomo_clients_reach_every_concord_server() {
+@@ -1454,8 +1630,13 @@ async fn mihomo_clients_reach_every_concord_server() {
              dials.push((*server, *client));
          }
      }
@@ -5143,7 +5143,7 @@ index 72252cf..f6cb14c 100644
      let (inner, trusted, echoed) = tls13_echo().await;
  
      let tcp = tcp_echo().await;
-@@ -2524,8 +2705,8 @@ async fn vless_decryption_negative_and_restart_recovery() {
+@@ -2557,8 +2738,8 @@ async fn vless_decryption_negative_and_restart_recovery() {
      ];
      let ports = vec![(server_port, good_port), (server_port, bad_port)];
      let client_dir = tempfile::tempdir().unwrap();
@@ -5154,7 +5154,7 @@ index 72252cf..f6cb14c 100644
  
      // 1) Negative control: wrong key must fail.
      let bad = timeout(PATIENCE, socks_tcp(bad_port, tcp, 1024)).await;
-@@ -3025,8 +3206,8 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
+@@ -3058,8 +3239,8 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
          [handshake, handshake, handshake],
      )
      .await;
@@ -5648,10 +5648,10 @@ index 5474f41..29ce022 100644
                  mesh: None,
              }),
 diff --git a/crates/inbound/src/lib.rs b/crates/inbound/src/lib.rs
-index 50ada79..1183d26 100644
+index 24787fe..cd406b0 100644
 --- a/crates/inbound/src/lib.rs
 +++ b/crates/inbound/src/lib.rs
-@@ -22,7 +22,7 @@ pub use accept::accept_loop_with;
+@@ -23,7 +23,7 @@ pub use accept::accept_loop_with;
  pub use bind::LISTEN_BACKLOG;
  pub use concord_common::serve::Protocol;
  pub use listener::{ListenerId, NamedListener, ProxyAuth, Service};
@@ -5661,10 +5661,10 @@ index 50ada79..1183d26 100644
  pub use transparent::{PlatformTransparent, TproxyDatagram, Transparent};
  
 diff --git a/crates/inbound/src/listeners.rs b/crates/inbound/src/listeners.rs
-index a5956c7..756d26d 100644
+index ef1d560..6bcb845 100644
 --- a/crates/inbound/src/listeners.rs
 +++ b/crates/inbound/src/listeners.rs
-@@ -37,7 +37,29 @@ struct PortKey {
+@@ -38,7 +38,29 @@ struct PortKey {
      sockets: Sockets,
  }
  
@@ -5702,7 +5702,7 @@ index a5956c7..756d26d 100644
  struct Want {
      id: ListenerId,
      label: String,
-@@ -134,19 +157,185 @@ impl Listeners {
+@@ -136,19 +159,185 @@ impl Listeners {
          handler: Arc<dyn FlowHandler>,
          tasks: Tasks,
      ) -> Vec<ListenError> {
@@ -5898,17 +5898,17 @@ index a5956c7..756d26d 100644
  
          let mut old = std::mem::take(&mut *running);
          let mut pending = Vec::new();
-@@ -162,7 +351,8 @@ impl Listeners {
+@@ -164,7 +353,8 @@ impl Listeners {
                  };
                  match previous.iter().position(|port| port.key == key) {
                      Some(at) => {
 -                        let port = previous.swap_remove(at);
 +                        let mut port = previous.swap_remove(at);
 +                        port.want = want.clone();
-                         let live = self.live(want, &port.assoc, &port.tasks);
+                         let live = self.live(want, key.bind.mark, &port.tasks);
                          if let (Some(current), Some(service)) =
                              (&port.endpoint, want.service.endpoint())
-@@ -187,7 +377,12 @@ impl Listeners {
+@@ -189,7 +379,12 @@ impl Listeners {
              .into_iter()
              .filter_map(|(index, key)| wants.get(index).map(|want| (want, key)))
          {
@@ -5922,7 +5922,7 @@ index a5956c7..756d26d 100644
                  Ok(port) => {
                      tracing::info!("{} proxy listening at: {}", want.label, port.local);
                      running.entry(want.id.clone()).or_default().push(port);
-@@ -266,28 +461,20 @@ impl Listeners {
+@@ -269,28 +464,20 @@ impl Listeners {
          })
      }
  
@@ -5962,7 +5962,7 @@ index a5956c7..756d26d 100644
          let local = match (tcp_local, &udp) {
              (Some(local), _) => local,
              (None, Some(udp)) => udp.local_addr()?,
-@@ -306,6 +493,17 @@ impl Listeners {
+@@ -308,6 +495,17 @@ impl Listeners {
          let mut handles = Vec::new();
          let mut endpoint = None;
          match (udp, want.service.endpoint()) {
@@ -5980,7 +5980,7 @@ index a5956c7..756d26d 100644
              (Some(socket), Some(service)) => {
                  let (current, serving) = watch::channel(Current {
                      service: service.clone(),
-@@ -321,21 +519,6 @@ impl Listeners {
+@@ -323,21 +521,6 @@ impl Listeners {
              }
              (None, _) => {}
          }
@@ -6002,7 +6002,7 @@ index a5956c7..756d26d 100644
          if let Some(listener) = tcp {
              let accept_slot = slot.clone();
              let connections = tasks.clone();
-@@ -354,6 +537,7 @@ impl Listeners {
+@@ -356,6 +539,7 @@ impl Listeners {
              )));
          }
          Ok(Port {
@@ -6010,7 +6010,7 @@ index a5956c7..756d26d 100644
              key,
              local,
              slot,
-@@ -366,6 +550,94 @@ impl Listeners {
+@@ -367,6 +551,94 @@ impl Listeners {
      }
  }
  
@@ -6105,7 +6105,7 @@ index a5956c7..756d26d 100644
  fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
      let host = resolve_host(spec.allow_lan, &spec.bind_address);
      let mut wants = Vec::new();
-@@ -472,6 +744,7 @@ async fn serve_conn(
+@@ -490,6 +762,7 @@ async fn serve_conn(
          return;
      };
      let peer = Peer {
@@ -6113,6 +6113,98 @@ index a5956c7..756d26d 100644
          src: unmap_addr(from),
          local: unmap_addr(local),
      };
+diff --git a/crates/inbound/src/socks_udp.rs b/crates/inbound/src/socks_udp.rs
+index 60fa622..0329ad9 100644
+--- a/crates/inbound/src/socks_udp.rs
++++ b/crates/inbound/src/socks_udp.rs
+@@ -1460,6 +1460,7 @@ mod tests {
+     #[tokio::test]
+     async fn continuously_readable_control_does_not_starve_deadline_or_udp_progress() {
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -1606,6 +1607,7 @@ mod tests {
+         let gate = AssocGate::new(1);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -1708,6 +1710,7 @@ mod tests {
+         let gate = AssocGate::new(1);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -1773,6 +1776,7 @@ mod tests {
+         let gate = AssocGate::new(1);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -1880,6 +1884,7 @@ mod tests {
+     #[tokio::test]
+     async fn continuous_udp_and_writable_stress_guarantees_round_robin_progress_and_control_eof() {
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -2009,6 +2014,7 @@ mod tests {
+         let gate = AssocGate::new(1);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -2170,6 +2176,7 @@ mod tests {
+         let gate = AssocGate::new(1);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -2239,6 +2246,7 @@ mod tests {
+         let gate = AssocGate::new(4);
+         let live = live_with_gate(&ListenSpec::default(), count.clone(), gate);
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -2338,6 +2346,7 @@ mod tests {
+ 
+         // Typed open error preserves Bind(io::Error) via std::error::Error::source.
+         let unbindable = Peer {
++            network: concord_common::Network::Tcp,
+             src: "203.0.113.2:40000".parse().unwrap(),
+             local: "203.0.113.1:7890".parse().unwrap(),
+         };
+@@ -2384,6 +2393,7 @@ mod tests {
+ 
+         // First association takes the single permit and succeeds.
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
+@@ -2440,6 +2450,7 @@ mod tests {
+     #[tokio::test]
+     async fn invalid_packets_do_not_claim_port_or_refresh_while_valid_packets_extend_timeout() {
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "127.0.0.1:40000".parse().unwrap(),
+             local: "127.0.0.1:7890".parse().unwrap(),
+         };
 diff --git a/crates/mitm/src/body.rs b/crates/mitm/src/body.rs
 index 70e2bdc..771d0c9 100644
 --- a/crates/mitm/src/body.rs
@@ -6681,7 +6773,7 @@ index 578fc50..3739424 100644
          Ok(stream)
      }
 diff --git a/crates/proxy/src/server/flows.rs b/crates/proxy/src/server/flows.rs
-index 19f713c..c264eeb 100644
+index ac254c8..1b9b212 100644
 --- a/crates/proxy/src/server/flows.rs
 +++ b/crates/proxy/src/server/flows.rs
 @@ -49,7 +49,7 @@ pub(super) fn tcp(
@@ -6836,7 +6928,7 @@ index 4b8765a..5da73d5 100644
                  local: "10.0.0.1:443".parse().unwrap(),
              };
 diff --git a/crates/proxy/src/server/muxcool.rs b/crates/proxy/src/server/muxcool.rs
-index c40548a..4f2e258 100644
+index 7bb70f0..bd9e803 100644
 --- a/crates/proxy/src/server/muxcool.rs
 +++ b/crates/proxy/src/server/muxcool.rs
 @@ -17,6 +17,7 @@ use tokio::io::{
@@ -6847,7 +6939,7 @@ index c40548a..4f2e258 100644
  
  use super::flows;
  use super::mux::Mux;
-@@ -78,6 +79,7 @@ pub(super) async fn serve(
+@@ -75,6 +76,7 @@ pub(super) async fn serve(
      let mut conn = Conn {
          reader: BufReader::new(reader),
          writer: Arc::new(AsyncMutex::new(writer)),
@@ -6855,7 +6947,7 @@ index c40548a..4f2e258 100644
          sessions: Arc::default(),
          budget: Arc::new(Semaphore::new(IN_FLIGHT)),
          generations: 0,
-@@ -86,7 +88,9 @@ pub(super) async fn serve(
+@@ -83,7 +85,9 @@ pub(super) async fn serve(
          cx,
          mux,
      };
@@ -6865,7 +6957,7 @@ index c40548a..4f2e258 100644
      lock(&conn.sessions).clear();
      if let Err(err) = ended {
          tracing::debug!("{}: mux.cool: {err}", conn.inbound.name);
-@@ -96,6 +100,7 @@ pub(super) async fn serve(
+@@ -93,6 +97,7 @@ pub(super) async fn serve(
  struct Conn {
      reader: BufReader<ReadHalf<BoxStream>>,
      writer: Writer,
@@ -6873,7 +6965,7 @@ index c40548a..4f2e258 100644
      sessions: Sessions,
      budget: Arc<Semaphore>,
      generations: u64,
-@@ -134,7 +139,7 @@ impl Conn {
+@@ -131,7 +136,7 @@ impl Conn {
                  }
              };
              let session = match status {
@@ -6882,7 +6974,7 @@ index c40548a..4f2e258 100644
                  STATUS_KEEP => {
                      let session = self.pipe_of(id);
                      if session.is_none() {
-@@ -180,7 +185,7 @@ impl Conn {
+@@ -177,7 +182,7 @@ impl Conn {
  
      /// A new session replaces one the client opened under the same id, as sing-vmess's
      /// map does.
@@ -6891,7 +6983,7 @@ index c40548a..4f2e258 100644
          &mut self,
          id: u16,
          network: u8,
-@@ -214,7 +219,10 @@ impl Conn {
+@@ -211,7 +216,10 @@ impl Conn {
              generation,
              _ended: ended_tx,
          };
@@ -6903,7 +6995,7 @@ index c40548a..4f2e258 100644
          let pump = Pump {
              id,
              generation,
-@@ -224,8 +232,18 @@ impl Conn {
+@@ -221,8 +229,18 @@ impl Conn {
          };
          let inbound = self.inbound.clone();
          let cx = &self.cx;
@@ -6923,7 +7015,7 @@ index c40548a..4f2e258 100644
              let mux = self.mux.nested();
              flows::tcp(
                  Box::new(near),
-@@ -236,7 +254,6 @@ impl Conn {
+@@ -233,7 +251,6 @@ impl Conn {
                  &mux,
              );
          } else {
@@ -6931,7 +7023,7 @@ index c40548a..4f2e258 100644
              let frames = AddrFrames(VMESS);
              let association = packets::serve(
                  Box::new(near),
-@@ -244,7 +261,7 @@ impl Conn {
+@@ -241,7 +258,7 @@ impl Conn {
                  frames,
                  destination.clone(),
                  inbound,
@@ -6940,7 +7032,7 @@ index c40548a..4f2e258 100644
                  cx.clone(),
              );
              cx.tasks.spawn(association);
-@@ -353,8 +370,9 @@ struct Pump {
+@@ -350,8 +367,9 @@ struct Pump {
  }
  
  impl Pump {
@@ -6952,10 +7044,10 @@ index c40548a..4f2e258 100644
          let Pump {
              id,
              generation,
-@@ -363,28 +381,30 @@ impl Pump {
+@@ -359,28 +377,30 @@ impl Pump {
+             writer,
              sessions,
          } = self;
-         let [hi, lo] = id.to_be_bytes();
 -        let run = async {
 -            let mut chunk = vec![0; CHUNK];
 -            let mut frame = Vec::with_capacity(8 + CHUNK);
@@ -6973,7 +7065,7 @@ index c40548a..4f2e258 100644
                      Ok(n) => chunk.get(..n).unwrap_or_default(),
 -                };
 -                frame.clear();
--                frame.extend_from_slice(&[0, 4, hi, lo, STATUS_KEEP, OPTION_DATA]);
+-                frame.extend_from_slice(&mux_min_frame_header(id, STATUS_KEEP, OPTION_DATA));
 -                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
 -                frame.extend_from_slice(data);
 -                if write(&writer, &frame).await.is_err() {
@@ -6981,7 +7073,7 @@ index c40548a..4f2e258 100644
                  }
 +            };
 +            frame.clear();
-+            frame.extend_from_slice(&[0, 4, hi, lo, STATUS_KEEP, OPTION_DATA]);
++            frame.extend_from_slice(&mux_min_frame_header(id, STATUS_KEEP, OPTION_DATA));
 +            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
 +            frame.extend_from_slice(data);
 +            if write(&writer, &frame).await.is_err() {
@@ -6999,7 +7091,7 @@ index c40548a..4f2e258 100644
          let Pump {
              id,
              generation,
-@@ -393,54 +413,46 @@ impl Pump {
+@@ -389,54 +409,46 @@ impl Pump {
              sessions,
          } = self;
          let [hi, lo] = id.to_be_bytes();
@@ -7025,7 +7117,7 @@ index c40548a..4f2e258 100644
 -                if VMESS.write_into(&to, &mut addr).is_err() {
 -                    return;
 -                }
--                let Ok(meta) = u16::try_from(5 + addr.len()) else {
+-                let Some(meta) = udp_meta_len(addr.len(), 0) else {
 -                    return;
 -                };
 -                let mut frame = meta.to_be_bytes().to_vec();
@@ -7052,7 +7144,7 @@ index c40548a..4f2e258 100644
              }
 -        };
 -        finish(id, generation, &writer, &sessions, run, ended).await;
-+            let Ok(meta) = u16::try_from(5 + addr.len()) else {
++            let Some(meta) = udp_meta_len(addr.len(), 0) else {
 +                break;
 +            };
 +            let mut frame = meta.to_be_bytes().to_vec();
@@ -7088,18 +7180,18 @@ index c40548a..4f2e258 100644
      let was_open = {
          let mut sessions = lock(sessions);
          let own = sessions
-@@ -451,8 +463,8 @@ async fn finish(
+@@ -447,8 +459,8 @@ async fn finish(
          }
          own
      };
 -    if was_open {
--        let _ = write(writer, &close_frame(id, false)).await;
-+    if was_open && writer.write_all(&close_frame(id, false)).await.is_ok() {
+-        let _ = write(writer, &close_frame(id, CloseKind::Normal)).await;
++    if was_open && writer.write_all(&close_frame(id, CloseKind::Normal)).await.is_ok() {
 +        let _ = writer.flush().await;
      }
  }
  
-@@ -538,6 +550,7 @@ mod tests {
+@@ -542,6 +554,7 @@ mod tests {
              tasks: Tasks::default(),
          });
          let peer = Peer {
@@ -7107,7 +7199,7 @@ index c40548a..4f2e258 100644
              src: "10.0.0.2:4000".parse().unwrap(),
              local: "10.0.0.1:443".parse().unwrap(),
          };
-@@ -766,8 +779,7 @@ mod tests {
+@@ -770,8 +783,7 @@ mod tests {
          let (mut client, server) = tokio::io::duplex(64);
          let (read, write) = split(Box::new(server) as BoxStream);
          let writer: Writer = Arc::new(AsyncMutex::new(write));
@@ -7117,7 +7209,7 @@ index c40548a..4f2e258 100644
          assert!(lock(&sessions).get(&1).is_some_and(|s| s.generation == 2));
          drop((read, writer));
          let mut sent = Vec::new();
-@@ -775,6 +787,48 @@ mod tests {
+@@ -779,6 +791,48 @@ mod tests {
          assert!(sent.is_empty(), "{sent:?}");
      }
  
@@ -7146,7 +7238,7 @@ index c40548a..4f2e258 100644
 +            payload.len()
 +        );
 +        drop(end);
-+        let next = close_frame(2, false);
++        let next = close_frame(2, CloseKind::Normal);
 +        let write_next = tokio::spawn(async move { write(&writer, &next).await.unwrap() });
 +
 +        let mut received = vec![0; payload.len() + next.len()];
@@ -7366,7 +7458,7 @@ index 51930fa..bf8a7b6 100644
      async fn a_stopped_listener_frees_its_port_while_a_udp_reply_is_kept() {
          let running = running();
 diff --git a/crates/proxy/src/server/vless.rs b/crates/proxy/src/server/vless.rs
-index 2538479..8ac7805 100644
+index f2ec382..f7976a1 100644
 --- a/crates/proxy/src/server/vless.rs
 +++ b/crates/proxy/src/server/vless.rs
 @@ -368,6 +368,7 @@ mod tests {
@@ -7377,14 +7469,22 @@ index 2538479..8ac7805 100644
              src: "10.0.0.2:4000".parse().unwrap(),
              local: "10.0.0.1:443".parse().unwrap(),
          };
+@@ -427,6 +428,7 @@ mod tests {
+             tasks: concord_common::Tasks::default(),
+         });
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "10.0.0.2:4001".parse().unwrap(),
+             local: "10.0.0.1:443".parse().unwrap(),
+         };
 diff --git a/crates/proxy/src/server/vmess.rs b/crates/proxy/src/server/vmess.rs
-index 81ffef6..9de71c1 100644
+index 05b72f1..6fbb3b4 100644
 --- a/crates/proxy/src/server/vmess.rs
 +++ b/crates/proxy/src/server/vmess.rs
-@@ -267,12 +267,8 @@ impl Conn for Vmess {
-                 (CMD_UDP, Some(dst)) => {
-                     let packet_addr = matches!(&dst, Address::Domain(host, _) if host.as_str() == PACKET_ADDR_MAGIC);
-                     let session = Arc::new(VmessPackets::new(stream, dst, packet_addr));
+@@ -179,12 +179,8 @@ impl Conn for Vmess {
+                         VmessPacketMode::Fixed(dst)
+                     };
+                     let session = Arc::new(VmessPackets::new(stream, mode));
 -                    cx.tasks.spawn(packets::serve_session(
 -                        session,
 -                        inbound.over_tcp(),
@@ -7394,8 +7494,16 @@ index 81ffef6..9de71c1 100644
 +                    cx.tasks
 +                        .spawn(packets::serve_session(session, inbound, peer, cx.clone()));
                  }
-                 _ => {
+                 RequestTarget::Mux => {
                      let session =
+@@ -607,6 +603,7 @@ mod tests {
+             tasks: Tasks::default(),
+         });
+         let peer = Peer {
++            network: concord_common::Network::Tcp,
+             src: "10.0.0.2:4000".parse().unwrap(),
+             local: "10.0.0.1:443".parse().unwrap(),
+         };
 diff --git a/crates/proxy/src/shadowquic/mod.rs b/crates/proxy/src/shadowquic/mod.rs
 index b187fa1..f848c05 100644
 --- a/crates/proxy/src/shadowquic/mod.rs
@@ -7498,10 +7606,10 @@ index 7f94ba5..9d86199 100644
      wait_task_finished(&second.tasks[1]).await;
      assert!(
 diff --git a/crates/proxy/src/tailscale/launch.rs b/crates/proxy/src/tailscale/launch.rs
-index 2d9b359..4bebac6 100644
+index c638ce1..7be6320 100644
 --- a/crates/proxy/src/tailscale/launch.rs
 +++ b/crates/proxy/src/tailscale/launch.rs
-@@ -164,7 +164,7 @@ impl<N: NodeOps> Launch<N> {
+@@ -189,7 +189,7 @@ impl<N: NodeOps> Launch<N> {
              let current_phase = phase.borrow_and_update().clone();
              let current_ready = ready.borrow_and_update().clone();
              match current_phase {
@@ -7510,7 +7618,7 @@ index 2d9b359..4bebac6 100644
                      return Err(io::Error::new(
                          io::ErrorKind::PermissionDenied,
                          format!("tailscale node needs login: visit {url}"),
-@@ -172,10 +172,9 @@ impl<N: NodeOps> Launch<N> {
+@@ -197,10 +197,9 @@ impl<N: NodeOps> Launch<N> {
                  }
                  Phase::Failed(why) => return Err(io::Error::other(why)),
                  Phase::Starting => {}
@@ -7523,29 +7631,30 @@ index 2d9b359..4bebac6 100644
                      {
                          return Ok(tunnel);
                      }
-@@ -250,10 +249,11 @@ impl<N: NodeOps> ActiveStack<N> {
-         bridge: Arc<Bridge>,
+@@ -277,10 +276,12 @@ impl<N: NodeOps> ActiveStack<N> {
          node: Arc<NodeSlot<N>>,
+         rx: Box<dyn DirectRx>,
          addrs: Vec<IpAddr>,
 +        generation: u64,
          tasks: &Tasks,
          launch: &CancellationToken,
      ) -> Self {
--        let (tunnel, handles) = Tunnel::wire(bridge, node, addrs, tasks, launch);
-+        let (tunnel, handles) = Tunnel::wire(bridge, node, addrs, generation, tasks, launch);
+-        let (tunnel, send, rx_return) = Tunnel::wire(bridge, node, rx, addrs, tasks, launch);
++        let (tunnel, send, rx_return) =
++            Tunnel::wire(bridge, node, rx, addrs, generation, tasks, launch);
          ActiveStack {
              tunnel,
-             tasks: handles,
-@@ -308,7 +308,7 @@ async fn supervise<N: NodeOps>(
+             send,
+@@ -376,7 +377,7 @@ async fn supervise<N: NodeOps>(
          let phase = watching.borrow_and_update().clone();
          match phase {
              Phase::Starting => {}
 -            Phase::NeedsLogin(_) => {
 +            Phase::NeedsLogin(..) => {
-                 if drop_active(&mut active, &ready_tx).await {
-                     if stop.is_cancelled() {
-                         break;
-@@ -317,10 +317,10 @@ async fn supervise<N: NodeOps>(
+                 match drop_active(&mut active, &ready_tx, &mut rx_slot, swap_grace).await {
+                     Handover::Idle => {}
+                     Handover::Returned => {
+@@ -396,10 +397,10 @@ async fn supervise<N: NodeOps>(
                  }
              }
              Phase::Failed(_) => break,
@@ -7558,17 +7667,18 @@ index 2d9b359..4bebac6 100644
 +                    .as_ref()
 +                    .is_some_and(|current| current.tunnel.matches(&addrs, generation));
                  if !matches {
-                     if drop_active(&mut active, &ready_tx).await {
-                         if stop.is_cancelled() {
-@@ -331,8 +331,14 @@ async fn supervise<N: NodeOps>(
-                     if stop.is_cancelled() {
+                     match drop_active(&mut active, &ready_tx, &mut rx_slot, swap_grace).await {
+                         Handover::Idle => {}
+@@ -429,8 +430,15 @@ async fn supervise<N: NodeOps>(
+                         stop.cancel();
                          break;
-                     }
+                     };
 -                    let next =
--                        ActiveStack::wire(bridge.clone(), node.clone(), addrs, &tasks, &stop);
+-                        ActiveStack::wire(bridge.clone(), node.clone(), rx, addrs, &tasks, &stop);
 +                    let next = ActiveStack::wire(
 +                        bridge.clone(),
 +                        node.clone(),
++                        rx,
 +                        addrs,
 +                        generation,
 +                        &tasks,
@@ -7577,7 +7687,7 @@ index 2d9b359..4bebac6 100644
                      ready_tx.send_replace(Some(next.tunnel.clone()));
                      active = Some(next);
                  }
-@@ -560,14 +566,14 @@ mod tests {
+@@ -759,14 +767,14 @@ pub(super) mod tests {
          launch
              .bridge
              .event(Event::LoginUrl("https://login.test/reauth2"));
@@ -7595,19 +7705,19 @@ index 2d9b359..4bebac6 100644
          assert!(!state.dropped.load(Ordering::SeqCst));
  
          launch.close();
-@@ -585,6 +591,7 @@ mod tests {
-             launch.bridge.clone(),
-             launch.node.clone(),
+@@ -788,6 +796,7 @@ pub(super) mod tests {
+                 log: Arc::new(HandoverLog::default()),
+             }),
              vec![IpAddr::from([100, 64, 0, 2])],
 +            0,
              &tracked.tasks,
              &launch.stop,
          );
 diff --git a/crates/proxy/src/tailscale/tunnel.rs b/crates/proxy/src/tailscale/tunnel.rs
-index 59b267b..834b56c 100644
+index d125986..337c61a 100644
 --- a/crates/proxy/src/tailscale/tunnel.rs
 +++ b/crates/proxy/src/tailscale/tunnel.rs
-@@ -32,11 +32,20 @@ const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
+@@ -31,11 +31,20 @@ const LOOKUP_TIMEOUT: Duration = DNS_TIMEOUT;
  pub(super) enum Phase {
      #[default]
      Starting,
@@ -7630,7 +7740,7 @@ index 59b267b..834b56c 100644
  /// Where the node's answer to one DNS query goes.
  type DnsAnswer = oneshot::Sender<io::Result<Vec<u8>>>;
  
-@@ -138,7 +147,12 @@ impl Host for Bridge {
+@@ -137,7 +146,12 @@ impl Host for Bridge {
                          url: url.to_string(),
                      });
                  }
@@ -7644,7 +7754,7 @@ index 59b267b..834b56c 100644
              }
              Event::State(state) => {
                  tracing::info!("[Tailscale]({}) state: {state}", self.name);
-@@ -146,7 +160,9 @@ impl Host for Bridge {
+@@ -145,7 +159,9 @@ impl Host for Bridge {
              Event::Addrs(json) => {
                  let addrs = parse_addrs(json);
                  *lock(&self.complaint) = None;
@@ -7655,7 +7765,7 @@ index 59b267b..834b56c 100644
              }
              Event::Log(line) => tracing::info!("[Tailscale]({}) {line}", self.name),
              Event::Debug(line) => tracing::debug!("[Tailscale]({}) {line}", self.name),
-@@ -210,6 +226,7 @@ pub(super) struct Tunnel<N: NodeOps = Node> {
+@@ -209,6 +225,7 @@ pub(super) struct Tunnel<N: NodeOps = Node> {
      node: Arc<NodeSlot<N>>,
      bridge: Arc<Bridge>,
      addrs: Vec<IpAddr>,
@@ -7664,13 +7774,13 @@ index 59b267b..834b56c 100644
      driver: StackDriver,
  }
 @@ -229,6 +246,7 @@ impl<N: NodeOps> Tunnel<N> {
-         bridge: Arc<Bridge>,
          node: Arc<NodeSlot<N>>,
+         rx: Box<dyn DirectRx>,
          addrs: Vec<IpAddr>,
 +        login_generation: u64,
          tasks: &Tasks,
          launch: &CancellationToken,
-     ) -> (Arc<Self>, [tokio::task::JoinHandle<()>; 2]) {
+     ) -> (Arc<Self>, tokio::task::JoinHandle<()>, RxReturn) {
 @@ -246,6 +264,7 @@ impl<N: NodeOps> Tunnel<N> {
              node,
              bridge,
@@ -7679,7 +7789,7 @@ index 59b267b..834b56c 100644
              stop: launch.child_token(),
              driver: wired.driver,
          });
-@@ -277,6 +296,10 @@ impl<N: NodeOps> Tunnel<N> {
+@@ -276,6 +295,10 @@ impl<N: NodeOps> Tunnel<N> {
          })
      }
  
@@ -7690,7 +7800,7 @@ index 59b267b..834b56c 100644
      pub(super) fn addrs(&self) -> &[IpAddr] {
          &self.addrs
      }
-@@ -409,7 +432,7 @@ mod tests {
+@@ -400,7 +423,7 @@ mod tests {
          );
          assert_eq!(
              *phase.borrow(),
@@ -7741,10 +7851,10 @@ index 695c89a..647c547 100644
          mesh: None,
      }
 diff --git a/crates/proxy/tests/ss_server_clock.rs b/crates/proxy/tests/ss_server_clock.rs
-index 6bc734f..5e02d59 100644
+index c4b036e..6f1ec93 100644
 --- a/crates/proxy/tests/ss_server_clock.rs
 +++ b/crates/proxy/tests/ss_server_clock.rs
-@@ -120,7 +120,15 @@ async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
+@@ -118,7 +118,15 @@ async fn serves_stream(protocol: &Protocol, wire: &[u8]) -> bool {
      let stream = protocol.stream.clone().unwrap();
      tokio::time::timeout(
          Duration::from_secs(10),
@@ -10345,7 +10455,7 @@ index 2c35aaa..f28ef1b 100644
          conn: 0,
          dst: target(),
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 2d62536..75e6d82 100644
+index e1a5a5f..6dbe27f 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -10,7 +10,7 @@ deliberate differences, what is left out, and what is supported only in part.
@@ -10365,7 +10475,7 @@ index 2d62536..75e6d82 100644
  | UDP routing | The first packet from a source decides the route for all its destinations | Each destination is routed by the rules; flows that reach one outbound share its session, so the external mapping stays endpoint-independent. Single-destination protocols such as plain VMess are the exception |
  | Streams a client holds open on a `tuic` or `hysteria2` listener | No limit | 1024 in each direction at once; only streams open at the same time count, so a client that closes its streams opens any number over time |
  | The certificate a `tuic` or `hysteria2` listener with neither `certificate` nor `private-key` signs for itself | A new one each time the listener is built, so a reload changes it | Kept across reloads under the listener's name, so a client that pinned it still connects |
-@@ -55,7 +56,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+@@ -56,7 +57,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
  | A `CONNECT` to a `hysteria2` `masquerade` reverse proxy | Forwarded upstream as `CONNECT /`, and the upstream's answer relayed | 502 without dialling: a request that has not authenticated opens nothing upstream, and a browser sends no `CONNECT` to the site |
  | A `hysteria2` `masquerade` reverse proxy's protocol to the upstream | HTTP/2 where an `https://` upstream offers it (`ForceAttemptHTTP2`), else HTTP/1.1 | HTTP/1.1 only: a prober does not see the upstream's protocol, and an upstream that speaks only HTTP/2 answers 502 |
  | `vless` `xhttp-config` pre-auth sessions and duplicate `GET` | Pre-auth sessions have no count or byte cap (unconnected orphans reaped after 30 s) and a second `GET` for a live `session_id` starts a competing reader on the same `UploadQueue` | Sessions prior to inner VLESS header authentication share a 32 MiB per-listener pre-auth budget (2 KiB per-session accounting, at most 16,384 pre-auth sessions), evicting the oldest pre-auth session FIFO when full rather than rejecting new sessions, and releasing their quota once VLESS authentication succeeds; a second `GET` on an already-connected `session_id` returns `409 Conflict` |
@@ -10374,7 +10484,7 @@ index 2d62536..75e6d82 100644
  | `IP-ASN` and `SRC-IP-ASN` without `ASN.mmdb` | The apply downloads the file and fails if the download does | The apply goes ahead; the rules match nothing until the file, fetched in the background and retried, loads, and a `NOT` around one does not turn that into a match |
  | `dns.fake-ip-filter` left out | `dns.msftnsci.com`, `www.msftnsci.com` and `www.msftconnecttest.com`; the first two misspell the domain of Windows' connectivity check, so they never match it | `dns.msftncsi.com`, `www.msftncsi.com` and `www.msftconnecttest.com`, so the check gets a real address |
  | `profile.store-fake-ip` | Persists each new mapping to `cache.db` (bbolt) immediately on allocation with no entry cap, and writes the cursor on shutdown | Keeps at most 65,536 entries per pool in memory and persists `fake-ip.cache` / `fake-ip6.cache` as a framed snapshot-plus-append log (`CFI2`, reading legacy `CFI1` files). New allocations are coalesced over a fixed 30 s window from the first dirty change, appended with `fdatasync`, and compacted once appended deltas exceed the snapshot size and on graceful shutdown or reload. If the process is killed abruptly (including an Android low-memory kill), up to the last 30 s of newly allocated mappings can be lost and hit-only LRU recency since the last compaction reverts to the last snapshot's order; after restart those domains receive new fake IPs, and applications holding cached old fake IPs recover once their DNS cache expires |
-@@ -73,7 +74,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+@@ -74,7 +75,7 @@ mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
  | `iptables` | Installs redirect rules on Linux | Ignored with a warning; Concord does not run as a Linux router |
  | `dns.append-system` | Not a key | A Concord key: `true` puts `system://` last in `nameserver` unless the list already has it, after the MITM modules have edited the list, so a module that replaces the list keeps it. An app sets it for its user |
  | Picking a dead `fallback` member | Stores the pick, then tests the member; a connection during the test drops the pick (`adapter/outboundgroup/fallback.go:105-145`) | Stores the pick, then tests the member; a connection during the test uses another member, and the pick stays until the test decides |
