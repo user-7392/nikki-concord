@@ -218,7 +218,7 @@ index 41e008f..f3fc910 100644
  
  /// Why a config could not be applied. Only the text reaches the host, as the failure message.
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 7b21fe8..0ca7c95 100644
+index c8bbc0a..cdc4869 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -254,6 +254,8 @@ impl Engine {
@@ -230,7 +230,7 @@ index 7b21fe8..0ca7c95 100644
          };
          Arc::new(Engine {
              home: ArcSwapOption::empty(),
-@@ -367,6 +369,154 @@ impl Engine {
+@@ -371,6 +373,154 @@ impl Engine {
          concord_platform::release_free_memory();
      }
  
