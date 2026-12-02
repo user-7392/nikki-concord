@@ -586,20 +586,17 @@ msgstr "CNIPv6（IPv6）来源"
 msgid "Mainland IP Lists"
 msgstr "大陆 IP 列表"
 
-msgid "Daily update time"
-msgstr "每日更新时间"
-
 msgid "Save update schedule"
 msgstr "保存更新计划"
 
-msgid "Update mainland IP lists daily"
-msgstr "每日更新大陆 IP 列表"
+msgid "Scheduled Mainland IP Updates"
+msgstr "定时更新大陆 IP 列表"
 
-msgid "Router local time"
-msgstr "路由器本地时间"
+msgid "Cron expression (router local time)"
+msgstr "Cron 表达式（路由器本地时间）"
 
-msgid "Select a daily update time."
-msgstr "请选择每日更新时间。"
+msgid "Enter a five-field Cron expression."
+msgstr "请输入五段式 Cron 表达式。"
 
 msgid "Update schedule saved."
 msgstr "已保存更新计划。"

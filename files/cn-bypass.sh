@@ -25,13 +25,48 @@ valid_time() {
     printf '%s\n' "$1" | grep -Eq '^([01][0-9]|2[0-3]):[0-5][0-9]$'
 }
 
+normalize_cron() {
+    [ "${#1}" -le 256 ] || return 1
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        BEGIN {
+            split("jan feb mar apr may jun jul aug sep oct nov dec", months)
+            split("sun mon tue wed thu fri sat", days)
+            for (i = 1; i <= 12; i++) names[4, months[i]] = i
+            for (i = 1; i <= 7; i++) names[5, days[i]] = i - 1
+        }
+        function value(s, field) {
+            if (s ~ /^[0-9][0-9]?$/) return s + 0
+            s = tolower(s)
+            return (field, s) in names ? names[field, s] : -1
+        }
+        function valid(field, lowest, highest, column,    items, parts, bounds, n, i, p, b, j, number) {
+            n = split(field, items, ",")
+            for (i = 1; i <= n; i++) {
+                p = split(items[i], parts, "/")
+                if (p > 2 || (p == 2 && (parts[2] !~ /^[0-9]+$/ || parts[2] < 1 || parts[2] > 2147483647)))
+                    return 0
+                if (parts[1] == "*") continue
+                b = split(parts[1], bounds, "-")
+                if (b < 1 || b > 2) return 0
+                for (j = 1; j <= b; j++) {
+                    number = value(bounds[j], column)
+                    if (number < lowest || number > highest) return 0
+                }
+            }
+            return n > 0
+        }
+        NR != 1 || NF != 5 || $0 !~ /^[0-9a-zA-Z*,\/[:blank:]-]+$/ { invalid = 1; next }
+        valid($1, 0, 59, 1) && valid($2, 0, 23, 2) && valid($3, 1, 31, 3) &&
+        valid($4, 1, 12, 4) && valid($5, 0, 6, 5) { cron = $1 " " $2 " " $3 " " $4 " " $5 }
+        END { if (invalid || !length(cron)) exit 1; print cron }
+    '
+}
+
 cron_lines() {
     [ -f "$crontab" ] || return 0
     awk -v path="$script" -v legacy="$legacy" -v marker="$marker" -v mode="$1" '
         index($0, marker) && ($6 == path || $6 == legacy) {
-            if (mode == "time" && $1 ~ /^[0-9][0-9]?$/ && $2 ~ /^[0-9][0-9]?$/ &&
-                $1 < 60 && $2 < 24 && $3 == "*" && $4 == "*" && $5 == "*")
-                printf "%02d:%02d\n", $2, $1
+            if (mode == "cron") { print $1, $2, $3, $4, $5; exit }
             next
         }
         mode == "keep" { print }
@@ -39,8 +74,13 @@ cron_lines() {
 }
 
 status() {
-    time=$(cron_lines time | head -n 1)
-    printf '{"source":"%s","time":"%s"}\n' "$source_url" "$time"
+    cron=$(normalize_cron "$(cron_lines cron)" || :)
+    time=$(printf '%s\n' "$cron" | awk '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 == "*" && $4 == "*" && $5 == "*" {
+            printf "%02d:%02d", $2, $1
+        }
+    ')
+    printf '{"source":"%s","cron":"%s","time":"%s"}\n' "$source_url" "$cron" "$time"
 }
 
 schedule() (
@@ -48,10 +88,17 @@ schedule() (
     exec 6>>"$cron_lock"
     flock -x 6
     if [ "$requested" = migrate ]; then
-        requested=$(cron_lines time | head -n 1)
+        requested=$(normalize_cron "$(cron_lines cron)" || :)
         [ -n "$requested" ] || exit 0
     fi
-    [ "$requested" = off ] || valid_time "$requested" || fail 'Invalid update time'
+    if valid_time "$requested"; then
+        minute=${requested#*:}
+        hour=${requested%:*}
+        requested="${minute#0} ${hour#0} * * *"
+    fi
+    if [ "$requested" != off ]; then
+        requested=$(normalize_cron "$requested") || fail 'Invalid Cron expression'
+    fi
     mkdir -p "$(dirname "$crontab")"
     work=$(mktemp -d "$(dirname "$crontab")/.nikkic-cn-cron.XXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -59,9 +106,7 @@ schedule() (
     if [ -f "$crontab" ]; then cp -p "$crontab" "$work/previous"; fi
     cron_lines keep > "$work/next"
     if [ "$requested" != off ]; then
-        minute=${requested#*:}
-        hour=${requested%:*}
-        printf '%s %s * * * %s %s\n' "${minute#0}" "${hour#0}" "$script" "$marker" >> "$work/next"
+        printf '%s %s %s\n' "$requested" "$script" "$marker" >> "$work/next"
     fi
     if { [ ! -f "$crontab" ] && [ ! -s "$work/next" ]; } ||
         cmp -s "$work/next" "$crontab"; then

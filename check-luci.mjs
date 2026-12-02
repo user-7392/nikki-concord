@@ -13,6 +13,33 @@ console.log('PASS bundled Zashboard entry point, application bundle and runtime 
 const menu = JSON.parse(await readFile(root + '/usr/share/luci/menu.d/luci-app-nikkic.json'));
 const acl = JSON.parse(await readFile(root + '/usr/share/rpcd/acl.d/luci-app-nikkic.json'));
 assert.equal(menu['admin/services/nikkic'].title, 'Nikki Concord');
+const configAction = menu['admin/services/nikkic/config'].action;
+const configTemplate = configAction.type === 'template'
+    ? await readFile(root + '/usr/share/ucode/luci/template/' + configAction.path + '.ut', 'utf8')
+    : '';
+const bootScripts = Array.from(configTemplate.matchAll(/<script>([\s\S]*?)<\/script>/g), (match) => match[1]);
+function hiddenBeforeViewLoad(readMode) {
+    const classes = new Set();
+    const document = { body: { classList: { add: (name) => classes.add(name) } } };
+    const storage = { getItem: (key) => key === 'nikkic_ui_mode' ? readMode() : null };
+    let hiddenAtLoad = false;
+    const L = {
+        require() {
+            hiddenAtLoad = classes.has('nk-hide-cbi-actions');
+            return new Promise(() => {});
+        },
+    };
+    for (const script of bootScripts)
+        new Function('localStorage', 'document', 'L', script)(storage, document, L);
+    return hiddenAtLoad &&
+        /\.nk-hide-cbi-actions #tabmenu[^{}]*\{[^{}]*display\s*:\s*none\s*!important/.test(configTemplate);
+}
+assert.equal(hiddenBeforeViewLoad(() => 'modern'), true,
+    'opening the Nikki Concord menu in modern mode must hide native tabs before LuCI loads the view');
+assert.equal(hiddenBeforeViewLoad(() => null), false, 'classic mode must show native tabs');
+assert.equal(hiddenBeforeViewLoad(() => { throw new Error('storage unavailable'); }), false);
+assert.match(configTemplate, /instantiateView\(['"]nikkic\/app['"]\)/);
+console.log('PASS Nikki Concord menu hides native tabs before the modern view loads');
 assert.deepEqual(acl['luci-app-nikkic'].read.uci, ['nikkic']);
 assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('config_warnings'));
 assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('check_update'));
@@ -636,7 +663,7 @@ proxyButtons.at(-2)[1]();
 proxyButtons.at(-1)[1]();
 assert.equal(tsnetRenders, 2, 'reopening Tailscale refreshes its status after leaving the tab');
 console.log('PASS both Proxy Config views put Tailscale after Misc');
-assert.match(modernProxy, /cnBypass\.render\(\)/);
+assert.match(modernProxy, /cnBypass\.render\(true\)/);
 assert.match(classicProxy, /'bypass',\s*form\.DummyValue,\s*'_cn_bypass_sources'/);
 assert.match(classicProxy, /renderWidget\s*=\s*function\s*\(\)\s*\{\s*return cnBypass\.render\(\);\s*\}/);
 assert.ok(acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('cn_bypass_status'));
@@ -644,15 +671,15 @@ assert.ok(acl['luci-app-nikkic'].write.ubus['luci.nikkic'].includes('cn_bypass_s
 assert.ok(!acl['luci-app-nikkic'].read.ubus['luci.nikkic'].includes('cn_bypass_schedule'));
 const cnBypassSrc = await readFile(resources + '/tools/nikkic-cn-bypass.js', 'utf8');
 const cnNodes = [];
-const cnTimes = [];
+const cnSchedules = [];
 const cnSource = 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list';
 const cnBypass = new Function('baseclass', 'nikkic', 'E', '_', cnBypassSrc)(
     { extend: (options) => options },
     {
-        cnBypassStatus: async () => ({ ok: true, time: '05:23', source: cnSource }),
-        cnBypassSchedule: async (time) => {
-            cnTimes.push(time);
-            return { ok: true, time: time === 'off' ? '' : time, source: cnSource };
+        cnBypassStatus: async () => ({ ok: true, cron: '23 5 * * *', source: cnSource }),
+        cnBypassSchedule: async (cron) => {
+            cnSchedules.push(cron);
+            return { ok: true, cron: cron === 'off' ? '' : cron, source: cnSource };
         }
     },
     (tag, attrs, children) => {
@@ -662,25 +689,34 @@ const cnBypass = new Function('baseclass', 'nikkic', 'E', '_', cnBypassSrc)(
     },
     (message) => message
 );
-cnBypass.render();
+cnBypass.render(true);
 await Promise.resolve();
 assert.deepEqual(cnNodes.filter((n) => n.tag === 'a').map((n) => n.href), [cnSource, cnSource]);
 const cnToggle = cnNodes.find((n) => n.attrs?.type === 'checkbox');
-const cnTime = cnNodes.find((n) => n.attrs?.type === 'time');
+const cnCron = cnNodes.find((n) => n.attrs?.type === 'text');
 const cnSave = cnNodes.find((n) => n.tag === 'button');
 assert.equal(cnToggle.checked, true);
-assert.equal(cnTime.value, '05:23');
-cnTime.value = '25:00';
+assert.equal(cnCron.value, '23 5 * * *');
+assert.equal(cnToggle.attrs.class, 'nk-check');
+assert.equal(cnCron.attrs.class, 'nk-input nk-mono');
+assert.equal(cnSave.attrs.class, 'nk-btn nk-btn-primary');
+cnCron.value = '25:00';
 await cnSave.attrs.click();
-assert.deepEqual(cnTimes, []);
-cnTime.value = '03:07';
+assert.deepEqual(cnSchedules, []);
+cnCron.value = ' 7 3 * * Mon,Fri ';
 await cnSave.attrs.click();
 cnToggle.checked = false;
 cnToggle.attrs.change();
-assert.equal(cnTime.disabled, true);
+assert.equal(cnCron.disabled, true);
 await cnSave.attrs.click();
-assert.deepEqual(cnTimes, ['03:07', 'off']);
-console.log('PASS both LuCI bypass tabs show sources and share a validated daily schedule');
+assert.deepEqual(cnSchedules, ['7 3 * * Mon,Fri', 'off']);
+cnNodes.length = 0;
+cnBypass.render();
+await Promise.resolve();
+assert.equal(cnNodes.find((n) => n.attrs?.type === 'checkbox').attrs.class, '');
+assert.equal(cnNodes.find((n) => n.attrs?.type === 'text').value, '23 5 * * *');
+assert.match(cnNodes.find((n) => n.tag === 'button').attrs.class, /cbi-button/);
+console.log('PASS both LuCI bypass tabs share a Cron schedule and use their own controls');
 
 
 assert.doesNotMatch(modernAppSrc, /env_go_max_procs|test_profile/);

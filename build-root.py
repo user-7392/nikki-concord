@@ -1759,7 +1759,7 @@ const methods = {
         args: { time: 'time' },
         call: function(req) {
             const time = req.args?.time;
-            if (type(time) != 'string' || (time != 'off' && (length(time) != 5 || !match(time, /^([01][0-9]|2[0-3]):[0-5][0-9]$/))))
+            if (type(time) != 'string' || length(time) > 256)
                 return { ok: false };
             return cn_bypass_command('schedule ' + shell_quote(time));
         }
@@ -2050,7 +2050,11 @@ const callDeleteProfile = rpc.declare({
             text = replace_once(text, "return this.writefile(this.appLogPath, '');", "return this.action('clear-app-log');")
             text = replace_once(text, "return this.writefile(this.coreLogPath, '');", "return this.action('clear-core-log');")
         elif source.name == "luci-app-nikki.json" and "menu.d" in dest:
-            text = text.replace('"title": "Nikki"', '"title": "Nikki Concord"')
+            menu = json.loads(text)
+            menu["admin/services/nikkic"]["title"] = "Nikki Concord"
+            menu["admin/services/nikkic/config"]["action"] = {"type": "template", "path": "nikkic/config"}
+            text = json.dumps(menu, indent=4) + "\n"
+            put("usr/share/ucode/luci/template/nikkic/config.ut", project / "files/luci/config.ut")
         elif source.name == "luci-app-nikki.json" and "acl.d" in dest:
             acl = json.loads(text)["luci-app-nikkic"]
             acl["read"]["ubus"] = {"luci.nikkic": ["version", "status", "profile", "get_identifiers", "config_warnings", "check_update", "upgrade_status", "overview", "profile_stats", "yaml_defaults", "tailscale_status", "cn_bypass_status"]}

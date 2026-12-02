@@ -359,7 +359,7 @@ const proxySpec = {
                     ]},
                     { key: 'bypass_dscp', label: _('Bypass DSCP'), type: 'chips', list: true, placeholder: '0-63' },
                     { key: 'bypass_fwmark', label: _('Bypass FWMark'), type: 'chips', list: true, placeholder: '0x...' }
-                ], ctx), cnBypass.render()]);
+                ], ctx), cnBypass.render(true)]);
             }
             if (id === 'tailscale') {
                 const panel = E('div', { 'role': 'status' }, _('Loading…'));
