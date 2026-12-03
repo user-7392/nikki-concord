@@ -55,7 +55,7 @@ The comparison below records RSS, request completion, and throughput for both de
 
 ## Notes
 
-Full protocol and field list: [Concord compatibility](https://github.com/concord-net/concord/blob/9f05d4eadfce44be2d14c05be603c297b2157dd3/docs/compatibility.md).
+Full protocol and field list: [Concord compatibility](https://github.com/concord-net/concord/blob/9c417da522cd7931714fc1e86205816c9cd49002/docs/compatibility.md).
 
 - **Tailscale outbound**: In either LuCI interface, open Proxy Config → Tailscale to download and enable the component. The component is a separate download and uses the same package variant. Toggling the setting restarts a running service. Enabling Tailscale preloads the verified library when Concord starts. A YAML `type: tailscale` node starts on first use. If an upgrade changes the component checksum, download the matching component from the same settings panel. Build the component with a musl C compiler and `CONCORD_TSNET_MUSL=1 crates/tsnet/go/build.sh`. Build a dynamic musl core with `--features jemalloc` (set `JEMALLOC_SYS_WITH_LG_PAGE=12` when cross-compiling `aarch64` to match OpenWrt 4 KiB pages) and the component hash pinned using `CONCORD_TSNET_SHA256`. Use `build-root.py --tsnet <library> --tsnet-assets <directory> --release-version <version>` to generate the download asset and its package manifest. Attach the asset to the same GitHub Release as the regular packages.
 - **Mainland China IP bypass**: Both LuCI views show the CNIP and CNIPv6 sources under Proxy Config → Bypass and can refresh the lists daily at a chosen router-local time. Both sets use the same upstream list, split by address family.
