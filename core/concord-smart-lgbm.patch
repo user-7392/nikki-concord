@@ -1,8 +1,8 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index dd61811fdb534e27b52ccbe4ffd03615a81be1de..4b3a3fe602a95a4d56c9b05a08ab256a03235251 100644
+index 5015f75b1586ace520b857a260fc6f1a7c204725..7db39bbbcf216159566ebc43aac986b35e0be6ac 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -1469,6 +1469,11 @@ each row's value to the code.
+@@ -1544,6 +1544,11 @@ each row's value to the code.
  | `engine::oom::RELEASE_SHRINK_FLOOR` | 16 | B | sing-box `v1.15.0-alpha.13` `service/oomkiller/timer.go:25` (`releaseShrinkFloor = 16`); same value. |
  | `tunnel::udp::batch::BATCH_DATAGRAMS` | 64 | C | Equals the TUN driver's read batch `RX_BATCH` = 64 (`crates/tun/src/stack/driver.rs::RX_BATCH`, sing-tun goReadBatch `stack_go_profile_default.go:14`): a round holds no more datagrams of one session than one read can bring, so the cap never splits a round. |
  
@@ -14,7 +14,7 @@ index dd61811fdb534e27b52ccbe4ffd03615a81be1de..4b3a3fe602a95a4d56c9b05a08ab256a
  ## Wire And Format Constants
  
  Numeric constants a protocol, a file format, a platform API or Concord's own host wire format fixes; they are not
-@@ -1477,6 +1482,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
+@@ -1552,6 +1557,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
  
  | Item or module | Spec |
  |---|---|
@@ -195,7 +195,7 @@ index d6f7cc276ded1b93c4b050815c7de7edaf79de8c..5a764e2325ddad20b6864f2d04df1e3b
          assert!(
              warnings.contains(&(path.to_string(), "unsupported_key")),
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 9407c9be578e06da57da1e49a52887efd7bee1f9..b0d9e13ee09678816998e0b573b0bf864a341996 100644
+index 2206a6269ae05216e5d2975aea51b9528b42bceb..b3e71d7ded71f9d7249ede304e04ca46270d6d38 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
 @@ -61,6 +61,9 @@ impl Routes {
@@ -229,10 +229,10 @@ index 9407c9be578e06da57da1e49a52887efd7bee1f9..b0d9e13ee09678816998e0b573b0bf86
              ) => method_not_allowed(),
              _ => not_found_text(),
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index b377136156309e014e5a1e2ec3221a9e62cc89b0..06e6c4a7f3f48fcda798cf5427473dda24dd4419 100644
+index f4b8b8b2db9cc9c1c934e4b761767910e0dea11d..18343bdef8dfa4b6ac0caa3e45eadbd7db70b276 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -366,6 +366,8 @@ pub(crate) struct Shared {
+@@ -367,6 +367,8 @@ pub(crate) struct Shared {
      pub carried: Arc<crate::inbounds::Carried>,
      pub mesh: Arc<concord_mesh::Mesh>,
      pub test_mesh: Option<Arc<dyn MeshClaims>>,
@@ -242,20 +242,20 @@ index b377136156309e014e5a1e2ec3221a9e62cc89b0..06e6c4a7f3f48fcda798cf5427473dda
  
  /// Why a config could not be applied. Only the text reaches the host, as the failure message.
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 1c1d3c8fbe8db3e1c03f24202727a0b4bc39614b..3796bab67b12a03aab58f18cf00882c67323bf8a 100644
+index cb78d31c10737f1f15bd6323d03b0aa6f31e961f..92577c207b82a5a0b9df56303c8244b5609c3b9f 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
-@@ -270,6 +270,8 @@ impl Engine {
+@@ -324,6 +324,8 @@ impl Engine {
              scripts: Arc::default(),
              carried: Arc::default(),
              test_mesh: mesh,
 +            smart_model: Arc::new(ArcSwapOption::empty()),
 +            smart_model_loading: Arc::new(AtomicBool::new(false)),
          };
-         Arc::new_cyclic(|self_ref| Engine {
-             self_ref: self_ref.clone(),
-@@ -399,6 +401,154 @@ impl Engine {
-         self.sdk_version.load(Ordering::SeqCst)
+         Arc::new(Engine {
+             #[cfg(not(feature = "mitm"))]
+@@ -679,6 +681,154 @@ impl Engine {
+         }
      }
  
 +    pub fn smart_weights(
@@ -409,12 +409,12 @@ index 1c1d3c8fbe8db3e1c03f24202727a0b4bc39614b..3796bab67b12a03aab58f18cf00882c6
      /// Where work the host starts for the engine runs, such as a delay run; shutdown stops it.
      pub fn tasks(&self) -> Tasks {
          self.shared.proxy_tasks.tasks()
-diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
-index 8a3d2a7787f7fce00d0ef30df50fb3a4f1b3c56c..e8a8e03e654ae5bb8fa0ffea9350ec01105c01be 100644
---- a/crates/engine/src/engine/setup.rs
-+++ b/crates/engine/src/engine/setup.rs
-@@ -631,6 +631,7 @@ impl Engine {
-         self.activate_tun(sockets.tun).await;
+diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
+index 7e87a8c84136eeac611a7d709abae08581bca1fa..8b8af01319866cc5f81a79586fd13e04aad09280 100644
+--- a/crates/engine/src/engine/update.rs
++++ b/crates/engine/src/engine/update.rs
+@@ -787,6 +787,7 @@ impl Engine {
+         }
          self.sync_dns_server_with(applied, sockets.dns).await;
          self.start_ntp(applied, &outbounds);
 +        self.sync_smart_model(home, &applied.general, &outbounds, applied.stop.clone());
@@ -466,10 +466,10 @@ index 68146a75e755cb7ed7c0e29319c4a515871551b7..2ae35fe67b5b6d0c8aee6129285a5135
              _ => None,
          };
 diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
-index b4c822ca9072116ad065ca8cb28d91d3ada46c88..621466ae36d05bf6bf5607cdf5ae97f874883a33 100644
+index 53e05f9b6d63fb4b25209b6bd995ccddda7e68d1..27a234aabab9aed2268ff439086e1a3c8197ef8f 100644
 --- a/crates/group/src/lib.rs
 +++ b/crates/group/src/lib.rs
-@@ -42,6 +42,6 @@ pub use node::{Ghost, Item, Leaf, Node};
+@@ -43,6 +43,6 @@ pub use node::{Ghost, Item, Leaf, Node};
  pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit, node_exit};
  pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
  pub use selection::SelectionStore;
@@ -3868,7 +3868,7 @@ index 20edb38da4ff7c27e8109ed527a3849c6bcbb36b..6db6466b647a776e6e6e9412161d9315
        "sample-rate",
        "prefer-asn"
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 097866fd49184b93d8040011f7e7603a1fbb3899..9b51066db47747da903ea563771023add13ac5a4 100644
+index 6da881e0a6053078b42ff0497714b8e84c9a23b5..00e7d12adb6a0bdb90a37b1515d9c0fccfb29e8b 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
 @@ -1,10 +1,15 @@
@@ -3879,11 +3879,11 @@ index 097866fd49184b93d8040011f7e7603a1fbb3899..9b51066db47747da903ea563771023ad
  fn-lines crates/config/src/profile.rs::load_raw 170
  fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
  fn-lines crates/config/src/rule.rs::build_cond 124
- fn-lines crates/dns/src/build.rs::Resolver::assemble 142
+ fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this entry replaces Resolver::new 149, whose body measured 144; the body moved here under a new name and takes the resolver a joined network's own lookups use; back down when the nameserver groups are assembled apart from the resolver
 +fn-lines crates/engine/src/engine.rs::Engine::sync_smart_model 133
 +fn-lines crates/group/src/smart/lgbm.rs::calculate_weight 156
 +fn-lines crates/group/src/smart/lgbm.rs::parse_transforms_tail 135
 +fn-lines crates/group/src/smart/lgbm.rs::parse_tree 241
- fn-lines crates/rules/src/compile.rs::node_for_cond 169 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
+ fn-lines crates/rules/src/compile.rs::node_for_cond 160 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
  fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
- fn-lines crates/transport/src/gun/frame.rs::Read::poll_read 130
+ fn-lines crates/tun/src/route/linux.rs::rules_for 164
