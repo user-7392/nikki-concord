@@ -99,7 +99,7 @@ const profileSpec = {
             renderGrid();
             try {
                 const res = await nikkic.updateSubscription(sub.sid);
-                if (res && res.success === false) throw new Error(_('Update failed'));
+                if (res?.success !== true) throw new Error(_('Update failed'));
                 delete busyKeys[key];
                 statusMsgMap[key] = { tone: 'ok', text: _('Update succeeded') };
                 await reloadProfileState();
@@ -109,9 +109,9 @@ const profileSpec = {
                         renderGrid();
                     }
                 }, 2200);
-            } catch (_) {
+            } catch {
                 delete busyKeys[key];
-                statusMsgMap[key] = { tone: 'err', text: _('Update failed, check link') };
+                statusMsgMap[key] = { tone: 'err', text: _('Update failed') };
                 renderGrid();
             }
         }
@@ -209,9 +209,9 @@ const profileSpec = {
                             ]) : ''
                         ]),
                         E('div', { class: 'nk-profile-stats' }, [
-                            E('span', {}, [E('strong', {}, String(stat.nodes || 0)), ' ' + _('Nodes')]),
+                            E('span', {}, [E('strong', {}, String(stat.nodes ?? '—')), ' ' + _('Nodes')]),
                             E('span', {}, '·'),
-                            E('span', {}, [E('strong', {}, String(stat.rulesets || 0)), ' ' + _('Rule Sets')])
+                            E('span', {}, [E('strong', {}, String(stat.rulesets ?? '—')), ' ' + _('Rule Sets')])
                         ])
                     ])
                 ]));
@@ -510,7 +510,7 @@ const profileSpec = {
             setBusy(true);
             setModalStatus('loading', editingSub ? _('Saving profile...') : _('Fetching remote profile...'));
             try {
-                if (!editingSub && !importSid) importSid = uci.add('nikkic', 'subscription');
+                if (!editingSub && !importSid) importSid = uci.add('nikkic', 'subscription', ui.subscriptionSectionName());
                 const sid = editingSub ? editingSub.sid : importSid;
                 uci.set('nikkic', sid, 'name', name);
                 uci.set('nikkic', sid, 'url', url);
@@ -521,7 +521,7 @@ const profileSpec = {
 
                 if (!editingSub) {
                     const res = await nikkic.updateSubscription(sid);
-                    if (res && res.success === false) {
+                    if (res?.success !== true) {
                         setBusy(false);
                         setModalStatus('err', _('Saved, but initial fetch failed. Please check the URL.'));
                         await reloadProfileState();

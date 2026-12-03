@@ -50,10 +50,16 @@ load_subscription_profile() {
 
 download_subscription_file() {
     local url="$1" agent="$2" headers="$3" output="$4" pidfile="$5" status=0
-    : > "$headers" && : > "$output" || return 1
+    if ! { : > "$headers" && : > "$output"; }; then
+        log "Profile" "Could not stage the subscription download."
+        return 1
+    fi
     set -- -sf -m 120 --connect-timeout 15 --speed-limit 1 --speed-time 15 \
         -L -A "$agent" -D "$headers" -o "$output" -- "$url"
     curl "$@" || status=$?
+    if [ "$status" != 0 ]; then
+        log "Profile" "Subscription request failed on the current route (curl exit $status)."
+    fi
     # A different route can help transport and HTTP failures; local I/O failures cannot.
     case "$status" in
         0) return 0 ;;
@@ -62,7 +68,13 @@ download_subscription_file() {
     esac
     log "Profile" "Subscription request failed on the current route. Retrying directly."
     : > "$headers" && : > "$output" || return 1
-    start-stop-daemon -S -p "$pidfile" -c "root:$SUBSCRIPTION_DIRECT_GID" -x /usr/bin/curl -- --noproxy '*' "$@"
+    if start-stop-daemon -S -p "$pidfile" -c "root:$SUBSCRIPTION_DIRECT_GID" -x /usr/bin/curl -- --noproxy '*' "$@"; then
+        return 0
+    else
+        status=$?
+        log "Profile" "Direct subscription request failed (exit $status)."
+        return "$status"
+    fi
 }
 
 refresh_subscription() (
@@ -79,7 +91,11 @@ refresh_subscription() (
     config_get name "$section" name
     config_get info_url "$section" info_url
     config_get url "$section" url
-    config_get agent "$section" user_agent
+    config_get agent "$section" user_agent clash
+    if [ -z "$url" ]; then
+        log "Profile" "The selected subscription has no URL. Check the saved profile selection."
+        return 1
+    fi
     log "Profile" "Update subscription: $name."
 
     local headers="$stage/headers" info="$stage/info" pending="$stage/profile.yaml"
@@ -90,7 +106,7 @@ refresh_subscription() (
     fi
     if ! download_subscription_file "$url" "$agent" "$headers" "$pending" "$stage/curl.pid"; then
         log "Profile" "Subscription download failed."
-        commit_metadata 0
+        commit_metadata 0 || log "Profile" "Could not save the subscription failure status."
         return 1
     fi
     if ! yq -M -p yaml -o yaml -e 'has("proxies") or has("proxy-providers")' "$pending" >/dev/null 2>&1 ||
@@ -167,7 +183,7 @@ refresh_subscription() (
         commit_metadata 0
         return 1
     fi
-    set -- 1 "$(date '+%Y-%m-%d %H:%M:%S')" "$token"
+    set -- 1 "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$token"
     if [ -n "$expire" ] && expires_at=$(date '+%Y-%m-%d %H:%M:%S' -d "@$expire" 2>/dev/null); then
         set -- "$@" expire "$expires_at"
     fi

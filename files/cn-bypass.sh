@@ -9,7 +9,6 @@ run=${NIKKIC_CN_RUN:-/etc/nikkic/run}
 runtime=${NIKKIC_CN_RUNTIME:-/var/run/nikkic}
 crontab=${NIKKIC_CN_CRONTAB:-/etc/crontabs/root}
 cron_lock=${NIKKIC_CN_CRON_LOCK:-/var/lock/nikkic-cron.lock}
-cron_init=${NIKKIC_CN_CRON_INIT:-/etc/init.d/cron}
 script='/etc/nikkic/scripts/cn-bypass.sh'
 legacy='/etc/nikkic/scripts/update-cn-bypass.sh'
 marker='# nikki-cn-bypass-sync'
@@ -85,6 +84,7 @@ status() {
 
 schedule() (
     requested=$1
+    . "${NIKKIC_CRON_HELPER:-/etc/nikkic/scripts/cron.sh}"
     exec 6>>"$cron_lock"
     flock -x 6
     if [ "$requested" = migrate ]; then
@@ -103,26 +103,11 @@ schedule() (
     work=$(mktemp -d "$(dirname "$crontab")/.nikkic-cn-cron.XXXXXX")
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' HUP INT TERM
-    if [ -f "$crontab" ]; then cp -p "$crontab" "$work/previous"; fi
     cron_lines keep > "$work/next"
     if [ "$requested" != off ]; then
         printf '%s %s %s\n' "$requested" "$script" "$marker" >> "$work/next"
     fi
-    if { [ ! -f "$crontab" ] && [ ! -s "$work/next" ]; } ||
-        cmp -s "$work/next" "$crontab"; then
-        status
-        exit 0
-    fi
-    mv -f "$work/next" "$crontab"
-    if ! "$cron_init" restart; then
-        if [ -f "$work/previous" ]; then
-            mv -f "$work/previous" "$crontab" || fail 'Could not restore the previous schedule'
-        else
-            rm -f "$crontab" || fail 'Could not restore the previous schedule'
-        fi
-        "$cron_init" restart || :
-        fail 'Cron could not apply the new schedule'
-    fi
+    nikkic_save_crontab "$crontab" "$work" || fail 'Could not save the new schedule and notify cron'
     status
 )
 

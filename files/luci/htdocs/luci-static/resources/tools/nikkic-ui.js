@@ -700,17 +700,28 @@ function formatGB(gb) {
     return (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + ' GB';
 }
 
-function formatShortStamp(raw) {
+function subscriptionSectionName() {
+    let id;
+    do {
+        const random = crypto.getRandomValues(new Uint8Array(12));
+        id = 'sub_' + Array.from(random, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    } while (uci.get('nikkic', id) != null);
+    return id;
+}
+
+function formatShortStamp(raw, full) {
     if (!raw) return '';
     const s = String(raw).trim();
-    const m = s.match(/(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}:\d{2})/);
-    if (m) return m[2] + '-' + m[3] + ' ' + m[4];
     const num = Number(s);
-    if (num > 1000000000) {
-        const d = new Date(num * (num < 10000000000 ? 1000 : 1));
+    const zoned = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})$/.test(s);
+    const d = zoned ? new Date(s) : (num > 1000000000 ? new Date(num * (num < 10000000000 ? 1000 : 1)) : null);
+    if (d && Number.isFinite(d.getTime())) {
         const p = function (n) { return String(n).padStart(2, '0'); };
-        return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+        const short = p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+        return full ? d.getFullYear() + '-' + short + ':' + p(d.getSeconds()) : short;
     }
+    const m = s.match(/(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}:\d{2})/);
+    if (!full && m) return m[2] + '-' + m[3] + ' ' + m[4];
     return s;
 }
 
@@ -1193,6 +1204,7 @@ return baseclass.extend({
     formatSize: formatSize,
     parseSizeToGB: parseSizeToGB,
     formatGB: formatGB,
+    subscriptionSectionName: subscriptionSectionName,
     formatShortStamp: formatShortStamp,
     formatExpireDate: formatExpireDate
 });
