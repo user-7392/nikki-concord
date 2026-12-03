@@ -1166,16 +1166,17 @@ subscription_direct_gid = 9913
 init = (init[:start] + f"SUBSCRIPTION_DIRECT_GID={subscription_direct_gid}\n"
         + (project / "files/update-subscription.sh").read_text())
 put("etc/nikkic/ucode/subscription-metadata.uc", project / "files/subscription-metadata.uc")
-# Serialize the existing service cron entries with schedule changes in LuCI.
-for start_marker, end_marker in (("\t# cron\n", "\t# set started flag\n"),
-                                ("\t# delete cron\n", "\n}")):
-    start = init.index(start_marker) + len(start_marker)
-    end = init.index(end_marker, start)
-    section = init[start:end]
-    init = (init[:start] + '\t(\n\t\texec 6>>/var/lock/nikkic-cron.lock && flock -x 6 || exit 1\n'
-            + ''.join('\t' + line if line.strip() else line for line in section.splitlines(keepends=True))
-            + ("\n" if not section.endswith("\n") else "") + '\t) || return 1\n' + init[end:])
+start = init.index("\t# cron\n") + len("\t# cron\n")
+end = init.index("\t# set started flag\n", start)
+init = init[:start] + """\t. "$SH_DIR/cron.sh" || return 1
+\tnikkic_service_crontab "$scheduled_restart" "$scheduled_restart_cron" "$log_scheduled_clear" "$log_scheduled_clear_cron" || return 1
+""" + init[end:]
+start = init.index("\t# delete cron\n") + len("\t# delete cron\n")
+end = init.index("\n}", start)
+init = init[:start] + """\t. "$SH_DIR/cron.sh" || return 1
+\tnikkic_service_crontab || return 1""" + init[end:]
 put("etc/init.d/nikkic", init, 0o755)
+put("etc/nikkic/scripts/cron.sh", project / "files/cron.sh")
 
 for name in ("geoip_cn.nft", "geoip6_cn.nft"):
     put(f"usr/share/nikkic/cn-bypass/{name}", project / "files/cn-bypass" / name)
@@ -1476,7 +1477,7 @@ for tree, prefix in ((luci / "root", ""), (luci / "htdocs", "www/")):
             text = text.replace("command -v opkg", "command -v opkg >/dev/null 2>&1")
             text = text.replace("command -v apk", "command -v apk >/dev/null 2>&1")
             text = text.replace("['service', 'nikkic', 'update_subscription', section_id]", "['/etc/init.d/nikkic', 'update_subscription', section_id]")
-            text = text.replace("import { access", "import { connect } from 'ubus';\nimport { access")
+            text = text.replace("import { access", "import { connect } from 'ubus';\nimport { cursor } from 'uci';\nimport { access")
             text = replace_once(text, "popen, writefile", "basename, chmod, chown, dirname, lsdir, lstat, mkdir, open, popen, readfile, realpath, rename, stat, unlink, writefile")
             text = replace_once(text, "const methods = {", """const UI_CACHE_PATH = '/tmp/nikkic_ui_cache.json';
 
@@ -1701,22 +1702,27 @@ const methods = {
     },
     config_warnings: {
         call: function() {
+            const config = cursor('/etc/config', null, '');
+            const selected = config && config.load('/etc/config/nikkic') ? config.get('nikkic', 'config', 'profile') : null;
+            const id = type(selected) == 'string' ? match(selected, /^subscription:([A-Za-z0-9_-]+)$/) : null;
+            const missing = id && config.get('nikkic', id[1]) != 'subscription' ?
+                [{ path: 'config.profile', code: 'subscription_reference_missing',
+                   message: 'The selected subscription no longer exists. Select the intended subscription in App Config and save.' }] : [];
             const limit = 256 * 1024;
             const contents = readfile('/etc/nikkic/run/config-check.json', limit + 1);
             if (!contents)
-                return {};
+                return length(missing) ? { warnings: missing, total: length(missing) } : {};
             if (length(contents) > limit)
-                return { truncated: true };
+                return { warnings: missing, total: length(missing), truncated: true };
             try {
                 const report = json(contents);
                 if (type(report?.warnings) == 'array')
-                    return { warnings: slice(report.warnings, 0, 100), total: length(report.warnings) };
+                    return { warnings: slice([...missing, ...report.warnings], 0, 100), total: length(missing) + length(report.warnings) };
                 if (type(report?.error) == 'string')
-                    return { error: report.error };
+                    return { error: length(missing) ? missing[0].message + ' ' + report.error : report.error };
             } catch (error) {
-                return {};
             }
-            return {};
+            return length(missing) ? { warnings: missing, total: length(missing) } : {};
         }
     },
     status: {
@@ -2059,6 +2065,19 @@ const callDeleteProfile = rpc.declare({
             acl["write"]["ubus"] = {"luci.nikkic": ["action", "api", "debug", "update_subscription", "upgrade_app", "delete_profile", "editor_write", "tailscale_action", "cn_bypass_schedule"]}
             del acl["write"]["file"]["/etc/nikkic/run/config.yaml"]
             text = json.dumps({"luci-app-nikkic": acl}, indent=4) + "\n"
+        elif source.name == "profile.js":
+            text = replace_once(text, "'require tools.nikkic as nikkic';",
+                "'require tools.nikkic as nikkic';\n'require tools.nikkic-ui as nikkicUi';")
+            text = replace_once(text, "        s.anonymous = true;", """        s.anonymous = true;
+        const addSubscription = s.handleAdd;
+        s.handleAdd = function (ev) {
+            return addSubscription.call(this, ev, nikkicUi.subscriptionSectionName());
+        };""")
+            text = replace_once(text, "        o = s.option(form.Value, 'update', _('Update At'));",
+                """        o = s.option(form.DummyValue, 'update', _('Update At'));
+        o.cfgvalue = function (section_id) {
+            return nikkicUi.formatShortStamp(uci.get('nikkic', section_id, 'update'), true);
+        };""")
         elif source.name == "editor.js":
             text = replace_once(text, "o.value(nikkic.runProfilePath, _('Profile for Startup'));",
                 "o.value(nikkic.runProfilePath, _('Profile for Startup') + ' (' + _('Read only') + ')');")

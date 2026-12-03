@@ -16,18 +16,33 @@ const config = cursor(dir, null, '');
 // An absolute filename keeps this commit out of the shared UCI delta files.
 if (!config.load(dir + '/nikkic'))
     die('Nikki Concord: could not read the saved configuration: ' + error() + '\n');
-if (config.get('nikkic', 'config', 'init') != '1')
-    exit(0);
+const anonymous = [], counts = {};
+config.foreach('nikkic', null, function(section) {
+    const id = section['.name'];
+    counts[id] = (counts[id] ?? 0) + 1;
+    if (section['.type'] == 'subscription' && section['.anonymous'])
+        push(anonymous, id);
+});
 
-const random = open('/dev/urandom', 'r');
-const bytes = random?.read(56);
-if (length(bytes) != 56)
-    die('Nikki Concord: could not generate initialization credentials.\n');
-random.close();
+// Preserve the selected profile, cached YAML and pending transaction keys.
+for (let id in anonymous) {
+    if (counts[id] != 1 || !config.rename('nikkic', id, id))
+        die('Nikki Concord: could not fix the subscription section ID.\n');
+}
 
-if (!config.set('nikkic', 'mixin', 'api_secret', hexenc(substr(bytes, 0, 32))) ||
-    !config.set('nikkic', '@authentication[0]', 'password', hexenc(substr(bytes, 32, 24))) ||
-    !config.delete('nikkic', 'config', 'init') ||
-    !config.commit('nikkic'))
+const initialize = config.get('nikkic', 'config', 'init') == '1';
+if (initialize) {
+    const random = open('/dev/urandom', 'r');
+    const bytes = random?.read(56);
+    if (length(bytes) != 56)
+        die('Nikki Concord: could not generate initialization credentials.\n');
+    random.close();
+
+    if (!config.set('nikkic', 'mixin', 'api_secret', hexenc(substr(bytes, 0, 32))) ||
+        !config.set('nikkic', '@authentication[0]', 'password', hexenc(substr(bytes, 32, 24))) ||
+        !config.delete('nikkic', 'config', 'init'))
+        die('Nikki Concord: could not initialize credentials: ' + error() + '\n');
+}
+if ((initialize || length(anonymous)) && !config.commit('nikkic'))
     die('Nikki Concord: could not commit initialization: ' + error() + '\n');
 UCODE

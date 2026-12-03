@@ -571,6 +571,37 @@ assert.deepEqual(modernOverviewFlags, ['s']);
 assert.equal(nodeCounter.textContent, '16');
 assert.equal(ruleSetCounter.textContent, '8');
 console.log('PASS reloading service refreshes the existing profile card in place');
+const profileViewSource = await readFile(resources + '/view/nikkic/profile.js', 'utf8');
+assert.match(profileViewSource, /uci\.add\('nikkic',\s*'subscription',\s*ui\.subscriptionSectionName\(\)\)/);
+const profileElements = [];
+function profileElement(tag, attrs = {}, children) {
+    const node = {
+        tag, attrs, children, style: {}, addEventListener() {},
+        appendChild(child) { (this.children ??= []).push(child); },
+        replaceChildren(...items) { this.children = items; },
+    };
+    profileElements.push(node);
+    return node;
+}
+const profileView = new Function('view', 'uci', 'fs', 'luciUi', 'nikkic', 'ui', 'E', '_', profileViewSource)(
+    { extend: (x) => x }, { sections: () => [{ '.name': 'fixture' }] }, {}, {},
+    { updateSubscription: async () => ({ success: false }) }, {
+        isClassicMode: () => false,
+        createShell: () => ({
+            root: profileElement('div'), content: profileElement('div'), applyStatus() {}, applyWarnings() {},
+        }),
+        attachStatusPoll() {}, parseSizeToGB: () => 0, formatExpireDate() {},
+        svgEl() {}, createCombo() {}, createSegmented() {},
+    }, profileElement, (text) => text
+);
+profileView.render([]);
+const initialStat = profileElements.find((element) => element.attrs.class === 'nk-profile-stats');
+assert.deepEqual([0, 2].map((index) => initialStat.children[index].children[0].children), ['—', '—']);
+profileElements.find((element) => element.attrs.title === 'Update').attrs.click();
+await new Promise(setImmediate);
+assert.equal(profileElements.findLast((element) => element.attrs.class === 'nk-cfg-sub is-err')?.children, 'Update failed');
+assert.doesNotMatch(profileElements.findLast((element) => element.attrs.title === 'Update').attrs.class, /is-spinning/);
+console.log('PASS subscription download failures stop the spinner without replacing unknown counts with zero');
 const tsnetSrc = await readFile(resources + '/tools/nikkic-tailscale.js', 'utf8');
 for (const classic of [false, true]) {
     let state = { supported: true, installed: false, enabled: false, state: 'idle' };
@@ -740,6 +771,7 @@ let reloaded = 0;
 const mockWin = { location: { reload: () => { reloaded++; } } };
 const uciLog = [];
 const mockUci = {
+    get: () => null,
     save: async () => { uciLog.push('save'); },
     callApply: async (timeout, rollback) => { uciLog.push(['callApply', timeout, rollback]); return 0; },
 };
@@ -752,6 +784,26 @@ const uiMod = new Function('baseclass', 'poll', 'uci', 'luciUi', 'nikkic', 'loca
     (tag, attrs, children) => ({ tag, attrs: attrs || {}, style: {}, children }),
     (s) => s
 );
+const previousTz = process.env.TZ;
+try {
+    process.env.TZ = 'Asia/Shanghai';
+    assert.equal(uiMod.formatShortStamp('2026-12-02T16:12:50Z'), '12-03 00:12');
+    assert.equal(uiMod.formatShortStamp('2026-12-02T16:12:50Z', true), '2026-12-03 00:12:50');
+    assert.equal(uiMod.formatShortStamp('2026-12-02 16:12:50', true), '2026-12-02 16:12:50');
+    process.env.TZ = 'UTC';
+    assert.equal(uiMod.formatShortStamp('2026-12-02T16:12:50Z'), '12-02 16:12');
+} finally {
+    if (previousTz == null) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+}
+const classicProfile = await readFile(resources + '/view/nikkic/classic/profile.js', 'utf8');
+const firstSubscriptionId = uiMod.subscriptionSectionName();
+assert.match(firstSubscriptionId, /^sub_[a-f0-9]{24}$/);
+assert.notEqual(uiMod.subscriptionSectionName(), firstSubscriptionId);
+assert.match(classicProfile, /addSubscription\.call\(this,\s*ev,\s*nikkicUi\.subscriptionSectionName\(\)\)/);
+assert.match(classicProfile, /form\.DummyValue,\s*'update'/);
+assert.match(classicProfile, /nikkicUi\.formatShortStamp\(uci\.get\('nikkic',\s*section_id,\s*'update'\),\s*true\)/);
+console.log('PASS subscription update timestamps display in browser local time in both views');
 await uiMod.commitUci();
 assert.deepEqual(uciLog, ['save', ['callApply', 10, false]], 'commitUci should save and apply with rollback=false');
 assert.equal(changesInitCount, 1, 'commitUci should immediately refresh LuCI top-bar unsaved changes indicator');
