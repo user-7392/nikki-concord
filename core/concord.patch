@@ -5261,6 +5261,45 @@ index 1ad09bc..95e6f2c 100644
          src: peer_src,
          local: dcx.local,
      };
+diff --git a/crates/proxy/src/server/mieru/stream.rs b/crates/proxy/src/server/mieru/stream.rs
+index c811341..4c4ea41 100644
+--- a/crates/proxy/src/server/mieru/stream.rs
++++ b/crates/proxy/src/server/mieru/stream.rs
+@@ -287,7 +287,9 @@ impl TcpUnderlay {
+     fn idle_deadline(&self) -> Option<Instant> {
+         let limit = self.idle_timeout?;
+         let last = self.last_activity_ms.load(Ordering::Relaxed);
+-        Some(self.born + Duration::from_millis(last) + limit)
++        self.born
++            .checked_add(Duration::from_millis(last))?
++            .checked_add(limit)
+     }
+ 
+     fn idle_expired(&self) -> bool {
+@@ -650,3 +652,23 @@ async fn read_loop(
+     }
+     underlay.close();
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn idle_deadline_returns_none_on_extreme_timeout_overflow() {
++        let (out, _queue) = mpsc::channel(OUT_QUEUE);
++        let underlay = TcpUnderlay {
++            out,
++            sessions: Sessions::new(),
++            die: CancellationToken::new(),
++            born: Instant::now(),
++            last_activity_ms: AtomicU64::new(0),
++            idle_timeout: Some(Duration::from_secs(u64::MAX)),
++        };
++        assert!(underlay.idle_deadline().is_none());
++        assert!(!underlay.idle_expired());
++    }
++}
 diff --git a/crates/proxy/src/server/mieru/tests.rs b/crates/proxy/src/server/mieru/tests.rs
 index 07baa79..3d290e6 100644
 --- a/crates/proxy/src/server/mieru/tests.rs
