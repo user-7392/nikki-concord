@@ -1,5 +1,5 @@
 diff --git a/.agents/architecture.md b/.agents/architecture.md
-index 9163f8ad32fb3a97e4d8147f9dd4528c5d9c031c..79d4d70549192715ad45022510eb79a8bf9ba3c3 100644
+index a97e9c2..2467c70 100644
 --- a/.agents/architecture.md
 +++ b/.agents/architecture.md
 @@ -141,8 +141,10 @@ trade-offs against sing-tun's engine goroutine are under "TUN driver scheduling"
@@ -15,47 +15,8 @@ index 9163f8ad32fb3a97e4d8147f9dd4528c5d9c031c..79d4d70549192715ad45022510eb79a8
  the built-in empty config and says so. Background tasks belong to the engine's `TaskTracker` and are awaited on
  shutdown, up to a bound. Every other crate registers its tasks there through `concord_common::Tasks`. A config's
  nodes, resolver and groups get one whose tasks end when that part is dropped or the engine stops; the tunnel and the
-diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index 10aa90d0fda3d89f034161f1374b37241d05379a..5015f75b1586ace520b857a260fc6f1a7c204725 100644
---- a/.agents/reference-choices.md
-+++ b/.agents/reference-choices.md
-@@ -789,7 +789,7 @@ Concord already takes these from the references; keep them unless the reference
- | TCP-carried UDP loopback check | language-neutral | mihomo `v1.19.33` stamps a UDP flow carried over a TCP server connection—VMess, VLESS, Trojan, AnyTLS, and Shadowsocks over UoT, sing-mux or mux.cool—with the client's TCP peer address (`listener/trojan/server.go:332`, `:346`, `:352`; `listener/sing/sing.go:106-121`, `:198`, `:206`) and passes it to `CheckPacketConn` (`adapter/outbound/direct.go:39`), which compares that TCP port against the UDP port table of open DIRECT sockets when the source IP is local to the machine (`component/loopback/detector.go:90-111`). TCP and UDP port numbers are independent, so any client on this machine (loopback, unspecified, or a local interface address) whose TCP ephemeral port happens to equal an active DIRECT UDP socket port is rejected as a loopback. Concord marks stream-carried UDP flows at the producer via `InboundInfo::tcp_carried` (`crates/proxy/src/server/packets.rs` (`serve`), `crates/proxy/src/server/vmess.rs`) and checks them against the TCP loopback table (`crates/tunnel/src/udp/session.rs` (`check_loopback`)) while keeping UDP-source port checks for UDP-carried inbounds (including native Shadowsocks UDP, TUIC and Hysteria2). `ss_uot_and_mux_mark_udp_flows_as_tcp_carried`, `tcp_carried_udp_ignores_direct_udp_port_collision` and `tcp_carried_udp_still_rejects_true_tcp_loopback` hold it. | None (behaviour, no performance effect) |
- | .mrs IP-CIDR range normalization | language-neutral | mihomo `v1.19.33` stores each range decoded from a binary `.mrs` IP-CIDR set as read (`component/cidr/ipcidr_set_bin.go:60-76`), without sorting or coalescing. Concord feeds decoded ranges through `IpCidrSet::from_ranges` (`crates/rules/src/cidr_set.rs` (`read_bin`), `crates/common/src/cidr.rs`), which sorts and merges overlapping or adjacent ranges; well-formed `.mrs` files produce the same set, while unsorted or overlapping inputs normalize their range count and re-exported prefixes. `read_bin_sorts_and_merges_unsorted_or_overlapping_ranges` holds it. | None (behaviour, no performance effect) |
- | Hysteria2 and Hysteria v1 port-hopping local socket | language-neutral | mihomo `v1.19.33` Hysteria2 keeps one local UDP socket and only updates the server port via `SetRemoteAddr` (`metacubex/sing-quic` `hysteria2/client.go:178-203`, `metacubex/quic-go` `send_conn.go:124-133`), whereas the official apernet/hysteria `7040c167` client (`extras/transport/udphop/conn.go:148-225`), sing-box's `sing-quic` (`hysteria/hop.go:39-188`, `hysteria2/client.go:304`) and mihomo's own Hysteria v1 (`transport/hysteria/conns/udp/hop.go:131-181`) open a fresh local UDP socket on each hop, keep the previous socket readable until the next hop, skip a hop if binding fails and keep the hop timer running while the connection is alive (so if an idle connection stays silent across more than one hop before the 10 s keepalive fires, server packets sent to an already-closed port wait for the next client packet). Concord follows that socket rotation for direct Hysteria2 and Hysteria v1 connections and alternates reads between the current and previous sockets (`crates/quic/src/socket.rs::WrappedSocket`). Nikki Concord requires a send attempt between hop ticks so repeated idle intervals keep the port reached by the server, and picks a different destination port when the list provides an alternative. Over `dialer-proxy`, mihomo Hysteria v1 opens a new UDP association per hop (`adapter/outbound/hysteria.go:73-79`, `:261`), whereas Concord keeps `SessionSocket` and hops only the destination port (`crates/proxy/src/quic.rs` (`QuicLink::open`)). Client Quinn RTT and congestion state stay intact and answer server `PATH_CHALLENGE` frames automatically (`vendor/quinn-proto/src/connection/mod.rs:2846-2856`). On the server side, `quic-go` Hysteria2 servers disable path validation (`DisablePathManager`, `hysteria2/service.go:85`, `connection.go:1276-1280`) and switch peer addresses directly (and `MigratedPath` keeps injected controllers and their state while resetting `RTTStats` to `DefaultInitialRTT = 100 ms` in `metacubex/quic-go` `internal/ackhandler/sent_packet_handler.go:1177-1201`, `internal/utils/rtt_stats.go:141-148`, and `sagernet/quic-go` `internal/ackhandler/sent_packet_handler.go:1288-1301`); Quinn servers (`vendor/quinn-proto/src/connection/mod.rs:3068-3129`) handle IPv4 same-IP port changes via `PathData::from_previous` (`vendor/quinn-proto/src/connection/paths.rs:155-182`, cloning an independent `SwitchState` in `crates/quic/src/congestion.rs:375-395`), keeping the congestion controller and RTT while starting unvalidated (`:171`) under the 3x anti-amplification limit (`:205`) until `PATH_RESPONSE`, and take `PathData::migrated` on IPv6 or an IPv4 IP change (`mod.rs:3101-3109`, `paths.rs:83-105`), which calls `SwitchFactory::build_migrated` (`crates/quic/src/congestion.rs:517-525`) to clone the active Brutal/BBR controller state from the latest live path, reset Brutal's cached RTT to `INITIAL_RTT` (100 ms) and update MTU to the new path's initial MTU so the controller chosen at auth (`crates/proxy/src/server/hysteria2/mod.rs:334-343`) and its loss/bandwidth state survive migration without restarting, while `PathData::reset` (`paths.rs:187-200`) still calls `SwitchFactory::build` (`crates/quic/src/congestion.rs:510-515`) to restart fresh from the negotiated policy. `datagrams_follow_the_hop_schedule_but_replies_keep_the_base_port`, `idle_hop_intervals_keep_the_last_advertised_source_port`, `hop_skips_when_socket_opener_fails`, `poll_recv_does_not_starve_current_while_prev_is_busy`, `prev_socket_ignores_connection_reset_and_keeps_receiving`, `hop_poller_switches_to_new_socket_and_releases_old_one`, `client_port_hopping_rotates_source_port_across_two_hops`, `migration_preserves_brutal_loss_state_and_bbr_state_without_sharing_prev_path`, `path_reset_build_starts_fresh_without_inheriting_prior_state`, `ipv6_client_port_migration_keeps_negotiated_brutal_and_bbr` and `ipv4_client_ip_change_keeps_negotiated_brutal_and_bbr` hold it. | Unmeasured on Linux, macOS, Windows and Android (behavioural alignment with official Hysteria2, sing-box and direct mihomo Hysteria v1; non-hopping path stays on `SocketTransport::Fixed` with no lock). Known server-side downstream impact against Quinn servers: IPv4 same-IP hops and IPv6/IP-change migrations start unvalidated under the 3x anti-amplification cap for ~1 RTT until `PATH_RESPONSE`, while retaining the auth-negotiated Brutal/BBR controller and its state. |
--| ShadowQUIC stream open | language-neutral | mihomo `v1.19.33` returns an `OpenStreamSync` error directly once it has acquired a cached QUIC connection (`transport/shadowquic/client.go:97-109`, `:118-126`). Nikki Concord forgets that connection by identity and retries once within the caller's deadline when it closes while opening a stream. The retry occurs before writing the CONNECT or ASSOCIATE header. | Loopback coverage in `proxy::shadowquic::tests::stream_open_retries_once_when_the_cached_connection_closes`. |
-+| ShadowQUIC stream open | language-neutral | mihomo `v1.19.33` returns an `OpenStreamSync` error directly once it has acquired a cached QUIC connection (`transport/shadowquic/client.go:97-109`, `:118-126`). Nikki Concord forgets that connection by identity and retries once within the caller's deadline when it closes while opening a stream. The retry occurs before writing the CONNECT or ASSOCIATE header. `stream_open_retries_once_when_the_cached_connection_closes` holds it. | None (behaviour, no performance effect) |
- | Group delay concurrency and per-probe timeout | language-neutral | mihomo `v1.19.33` `GET /group/:name/delay` probes every member concurrently under one request-wide timeout (`hub/route/groups.go:83-86`, `adapter/outboundgroup/groupbase.go:237-263`). sing-box `v1.15.0-alpha.13` caps concurrency at 10 via `batch.WithConcurrencyNum[any](10)` (`experimental/clashapi/api_meta_group.go:78-89`, `protocol/group/urltest.go:415-416`), also under one request-wide timeout so 10 leading dead members starve every queued live member until the deadline. Concord adopts sing-box's per-request cap of 10 (`crates/controller/src/routes.rs` (`GROUP_DELAY_CONCURRENCY`), matching mihomo's health-check `SetLimit(10)` at `adapter/provider/healthcheck.go:131-132` and `group::urltest::ROUND_CONCURRENCY`) while keeping `timeout` per probe (`crates/engine/src/engine/proxies.rs` (`test_delay_expecting`), preferring the longest matching health-check timeout in `crates/group/src/urltest.rs` (`configured_timeout`)): live members queued behind 10 timing-out members are still tested and report delays, at the cost that total request duration can exceed `timeout` (roughly timeouts / 10 × timeout). `group_delay_caps_concurrent_probes` and `group_delay_timeout_applies_per_probe_after_queueing` hold it. | macOS loopback (TLS HTTP proxies, `unified-delay: true`, 25 ms RTT, 2 s timeout): single 500-node group (100 timeouts) peak phys_footprint delta +2.23 MiB at cap 10 vs +38.02 MiB unbounded (24.5 s vs 2.0 s); single 100-node group (20 timeouts) +1.66 vs +7.63 MiB (5.5 s vs 2.0 s); 6 concurrent 50-node groups (10 timeouts/group) +6.05 MiB with 240/240 healthy probes succeeding vs +25.19 MiB and 204/240 unbounded (3.0 s vs 2.0 s). |
- | `simple-obfs` server streaming, `Date`, and long TLS SNI | language-neutral | mihomo `v1.19.33` reads the obfuscated HTTP request with `http.ReadRequest` and `io.ReadAll(req.Body)` (`transport/simple-obfs/http_server.go:42-65`), buffering the full `Content-Length` or decoding `Transfer-Encoding: chunked` before handing off the raw stream, and formats the 101 response `Date` with `time.Now().Format(time.RFC1123)` (`:83`, emitting the host's local timezone abbreviation). Concord matches `http.ReadRequest` request-line and header syntax in `crates/transport/src/go_request.rs` (including multi-colon host parsing under mihomo `go.mod`'s `go 1.20` where Go 1.26+ `urlstrictcolons` defaults to `0`), streams everything past the validated HTTP head directly without allocating for `Content-Length`—preventing unbounded memory growth on a forged large `Content-Length`—and rejects `Transfer-Encoding: chunked` (`crates/transport/src/simple_obfs_server.rs` (`validate_http_head`)), which real `simple-obfs` clients never send (`transport/simple-obfs/http.go:81-82`). Its 101 response `Date` always uses UTC `GMT` (RFC 9110 §5.6.7) so the server does not leak its local timezone (`rfc1123_utc`). For TLS mode, mihomo skips the SNI extension through a fixed 256-byte buffer (`transport/simple-obfs/tls_server.go:54-64`), so an SNI longer than 256 bytes leaves trailing bytes unskipped and misaligns the stream; Concord stream-skips the full 16-bit SNI length (`TlsRead::server()`). `http_server_matches_mihomo_header_validation_and_bounds_head_size`, `http_server_streams_without_buffering_huge_content_length`, `http_server_keeps_one_nginx_version_and_formats_fixed_dates` and `tls_server_streams_long_sni_byte_by_byte_and_rejects_truncated_length` hold it. | None (behaviour, no performance effect) |
- | Hysteria2 stale session `open_bi` retry | language-neutral | Both Hysteria2 references return any `OpenStream()` error without clearing the cached session or retrying: `mihomo` `v1.19.33` (`adapter/outbound/hysteria2.go:92-98`) delegates to `sing-quic 20260904234848` (`hysteria2/client.go:581-594`), and `sing-box` `v1.15.0-alpha.13` delegates to `sagernet/sing-quic` (`hysteria2/client.go:627-643`). Concord intentionally retries once via the helper `crates/proxy/src/quic.rs` (`open_bi`) shared with Hysteria v1: quinn's `open_bi` waits for stream credit and errors only once the connection has terminated (`vendor/quinn/src/connection.rs:724-748`), so a request parked on or handed a closing cached session fails before any request bytes are written; forgetting only that session by pointer identity and retrying once within the remaining dial deadline recovers transparently with no duplicate application request and no wire change, matching `mihomo` Hysteria v1's permanent-error reconnect (`transport/hysteria/core/client.go:155-185`). If the retry fails or the dial deadline is already spent after the first `open_bi` error, that underlying `open_bi` error is returned; if the caller's deadline expires while waiting for stream credit on a live session, `TimedOut` is returned without forgetting it. Other QUIC outbounds without a retry in their reference do not share this helper (for example, ShadowQUIC follows `mihomo` `transport/shadowquic/client.go:97-138` and does not retry). `connect_retries_once_when_cached_session_closes_before_open_bi`, `connect_retry_does_not_evict_concurrently_replaced_session`, `connect_preserves_error_when_retry_open_bi_also_fails` and `connect_respects_dial_deadline_on_open_bi_retry_and_wait` hold it. | None (behaviour, no performance effect) |
-@@ -863,6 +863,8 @@ each row's value to the code.
- | Item | Value | Basis | Citation or derivation |
- |---|---|---|---|
- | `config::rule::MAX_RULE_NESTING` | 32 | C | Rust 1.100 uses a 2 MiB default thread stack on the supported Unix and Windows targets (`std/src/sys/thread/unix.rs:27-33`, `windows.rs:14`), also used by Tokio when no override is configured (`runtime/blocking/pool.rs:293-299`). On macOS ARM64 debug builds of the bounded parser and rules crates, the worst repeating per-level call chains total 12464 B for parsing (`build_cond` 10624 B + `parse_logic` 1264 B + `sub_rule` 576 B), 10544 B for AND/OR compilation (`node_for_cond` 8560 B + `children_of` and 17 std iterator/collect/closure frames 1984 B), and 2352 B for NOT evaluation (`Ev::eval` 2256 B + `Ev::not` 96 B). Rounding the heaviest repeating chain (12464 B) up to 16 KiB gives per-level headroom covering parse, compile and eval. A profile rule can enter one classical rule tree. Dividing half the default stack across two trees at 16 KiB per level leaves 32 levels per tree and the other half for callers and nonrecursive work. |
-+| `controller::openwrt::DOWNLOAD_LIMIT` | 41943040 | O | OpenWrt dashboard updates download a ZIP to a temporary file. Preserve the r32 cap of 40 MiB on the downloaded archive before extraction (`crates/controller/src/openwrt.rs:617`). |
-+| `controller::openwrt::EXTRACT_LIMIT` | 100663296 | O | OpenWrt dashboard updates stage extracted files before publishing a directory. Preserve the r32 cap of 96 MiB on extracted bytes, independently of the ZIP download size (`crates/controller/src/openwrt.rs:628`). |
- | `android::abi::PACKAGE_CAPACITY` | 223 | C | Android installs a package only if its manifest name passes validateName, which allows ASCII letters, digits, `_` and `.` up to MAX_FILE_NAME_SIZE = 223 characters (Android 36 sources `android/content/pm/parsing/FrameworkParsingPackageUtils.java:58`, `:98-99`, called from `ApkLiteParseUtils.java:916-917`), so 223 bytes hold any name the host returns; the grow-and-retry path stays for anything else. |
- | `api::bus::DNS_CAPACITY` | 1024 | B | Analogue: mihomo has no DNS event stream; a client watching resolutions reads them as log lines (`tunnel/tunnel.go:345`) through the same per-client /logs queue of 1024 that drops when full (`hub/route/server.go:515`, `:521-525`). |
- | `api::bus::EVENT_CAPACITY` | 1024 | B | Analogue: mihomo has no engine-event push; its one bounded per-client push queue, for /logs, holds 1024 (`hub/route/server.go:515`), the same trade-off of how far a slow subscriber may fall behind. |
-@@ -1055,6 +1057,16 @@ each row's value to the code.
- | `proxy::server::shadowquic::forwarder::TENTATIVE_RATE_PER_SEC` | 64 | B | mihomo Alpha `3c0d10a5` `metacubex/jls-quic-go` `732f2fc9a34d` `jls_forwarder.go:32-33` `jlsTentativeForwardsPerSecond = 64` (and burst 64); same value. |
- | `proxy::server::certs::SELF_SIGNED_VALIDITY_DAYS` | 365 | B | mihomo `alpha 3c0d10a5` `component/ca/keypair.go:134-138` (`NewRandomTLSKeyPair(KeyPairTypeRSA / KeyPairTypeP256)` sets `NotBefore = now - 365 days`, `NotAfter = now + 365 days`); same value. |
- | `proxy::server::tuic::UDP_PACKET` | 1500 | B | mihomo's TUIC server `max-udp-relay-packet-size` 1500 when unset (`listener/tuic/server.go:119-121`). |
-+| `proxy::tailscale::START_TIMEOUT` | 30 s | B | Analogue: mihomo `3f27ef39` bounds applying the node's preferences by context.WithTimeout 30 s (`adapter/outbound/tailscale.go:194`) and a dial's wait for the node only by the dial's own context (`:261-270`); Concord bounds that wait by the same 30 s as well. |
-+| `proxy::tailscale::launch::SWAP_GRACE` | 5 s | B | Analogue: shared teardown deadline for a replaced Tailscale userspace stack to stop its outbound send task (aborting it on timeout) and return exclusive `DirectRx` ownership from its inbound driver before terminating the node for retry. sing-box bounds a service's close by `StopTimeout` = 5 s (`824dbcf` `constant/timeout.go:17`, `adapter/lifecycle.go:104`); same value. |
-+| `proxy::tailscale::tunnel::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = time.Second * 5 (`component/resolver/resolver.go:38`) bounds its query through the node (`dns/tailscale.go:55`) as any DNS request; same value. |
-+| `proxy::tailscale::tunnel::LOOKUP_TIMEOUT` | 5 s | B | mihomo's LookupHook resolves the node's control and DERP hosts through its resolver (`adapter/outbound/tailscale.go:167-172`), whose requests DefaultDNSTimeout = 5 s bounds (`component/resolver/resolver.go:38`); same value. |
-+| `proxy::tailscale::via::OPEN_TIMEOUT` | 5 s | B | mihomo DefaultTCPTimeout = 5 * time.Second (`component/dialer/dialer.go:22`), for a dial whose context sets no deadline; same value. |
-+| `proxy::tailscale::via::PACKET_SLOTS` | `concord_tsnet::BATCH` | B | wireguard-go IdealBatchSize = 128 (`conn/conn.go:19`), the datagrams one receive call takes; one batch of buffers waits for the node's read. |
-+| `proxy::tailscale::via::RECONNECT_MAX` | 5 s | B | Analogue: the `tailscale 20260821153257` mihomo pins caps magicsock's DERP proxy reconnect backoff at 5 s (`wgengine/magicsock/derp.go:559` `backoff.NewBackoff("derp-%d", logf, 5*time.Second)`, resetting when a message is received at `:600`); same cap and reset rule for rebuilding a dropped `dialer-proxy` UDP association. |
-+| `proxy::tailscale::via::RECONNECT_UNIT` | 10 ms | B | Analogue: the `tailscale 20260821153257` mihomo pins computes `min(n² * 10 ms, max)` with 0.5–1.5x jitter (`util/backoff/backoff.go:64-67`, used by `wgengine/magicsock/derp.go:559`); same base unit and formula. |
-+| `proxy::tailscale::via::SLOT` | 4096 | A | The largest datagram on the path: a DNS answer within the 4096-byte EDNS payload RFC 6891 §6.2.5 recommends, above WireGuard's wire MTU of 1360 (tstun TUNToWireMTU(safeTUNMTU), `net/tstun/mtu.go:87`, `:161`). A stream's read takes at most one buffer as well. |
-+| `proxy::tailscale::via::STREAM_SLOTS` | 1 | C | A stream (control, DERP) is read by one Go `Read` at a time, which takes what one buffer holds (`crates/proxy/src/tailscale/via.rs` (`Pipe`)); a second buffer would only queue ahead of it. Only a node with a `dialer-proxy` and no direct UDP path carries its peers' traffic this way, through DERP. |
- | `proxy::server::tuic::MAX_FRAME` | 1400 | B | mihomo's TUIC server caps the datagram frame it advertises at 1400 (`listener/tuic/server.go:122-125`). |
- | `proxy::server::ss::MAX_SESSIONS` | 16384 | B | sing-shadowsocks `v0.2.13` bounds its 2022 UDP sessions by age only (`shadowaead_2022/service.go:79-80`); the nearest bound is sing-tun's UDPNATMax, 16384, which `tunnel::udp::MAX_FLOWS` already takes. A full table refuses a new session unless its least recently seen one is past `REPLAY_WINDOW`, which then goes; sing never refuses, but evicting a session seen more recently would let its packets be replayed once into the new session its id opens. |
- | `proxy::server::ss::REPLAY_WINDOW` | 61 s | B | sing-shadowsocks `v0.2.13` takes a 2022 packet whose whole-second stamp is within 30 of its clock's whole seconds (`shadowaead_2022/service.go:481-482`), so a packet that arrived at `t` was stamped by `floor(t) + 30` and passes until just before `floor(t) + 61`; a session unseen 61 s has no packet left to replay. |
 diff --git a/Cargo.lock b/Cargo.lock
-index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f7dce1245 100644
+index 61dc0c4..87785cb 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -553,7 +553,7 @@ dependencies = [
@@ -67,7 +28,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
   "cpufeatures 0.3.1",
  ]
  
-@@ -1022,20 +1022,28 @@ dependencies = [
+@@ -1023,20 +1023,28 @@ dependencies = [
   "concord-proto",
   "concord-test-support",
   "futures-util",
@@ -96,7 +57,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
  ]
  
  [[package]]
-@@ -1650,6 +1658,15 @@ version = "0.4.2"
+@@ -1658,6 +1666,15 @@ version = "0.4.2"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
  
@@ -112,7 +73,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
  [[package]]
  name = "convert_case"
  version = "0.12.0"
-@@ -2220,6 +2237,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+@@ -2228,6 +2245,7 @@ checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
  dependencies = [
   "crc32fast",
   "miniz_oxide",
@@ -120,7 +81,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
  ]
  
  [[package]]
-@@ -2543,7 +2561,7 @@ dependencies = [
+@@ -2551,7 +2569,7 @@ dependencies = [
   "blake2 0.10.6",
   "bytes",
   "chacha20poly1305 0.10.1",
@@ -129,7 +90,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
   "duplicate",
   "either",
   "eyre",
-@@ -5773,6 +5791,12 @@ dependencies = [
+@@ -5781,6 +5799,12 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -142,7 +103,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
  [[package]]
  name = "typenum"
  version = "1.20.1"
-@@ -6523,6 +6547,31 @@ dependencies = [
+@@ -6531,6 +6555,31 @@ dependencies = [
   "syn 3.0.9",
  ]
  
@@ -175,7 +136,7 @@ index f63f4a57bff6cb5fcabc19a1c3d928be42079910..6a3da8f732cb848a8b180a277c41b00f
  name = "zmij"
  version = "1.0.23"
 diff --git a/bins/desktop/Cargo.toml b/bins/desktop/Cargo.toml
-index a46cba7e435b3a21aa4d4d1bf01804588ae23ea2..97ce4bd60e5e893e11aa0de1ac854a253f00e0d4 100644
+index a46cba7..97ce4bd 100644
 --- a/bins/desktop/Cargo.toml
 +++ b/bins/desktop/Cargo.toml
 @@ -43,7 +43,7 @@ tempfile = { workspace = true }
@@ -188,7 +149,7 @@ index a46cba7e435b3a21aa4d4d1bf01804588ae23ea2..97ce4bd60e5e893e11aa0de1ac854a25
  [lints]
  workspace = true
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
-index 8078f00687bf37ab5647138ad69fb6ccff45c654..74c5921934145b6ae0349b05165258eea2393ffb 100644
+index 8078f00..74c5921 100644
 --- a/bins/desktop/src/main.rs
 +++ b/bins/desktop/src/main.rs
 @@ -47,10 +47,26 @@ fn main() -> ExitCode {
@@ -220,7 +181,7 @@ index 8078f00687bf37ab5647138ad69fb6ccff45c654..74c5921934145b6ae0349b05165258ee
          return match check::parse(args) {
              Ok(options) => block_on(|| check::run(options)),
 diff --git a/bins/desktop/src/standalone.rs b/bins/desktop/src/standalone.rs
-index 86dce1e33dc68f4ffa61e46662e447f28b1b5a39..0b911af7170d164085528c79b10db0fe37424c45 100644
+index 2bb8021..590bef3 100644
 --- a/bins/desktop/src/standalone.rs
 +++ b/bins/desktop/src/standalone.rs
 @@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
@@ -360,9 +321,27 @@ index 86dce1e33dc68f4ffa61e46662e447f28b1b5a39..0b911af7170d164085528c79b10db0fe
                      Ok(()) => eprintln!("[INFO] reloaded the config"),
                      Err(message) => eprintln!("[ERROR] reload: {message}"),
                  }
-@@ -366,13 +400,13 @@ mod tests {
+@@ -384,7 +418,7 @@ mod tests {
+             memory_safety_margin: None,
+             memory_report_only: None,
+         };
+-        load(&control, &options, dir.path(), Default::default())
++        load(&control, options.config.as_deref(), dir.path(), None)
              .await
              .unwrap();
+         let level = control
+@@ -413,7 +447,7 @@ mod tests {
+         );
+ 
+         std::fs::write(&config, bad).unwrap();
+-        let sighup = load(&control, &options, dir.path(), Default::default())
++        let sighup = load(&control, options.config.as_deref(), dir.path(), None)
+             .await
+             .unwrap_err();
+         assert!(sighup.contains("duplicate provider name"), "{sighup}");
+@@ -437,13 +471,13 @@ mod tests {
+         std::fs::write(&config, "mixed-port: 0\n").unwrap();
+         let control = standalone_control(dir.path()).await;
          let options = Options {
 +            selections_file: None,
              config: Some(config.clone()),
@@ -375,7 +354,7 @@ index 86dce1e33dc68f4ffa61e46662e447f28b1b5a39..0b911af7170d164085528c79b10db0fe
          };
          control.set_cli_watchdog_options(concord_proto::types::Options {
              memory_watchdog: options.memory_watchdog,
-@@ -381,7 +415,7 @@ mod tests {
+@@ -452,7 +486,7 @@ mod tests {
              memory_report_only: options.memory_report_only,
              ..Default::default()
          });
@@ -384,7 +363,7 @@ index 86dce1e33dc68f4ffa61e46662e447f28b1b5a39..0b911af7170d164085528c79b10db0fe
              .await
              .unwrap();
          control.engine_start(Empty {}).await.unwrap();
-@@ -429,7 +463,7 @@ mod tests {
+@@ -500,7 +534,7 @@ mod tests {
              "mixed-port: 0\nlog-level: warning\nmemory-limit: 536870912\n",
          )
          .unwrap();
@@ -394,7 +373,7 @@ index 86dce1e33dc68f4ffa61e46662e447f28b1b5a39..0b911af7170d164085528c79b10db0fe
              .unwrap();
          assert_eq!(control.engine().watchdog_config(), Some(host_want));
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index ea8f6b8389f50b119a6e00755ea90eb09cf450e7..34b762c2090010082280744297e26798704015af 100644
+index dfa62c1..c7f71cc 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
 @@ -1,3 +1,4 @@
@@ -507,10 +486,10 @@ index ea8f6b8389f50b119a6e00755ea90eb09cf450e7..34b762c2090010082280744297e26798
              warnings: warnings.into_iter().map(convert::warning).collect(),
          })
 diff --git a/crates/api/src/control/proxy.rs b/crates/api/src/control/proxy.rs
-index acb393de6f4ef64e28530857f1be7b866a08ad51..4d2d45dfc7961b5c1b347cf3cec70ae84ff82a37 100644
+index dde5ced..5b88e68 100644
 --- a/crates/api/src/control/proxy.rs
 +++ b/crates/api/src/control/proxy.rs
-@@ -23,15 +23,27 @@ impl Control {
+@@ -22,15 +22,27 @@ impl Control {
          &self,
          origin: Origin,
          params: ProxySelectParams,
@@ -540,127 +519,33 @@ index acb393de6f4ef64e28530857f1be7b866a08ad51..4d2d45dfc7961b5c1b347cf3cec70ae8
                  "not_selectable",
                  format!("group {} is not selectable", params.group),
 diff --git a/crates/api/src/lib.rs b/crates/api/src/lib.rs
-index 5b41ec5735ae291ca7edc78e4e1a1bb5dc80cc05..57bfdf059d9b562ac0add43de2c0cf4c82a4503d 100644
+index 23306fc..0ac2efb 100644
 --- a/crates/api/src/lib.rs
 +++ b/crates/api/src/lib.rs
-@@ -12,7 +12,7 @@ mod watch;
- 
+@@ -13,8 +13,8 @@ mod watch;
  pub use bus::EventBus;
  pub use concord_common::Origin;
--pub use concord_engine::{ControllerCors, RuleView};
-+pub use concord_engine::{ControllerCors, InterceptListener, ListenerKind, RuleView};
- pub use control::{Control, ControlOptions, ControllerSettings, Reload, valid_status_ranges};
+ pub use concord_engine::{
+-    ControllerCors, DelayTarget, IpCidr, RuleView, StatusRanges, TunPatch as ConfigTunUpdate,
+-    UpdateRequest as ConfigUpdate,
++    ControllerCors, DelayTarget, InterceptListener, IpCidr, ListenerKind, RuleView, StatusRanges,
++    TunPatch as ConfigTunUpdate, UpdateRequest as ConfigUpdate,
+ };
+ pub use control::{Control, ControlOptions, ControllerSettings, Reload};
  #[cfg(unix)]
- pub use fds::AdoptedFds;
-diff --git a/crates/api/tests/behaviour.rs b/crates/api/tests/behaviour.rs
-index 34573aa08de7bded5c1bad871e506adbd42506f1..3f0744d1ab7b2040a1b434064f84c33eb5d0e2d0 100644
---- a/crates/api/tests/behaviour.rs
-+++ b/crates/api/tests/behaviour.rs
-@@ -3014,91 +3014,6 @@ async fn a_shutdown_whose_request_goes_away_leaves_the_next_lifetime_unconfigure
-     rig.finish().await;
- }
- 
--#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
--async fn a_cancelled_first_apply_still_updates_control_state() {
--    use concord_common::{Change, CoreEvent, EventSink};
--    use std::sync::{Mutex, mpsc};
--
--    struct AppliedGate {
--        reached: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
--        release: Mutex<mpsc::Receiver<()>>,
--    }
--    impl EventSink for AppliedGate {
--        fn enabled(&self) -> bool {
--            true
--        }
--        fn publish(&self, event: CoreEvent) {
--            if matches!(event, CoreEvent::State(change) if change.change == Change::Applied)
--                && let Some(reached) = self.reached.lock().unwrap().take()
--            {
--                reached.send(()).unwrap();
--                self.release
--                    .lock()
--                    .unwrap()
--                    .recv_timeout(Duration::from_secs(5))
--                    .unwrap();
--            }
--        }
--    }
--
--    let (reached, reached_rx) = tokio::sync::oneshot::channel();
--    let (release, release_rx) = mpsc::channel();
--    let engine = Engine::new(EngineConfig {
--        sink: Arc::new(AppliedGate {
--            reached: Mutex::new(Some(reached)),
--            release: Mutex::new(release_rx),
--        }),
--        android: false,
--        platform: Arc::new(NativePlatform::new()),
--    });
--    let control = Control::new(engine.clone(), EventBus::new(), ControlOptions::default());
--    let home = tempfile::tempdir().unwrap();
--    std::fs::write(home.path().join("config.yaml"), "mode: direct\n").unwrap();
--    control
--        .core_init(CoreInitParams {
--            home: home.path().to_str().unwrap().to_string(),
--            sdk_int: None,
--        })
--        .await
--        .unwrap();
--    let apply = tokio::spawn({
--        let control = control.clone();
--        async move {
--            control
--                .config_apply(ConfigApplyParams {
--                    host: Some(HostSettings {
--                        external_controller: Some("127.0.0.1:0".into()),
--                        ..HostSettings::default()
--                    }),
--                    ..ConfigApplyParams::default()
--                })
--                .await
--        }
--    });
--    timeout(Duration::from_secs(5), reached_rx)
--        .await
--        .unwrap()
--        .unwrap();
--    apply.abort();
--    assert!(apply.await.unwrap_err().is_cancelled());
--    release.send(()).unwrap();
--
--    let applied = timeout(Duration::from_secs(5), engine.general())
--        .await
--        .unwrap()
--        .unwrap();
--    assert_eq!(applied.mode.as_str(), "direct");
--    assert_eq!(
--        control.external_controller().borrow().address,
--        "127.0.0.1:0"
--    );
--    control
--        .config_patch(ConfigPatchParams::default())
--        .await
--        .unwrap();
--    control.shutdown().await;
--}
--
- #[tokio::test]
- async fn a_cancelled_rule_refresh_releases_the_provider() {
-     let rig = Rig::new().await;
 diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
-index 026bee80388090f7a04cbad9a39e4b1e7547b068..247919ad831003f9cb8e079557204029cbf9f3c6 100644
+index cee1108..0a9fd95 100644
 --- a/crates/config/src/raw.rs
 +++ b/crates/config/src/raw.rs
-@@ -294,7 +294,6 @@ impl RawConfig {
-                     // Kept, it would return in the overlay as a plain map that no longer reads as a template.
-                     None if doc.anchored.contains(other) => {}
+@@ -328,7 +328,6 @@ impl RawConfig {
+                         }
+                     }
                      None => {
 -                        raw.report.warn("unknown_key", other, "unknown key");
                          raw.extra.insert(key, value);
                      }
                  },
-@@ -667,7 +666,7 @@ mod tests {
+@@ -690,7 +689,7 @@ mod tests {
      }
  
      #[test]
@@ -669,7 +554,7 @@ index 026bee80388090f7a04cbad9a39e4b1e7547b068..247919ad831003f9cb8e079557204029
          let raw = parse_raw(
              b"iptables:\n  enable: true\nfoo: bar\ntun:\n  enable: true\n  icmp-timeout: 4\n",
          )
-@@ -683,7 +682,7 @@ mod tests {
+@@ -706,7 +705,7 @@ mod tests {
              .map(|w| w.path.as_str())
              .collect();
          assert!(paths.contains(&"iptables"));
@@ -678,7 +563,7 @@ index 026bee80388090f7a04cbad9a39e4b1e7547b068..247919ad831003f9cb8e079557204029
          assert!(paths.contains(&"tun.icmp-timeout"));
      }
  
-@@ -703,7 +702,8 @@ mod tests {
+@@ -726,7 +725,8 @@ mod tests {
              .iter()
              .map(|w| w.path.as_str())
              .collect();
@@ -689,7 +574,7 @@ index 026bee80388090f7a04cbad9a39e4b1e7547b068..247919ad831003f9cb8e079557204029
  
      #[test]
 diff --git a/crates/config/tests/templates.rs b/crates/config/tests/templates.rs
-index 2f02a87ec04e1572e041bfc4cd51315fe7cb5a8d..b4e98de382dddd48b8c8b8aff50138481d2d1ef9 100644
+index 7a6a6f3..cd78b37 100644
 --- a/crates/config/tests/templates.rs
 +++ b/crates/config/tests/templates.rs
 @@ -158,15 +158,14 @@ fn a_known_key_that_holds_an_anchor_is_read_as_usual() {
@@ -712,7 +597,7 @@ index 2f02a87ec04e1572e041bfc4cd51315fe7cb5a8d..b4e98de382dddd48b8c8b8aff5013848
      }
  }
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index e1f6d789f6799dfed16997d5573cb3fd5165cc55..d6f7cc276ded1b93c4b050815c7de7edaf79de8c 100644
+index e1f6d78..d6f7cc2 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
 @@ -427,9 +427,16 @@ fn every_unsupported_key_is_warned() {
@@ -735,7 +620,7 @@ index e1f6d789f6799dfed16997d5573cb3fd5165cc55..d6f7cc276ded1b93c4b050815c7de7ed
      }
      assert!(failures.is_empty(), "{failures:#?}");
 diff --git a/crates/controller/Cargo.toml b/crates/controller/Cargo.toml
-index 2e0676e9f801a4332c8e47b9a7c8eadd0a6b86a8..ff966728214f7d5d545d358558869b489e698af7 100644
+index 2e0676e..ff96672 100644
 --- a/crates/controller/Cargo.toml
 +++ b/crates/controller/Cargo.toml
 @@ -13,7 +13,7 @@ doctest = false
@@ -781,7 +666,7 @@ index 2e0676e9f801a4332c8e47b9a7c8eadd0a6b86a8..ff966728214f7d5d545d358558869b48
  tokio-tungstenite = { workspace = true, features = ["connect"] }
  tracing-subscriber = { workspace = true }
 diff --git a/crates/controller/src/lib.rs b/crates/controller/src/lib.rs
-index cc4810c4a52d29582b66ff4a11442b27e7245edd..2df57fb85f41c96966b5824f593e1dcff2b838a3 100644
+index f3990f8..9ed87d8 100644
 --- a/crates/controller/src/lib.rs
 +++ b/crates/controller/src/lib.rs
 @@ -4,6 +4,10 @@
@@ -792,19 +677,19 @@ index cc4810c4a52d29582b66ff4a11442b27e7245edd..2df57fb85f41c96966b5824f593e1dcf
 +mod openwrt;
 +#[cfg(unix)]
 +pub use openwrt::OpenWrt;
+ mod patch;
  mod routes;
  mod shapes;
- mod stream;
-@@ -116,7 +120,7 @@ async fn run(
-         sessions.spawn(async move {
+@@ -127,7 +131,7 @@ async fn run(
+             let socket = Guarded::new(socket, Arc::new(slot));
              let service = service_fn(move |request| {
                  let (routes, secret, cors) = (routes.clone(), secret.clone(), cors.clone());
 -                async move { Ok::<_, Infallible>(answer(&routes, &secret, &cors, request).await) }
 +                async move { Ok::<_, Infallible>(answer(&routes, &secret, &cors, request, None).await) }
              });
-             // mihomo's and sing-box's controllers set no ReadHeaderTimeout; hyper's default is 30 s.
              let connection = http1::Builder::new()
-@@ -142,6 +146,7 @@ async fn answer(
+                 .timer(TokioTimer::new())
+@@ -153,6 +157,7 @@ async fn answer(
      secret: &str,
      cors: &ControllerCors,
      request: ::http::Request<hyper::body::Incoming>,
@@ -812,7 +697,7 @@ index cc4810c4a52d29582b66ff4a11442b27e7245edd..2df57fb85f41c96966b5824f593e1dcf
  ) -> ::http::Response<http::Body> {
      let method = request.method().clone();
      let headers = request.headers().clone();
-@@ -149,7 +154,7 @@ async fn answer(
+@@ -160,7 +165,7 @@ async fn answer(
          return http::preflight(&headers, cors);
      }
      let mut response = if http::authorized(secret, &headers, request.uri()) {
@@ -823,7 +708,7 @@ index cc4810c4a52d29582b66ff4a11442b27e7245edd..2df57fb85f41c96966b5824f593e1dcf
      };
 diff --git a/crates/controller/src/openwrt.rs b/crates/controller/src/openwrt.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7d159a5be246d6edac61e8be6ffbd216bfd5200
+index 0000000..b7d159a
 --- /dev/null
 +++ b/crates/controller/src/openwrt.rs
 @@ -0,0 +1,817 @@
@@ -1646,7 +1531,7 @@ index 0000000000000000000000000000000000000000..b7d159a5be246d6edac61e8be6ffbd21
 +}
 diff --git a/crates/controller/src/openwrt/dashboard.rs b/crates/controller/src/openwrt/dashboard.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a7d867cd084282ececdf4b7de4618bc3a5719817
+index 0000000..a7d867c
 --- /dev/null
 +++ b/crates/controller/src/openwrt/dashboard.rs
 @@ -0,0 +1,188 @@
@@ -1838,24 +1723,38 @@ index 0000000000000000000000000000000000000000..a7d867cd084282ececdf4b7de4618bc3
 +        assert_eq!(request_path("/ui/", ""), RequestPath::File(""));
 +    }
 +}
+diff --git a/crates/controller/src/patch.rs b/crates/controller/src/patch.rs
+index 9382933..7ad6e7b 100644
+--- a/crates/controller/src/patch.rs
++++ b/crates/controller/src/patch.rs
+@@ -250,6 +250,8 @@ mod tests {
+             json!({ "tun": { "enable": "yes" } }),
+             json!({ "tun": { "enable": true, "device": 1 } }),
+             json!({ "tun": { "enable": true, "auto-route": "no" } }),
++            json!({ "tun": { "device": 17 } }),
++            json!({ "tun": { "auto-route": "off" } }),
+         ] {
+             assert!(matches!(patch_params(body, false), Err(Refusal::Invalid)));
+         }
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b9528b42bceb 100644
+index 6788c1b..96b99f3 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
-@@ -7,10 +7,9 @@ use concord_common::Tasks;
+@@ -6,10 +6,10 @@ use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload
+ use concord_common::Tasks;
  use concord_proto::types::{
-     ConfigPatchParams, ConnectionCloseParams, CoreEvent, DelayRunEvent, DelayRunParams,
-     DelayTestParams, DnsQueryParams, Empty, EventsWatchParams, GeoUpdateParams, ProviderKind,
--    ProviderNameParams, ProxySelectParams, ProxyStatesParams, ResourceKind, ResourcePhase,
--    TunPatch,
-+    ProviderNameParams, ProxyStatesParams, ResourceKind, ResourcePhase, TunPatch,
+     ConnectionCloseParams, CoreEvent, DelayRunEvent, DnsQueryParams, Empty, EventsWatchParams,
+-    GeoUpdateParams, ProviderKind, ProviderNameParams, ProxySelectParams, ProxyStatesParams,
+-    ResourceKind, ResourcePhase,
++    GeoUpdateParams, ProviderKind, ProviderNameParams, ProxyStatesParams, ResourceKind,
++    ResourcePhase,
  };
 -use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
 +use concord_proto::{ErrorData, MAX_MESSAGE};
  use futures_util::StreamExt;
  use http::{Method, Request, Response, StatusCode};
  use http_body_util::{BodyExt, Limited};
-@@ -25,13 +24,20 @@ use crate::stream;
+@@ -27,13 +27,20 @@ use crate::{CLIENT_TIMEOUT, stream};
  
  const DEFAULT_CONNECTIONS_INTERVAL_MS: u64 = 1000;
  
@@ -1877,7 +1776,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
          let method = request.method().clone();
          let path = segments(request.uri().path());
          let path: Vec<&str> = path.iter().map(String::as_str).collect();
-@@ -54,7 +60,7 @@ impl Routes {
+@@ -56,7 +63,7 @@ impl Routes {
              }
              (&Method::GET, ["logs"]) => self.logs(request).await,
              (_, ["configs", ..]) => self.configs(request, &method, &path[1..]).await,
@@ -1886,7 +1785,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
              (&Method::GET, ["group", rest @ ..]) => self.groups(request, rest).await,
              (&Method::GET, ["rules"]) => self.rules(),
              (&Method::PATCH, ["rules", "disable"]) => self.disable_rules(request).await,
-@@ -115,6 +121,7 @@ impl Routes {
+@@ -117,6 +124,7 @@ impl Routes {
          request: Request<Incoming>,
          method: &Method,
          rest: &[&str],
@@ -1894,7 +1793,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
      ) -> Response<Body> {
          let Some(catalog) = self.catalog().await else {
              return not_found();
-@@ -127,8 +134,8 @@ impl Routes {
+@@ -129,8 +137,8 @@ impl Routes {
                  };
                  match (method, tail) {
                      (&Method::GET, []) => json(&proxy),
@@ -1902,10 +1801,10 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
 -                    (&Method::DELETE, []) => self.unfix(&catalog, name).await,
 +                    (&Method::PUT, []) => self.select(request, &catalog, name, persist).await,
 +                    (&Method::DELETE, []) => self.unfix(&catalog, name, persist).await,
-                     (&Method::GET, ["delay"]) => self.delay(&request, name).await,
-                     _ => method_not_allowed(),
-                 }
-@@ -137,70 +144,6 @@ impl Routes {
+                     (&Method::GET, ["delay"]) => {
+                         self.delay(&request, DelayTarget::Direct, name).await
+                     }
+@@ -141,70 +149,6 @@ impl Routes {
          }
      }
  
@@ -1915,7 +1814,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
 -        catalog: &Catalog,
 -        group: &str,
 -    ) -> Response<Body> {
--        let Some(body) = read_json(request).await else {
+-        let Some(body): Option<Value> = read_json(request).await else {
 -            return bad_request();
 -        };
 -        let Some(name) = body.get("name").and_then(Value::as_str) else {
@@ -1975,17 +1874,17 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
 -
      /// `proxies.go:106-148`: a bad `timeout` or `expected` is 400, a deadline
      /// already past is 504, any other failure 503.
-     async fn delay(&self, request: &Request<Incoming>, name: &str) -> Response<Body> {
-@@ -248,7 +191,7 @@ impl Routes {
+     async fn delay(
+@@ -255,7 +199,7 @@ impl Routes {
              [] => json(&shapes::group(info, catalog.states.get(*name))),
              ["delay"] => {
                  if info.fixed.is_some() {
 -                    let _ = self.clear_fixed(name).await;
 +                    let _ = self.clear_fixed(name, None).await;
                  }
-                 let members = info.all.clone().unwrap_or_default();
-                 self.group_delay(&request, members).await
-@@ -505,7 +448,7 @@ impl Routes {
+                 let targets = self.control.group_targets(name);
+                 self.group_delay(&request, targets).await
+@@ -497,7 +441,7 @@ impl Routes {
                  Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
              },
              (&Method::PATCH, []) => self.patch(request).await,
@@ -1994,7 +1893,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
              (&Method::POST, ["geo"]) => self.update_geo().await,
              _ => method_not_allowed(),
          }
-@@ -537,7 +480,11 @@ impl Routes {
+@@ -528,7 +472,11 @@ impl Routes {
  
      /// `configs.go:405-454`. A host owns the profile, so only a core running on
      /// its own reloads one; mihomo's embedded builds refuse this the same way.
@@ -2007,7 +1906,7 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
          if self.control.host_owned() {
              return error(
                  StatusCode::METHOD_NOT_ALLOWED,
-@@ -558,11 +505,16 @@ impl Routes {
+@@ -546,11 +494,16 @@ impl Routes {
              (None, Some(path)) => Reload::Path(path),
              (None, None) => Reload::Started,
          };
@@ -2029,18 +1928,9 @@ index ea976d586625667809cbaa6b5ed5606951a515cc..2206a6269ae05216e5d2975aea51b952
              Ok(_) => empty(StatusCode::NO_CONTENT),
              Err(err) => error(StatusCode::BAD_REQUEST, &err.message),
          }
-@@ -861,6 +813,8 @@ mod tests {
-             json!({ "tun": { "enable": "yes" } }),
-             json!({ "tun": { "enable": true, "device": 1 } }),
-             json!({ "tun": { "enable": true, "auto-route": "no" } }),
-+            json!({ "tun": { "device": 17 } }),
-+            json!({ "tun": { "auto-route": "off" } }),
-         ] {
-             assert!(matches!(
-                 patch_params(&object(body), false),
 diff --git a/crates/controller/src/routes/selection.rs b/crates/controller/src/routes/selection.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..63d77b95af0a6de6c2714de511fea1e8b6ce786d
+index 0000000..89656a0
 --- /dev/null
 +++ b/crates/controller/src/routes/selection.rs
 @@ -0,0 +1,97 @@
@@ -2064,7 +1954,7 @@ index 0000000000000000000000000000000000000000..63d77b95af0a6de6c2714de511fea1e8
 +        group: &str,
 +        persist: PersistSelection<'_>,
 +    ) -> Response<Body> {
-+        let Some(body) = read_json(request).await else {
++        let Some(body): Option<Value> = read_json(request).await else {
 +            return bad_request();
 +        };
 +        let Some(name) = body.get("name").and_then(Value::as_str) else {
@@ -2142,10 +2032,10 @@ index 0000000000000000000000000000000000000000..63d77b95af0a6de6c2714de511fea1e8
 +    }
 +}
 diff --git a/crates/controller/tests/routes.rs b/crates/controller/tests/routes.rs
-index 60efdd9801b1cde98049b39e0299ad76ed9c6006..5ee2c29a6ff6ecb59d7f7eba8bfa1b5821a50c8c 100644
+index 55bb9bb..7cbc4a8 100644
 --- a/crates/controller/tests/routes.rs
 +++ b/crates/controller/tests/routes.rs
-@@ -559,33 +559,29 @@ async fn an_occupied_mixed_port_leaves_the_current_listener_and_config_in_servic
+@@ -646,33 +646,29 @@ async fn an_occupied_mixed_port_leaves_the_current_listener_and_config_in_servic
      let rig = Rig::with_profile(true, &profile).await;
      rig.control.engine_start(Empty {}).await.unwrap();
      let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -2200,7 +2090,7 @@ index 60efdd9801b1cde98049b39e0299ad76ed9c6006..5ee2c29a6ff6ecb59d7f7eba8bfa1b58
      let new = port_to_bind_later();
      let reply = rig
          .call("PATCH", "/configs", Some(json!({ "mixed-port": new })))
-@@ -692,7 +688,7 @@ async fn a_failed_shared_bind_update_keeps_all_previous_global_listeners() {
+@@ -779,7 +775,7 @@ async fn a_failed_shared_bind_update_keeps_all_previous_global_listeners() {
      assert_eq!(rejected.status, 400, "{}", rejected.body);
      check_original().await;
  
@@ -2209,7 +2099,7 @@ index 60efdd9801b1cde98049b39e0299ad76ed9c6006..5ee2c29a6ff6ecb59d7f7eba8bfa1b58
      let rejected = rig.call("PATCH", "/configs", Some(change("::1"))).await;
      assert_eq!(rejected.status, 400, "{}", rejected.body);
      assert!(rejected.body.contains("SOCKS"), "{}", rejected.body);
-@@ -967,7 +963,7 @@ async fn rules_connections_and_providers_have_mihomos_shape() {
+@@ -1054,7 +1050,7 @@ async fn rules_connections_and_providers_have_mihomos_shape() {
          rig.call("PATCH", "/rules/disable", Some(json!({ "0": true })))
              .await
              .status,
@@ -2219,7 +2109,7 @@ index 60efdd9801b1cde98049b39e0299ad76ed9c6006..5ee2c29a6ff6ecb59d7f7eba8bfa1b58
  
      let connections = rig.call("GET", "/connections", None).await.json();
 diff --git a/crates/dns/src/build.rs b/crates/dns/src/build.rs
-index dd43a3baf9b6eeaa8bdf32c23a2dfe4b32bdc56c..0a1db4b13ac41dec931768689664b5a8b417f2fa 100644
+index dd43a3b..0a1db4b 100644
 --- a/crates/dns/src/build.rs
 +++ b/crates/dns/src/build.rs
 @@ -245,7 +245,9 @@ fn enhancer(
@@ -2234,7 +2124,7 @@ index dd43a3baf9b6eeaa8bdf32c23a2dfe4b32bdc56c..0a1db4b13ac41dec931768689664b5a8
      if let Some(error) = &config.fake_ip_range6_error {
          enhancer.pool6_error = Some(DnsError::config(error.to_string()));
 diff --git a/crates/dns/src/engine.rs b/crates/dns/src/engine.rs
-index 292399d73aa3779399cd05e52a1c567b483bf32e..ae54281d2a4cc5702f2e12c6425c12737be29d19 100644
+index 292399d..ae54281 100644
 --- a/crates/dns/src/engine.rs
 +++ b/crates/dns/src/engine.rs
 @@ -161,20 +161,20 @@ impl Resolver {
@@ -2280,7 +2170,7 @@ index 292399d73aa3779399cd05e52a1c567b483bf32e..ae54281d2a4cc5702f2e12c6425c1273
  
      /// An answer to a raw DNS message, going through hosts, fake-ip and the
 diff --git a/crates/dns/src/enhance.rs b/crates/dns/src/enhance.rs
-index a365c98a2ba97b9b025de2bf3b00dfb13ac33ff3..f44c39850b0ea1aad9e696269d92b5aa787b9476 100644
+index 6844b4b..67358cc 100644
 --- a/crates/dns/src/enhance.rs
 +++ b/crates/dns/src/enhance.rs
 @@ -31,12 +31,12 @@ type Mapping = LruCache<IpAddr, (String, Option<u64>)>;
@@ -2356,7 +2246,7 @@ index a365c98a2ba97b9b025de2bf3b00dfb13ac33ff3..f44c39850b0ea1aad9e696269d92b5aa
      }
  }
 diff --git a/crates/dns/src/fakeip.rs b/crates/dns/src/fakeip.rs
-index 25bbe41260bf13e80f25cf1087330e4c2027921e..dda66c09b4ee6a1ac9cce25b8bef594379ec7c74 100644
+index 25bbe41..dda66c0 100644
 --- a/crates/dns/src/fakeip.rs
 +++ b/crates/dns/src/fakeip.rs
 @@ -37,6 +37,8 @@ fn from_bits(bits: u128, v6: bool) -> IpAddr {
@@ -2515,10 +2405,10 @@ index 25bbe41260bf13e80f25cf1087330e4c2027921e..dda66c09b4ee6a1ac9cce25b8bef5943
      fn adopt_keeps_the_mappings_and_the_cursor() {
          let old = pool("198.18.0.1/16");
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index a968118b6da130f742cb4fc6af56eff1a139a930..f4b8b8b2db9cc9c1c934e4b761767910e0dea11d 100644
+index 90166fb..c691198 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -619,7 +619,7 @@ async fn build_dns(
+@@ -614,7 +614,7 @@ async fn build_dns(
          None => weak.clone(),
      };
      let mut fetched = HashSet::new();
@@ -2527,7 +2417,7 @@ index a968118b6da130f742cb4fc6af56eff1a139a930..f4b8b8b2db9cc9c1c934e4b761767910
          let deps = ResolverDeps {
              sockets: shared.sockets.clone(),
              trust: trust.clone(),
-@@ -645,13 +645,16 @@ async fn build_dns(
+@@ -640,13 +640,16 @@ async fn build_dns(
              },
          }
      };
@@ -2549,17 +2439,8 @@ index a968118b6da130f742cb4fc6af56eff1a139a930..f4b8b8b2db9cc9c1c934e4b761767910
      Ok((dns, upstreams))
  }
  
-@@ -664,7 +667,7 @@ fn carry_rule_sets(providers: &RuleProviders, previous: &RuleProviders) {
-             (&old.def.source, old.def.behavior, old.def.format)
-                 == (&def.source, def.behavior, def.format)
-         }) {
--            provider.handle.take_from(&old.handle);
-+            provider.carry_set_from(old);
-         }
-     }
- }
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index 8aa382f1628b1cac577cd768fa232874c8486bc8..cb78d31c10737f1f15bd6323d03b0aa6f31e961f 100644
+index 5c89fa8..cb77d51 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
 @@ -9,7 +9,6 @@ use concord_common::mesh::{MeshClaims, MeshControl};
@@ -2578,56 +2459,33 @@ index 8aa382f1628b1cac577cd768fa232874c8486bc8..cb78d31c10737f1f15bd6323d03b0aa6
  use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
  use tokio::sync::Mutex as AsyncMutex;
  use tokio_util::sync::{CancellationToken, DropGuard};
-@@ -147,7 +145,7 @@ pub struct Engine {
+@@ -142,8 +140,15 @@ pub type OnCommitted = Box<dyn FnOnce(Outcome<'_>) + Send>;
+ #[derive(Default)]
+ struct RuntimeSettings {
+     system_dns: Option<Vec<SocketAddr>>,
+-    /// True while the external controller is configured; gates per-rule stats allocation.
++    /// True while a controller is configured; gates per-rule stats allocation.
+     rule_stats: bool,
++    additional_rule_stats: bool,
++}
++
++impl RuntimeSettings {
++    fn rule_stats_enabled(&self) -> bool {
++        self.rule_stats || self.additional_rule_stats
++    }
+ }
+ 
+ pub struct Engine {
+@@ -162,7 +167,7 @@ pub struct Engine {
+     state: Arc<AsyncMutex<Option<Applied>>>,
+     /// Taken after `state`, never the other way round.
      tun: AsyncMutex<TunSlot>,
-     /// Read and closed under `tun`; init opens it again after a shutdown.
-     tun_open: AtomicBool,
 -    tun_config: StdMutex<Option<(TunConfig, Option<Prefix>, bool)>>,
 +    tun_config: StdMutex<Option<tun::TunSettings>>,
      dns_server: AsyncMutex<Option<DnsServer>>,
      faults: Faults,
      warnings: ArcSwap<Vec<WarningView>>,
-@@ -184,9 +182,8 @@ pub struct Engine {
-     /// Whether the profile's `external-controller` and `secret` count, as they do
-     /// when the core runs on its own; a host sets them through `config.patch`.
-     profile_controller: AtomicBool,
--    /// True while the external controller is configured; gates per-rule stats allocation
--    /// and serializes controller toggles against `tunnel.install` during reload.
--    rule_stats_enabled: StdMutex<bool>,
-+    /// Serializes controller toggles against `tunnel.install` during reload.
-+    rule_stats_enabled: StdMutex<RuleStatsListeners>,
-     /// The launcher supplies selections from its own file instead of the native cache.
-     external_selections: AtomicBool,
-     selected_file: selected_file::SelectedFile,
-@@ -203,6 +200,18 @@ pub struct Engine {
-     before_install: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
- }
- 
-+#[derive(Default)]
-+pub(super) struct RuleStatsListeners {
-+    pub(super) profile: bool,
-+    pub(super) additional: bool,
-+}
-+
-+impl RuleStatsListeners {
-+    pub(super) fn enabled(&self) -> bool {
-+        self.profile || self.additional
-+    }
-+}
-+
- pub(crate) const NOT_INITIALIZED: &str = "not initialized";
- 
- /// Past this, shutdown reports the tasks still running and returns rather than hang on one.
-@@ -351,7 +360,7 @@ impl Engine {
-             tasks,
-             intent: Arc::new(AsyncMutex::new(0)),
-             profile_controller: AtomicBool::new(false),
--            rule_stats_enabled: StdMutex::new(false),
-+            rule_stats_enabled: StdMutex::new(RuleStatsListeners::default()),
-             external_selections: AtomicBool::new(false),
-             selected_file: Default::default(),
-             host_credential: StdMutex::new(None),
-@@ -468,6 +477,31 @@ impl Engine {
+@@ -486,6 +491,31 @@ impl Engine {
          request: SetupRequest,
          host_credential: Option<String>,
          on_committed: Option<OnCommitted>,
@@ -2657,9 +2515,9 @@ index 8aa382f1628b1cac577cd768fa232874c8486bc8..cb78d31c10737f1f15bd6323d03b0aa6
 +        on_committed: Option<OnCommitted>,
 +        preserve_tun: bool,
      ) -> Result<Vec<crate::views::WarningView>, Failure> {
-         #[cfg(test)]
-         self.test_hooks.pause_after_ticket().await;
-@@ -556,6 +590,7 @@ impl Engine {
+         let state = self.admitted(ticket).await?;
+         let (home, mitm_term) = self.snapshot_setup_target()?;
+@@ -572,6 +602,7 @@ impl Engine {
                      save,
                      host_credential,
                      on_committed,
@@ -2667,53 +2525,11 @@ index 8aa382f1628b1cac577cd768fa232874c8486bc8..cb78d31c10737f1f15bd6323d03b0aa6
                  )
                  .await;
              engine.lifecycle_changed();
-diff --git a/crates/engine/src/engine/providers.rs b/crates/engine/src/engine/providers.rs
-index 694c9008219b8c1d1e023806ea6a711b4e99b331..5a0c9fd3796f47fede92247c6e36227a8746020e 100644
---- a/crates/engine/src/engine/providers.rs
-+++ b/crates/engine/src/engine/providers.rs
-@@ -80,11 +80,14 @@ impl Providers<'_> {
-         rules: &Arc<RuleProviders>,
-         provider: &Arc<RuleProvider>,
-     ) -> Result<(), Failure> {
--        let _claim = rules
-+        let claim = rules
-             .claim(provider)
-             .ok_or_else(|| updating_failure(name))?;
--        let outcome = rules.reported(provider, rules.pull(provider)).await;
--        drop(_claim);
-+        let mut report = Some(rules.start_report(provider, claim));
-+        let outcome = rules.pull_reported(provider, &mut report).await;
-+        if let Some(report) = report {
-+            report.finish(concord_common::ResourcePhase::of(&outcome));
-+        }
-         outcome.map_err(|err| request_failure(err, Some(name)))?;
-         self.refresh_route();
-         Ok(())
-@@ -115,11 +118,16 @@ impl Providers<'_> {
-                 return Err(update_failure(name, "not external provider"));
-             }
-             let provider: Arc<RuleProvider> = provider.clone();
--            let _claim = rules
-+            let claim = rules
-                 .claim(&provider)
-                 .ok_or_else(|| updating_failure(name))?;
--            let outcome = rules.side_load(&provider, data.into_bytes()).await;
--            drop(_claim);
-+            let mut report = Some(rules.start_report(&provider, claim));
-+            let outcome = rules
-+                .side_load_reported(&provider, data.into_bytes(), &mut report)
-+                .await;
-+            if let Some(report) = report {
-+                report.finish(concord_common::ResourcePhase::of(&outcome));
-+            }
-             outcome.map_err(|err| update_failure(name, err))?;
-             self.refresh_route();
-             return Ok(());
 diff --git a/crates/engine/src/engine/proxies.rs b/crates/engine/src/engine/proxies.rs
-index 29715046633748c634c92fe46d04090b641ec73a..a16bd0ddd2343a13f1d335362abea8b8fcd797e7 100644
+index d8f1c5e..dcc3939 100644
 --- a/crates/engine/src/engine/proxies.rs
 +++ b/crates/engine/src/engine/proxies.rs
-@@ -43,11 +43,21 @@ impl Engine {
+@@ -46,11 +46,21 @@ impl Engine {
          origin: Origin,
          group: &str,
          proxy: &str,
@@ -2737,7 +2553,7 @@ index 29715046633748c634c92fe46d04090b641ec73a..a16bd0ddd2343a13f1d335362abea8b8
          if after != before {
              let group = group.to_string();
 diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
-index 7ba2bf7ee9ce71a917c9f17816f1224238fdb5a7..dedbcc65d1bbe2d724637052ca6e4bb0fe136582 100644
+index 5177e0b..a09e687 100644
 --- a/crates/engine/src/engine/tests.rs
 +++ b/crates/engine/src/engine/tests.rs
 @@ -2,7 +2,8 @@ use std::collections::BTreeMap;
@@ -2750,17 +2566,8 @@ index 7ba2bf7ee9ce71a917c9f17816f1224238fdb5a7..dedbcc65d1bbe2d724637052ca6e4bb0
  use concord_platform::NativePlatform;
  use tokio::io::{AsyncReadExt, AsyncWriteExt};
  use tokio::net::{TcpListener, TcpStream, UdpSocket};
-@@ -645,7 +646,7 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
-         stop.store(true, Ordering::Relaxed);
-         toggler.join().unwrap();
- 
--        let flag = *lock(&engine.rule_stats_enabled);
-+        let flag = lock(&engine.rule_stats_enabled).enabled();
-         assert_eq!(flag, expected_end);
-         assert_eq!(
-             engine.runtime().unwrap().program.stats_enabled(),
-@@ -653,6 +654,21 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
-         );
+@@ -709,6 +710,35 @@ async fn concurrent_reload_and_rule_stats_toggle_stay_in_step() {
+         assert_eq!(engine.rules()[1].hit_count, u64::from(expected_end));
      }
  
 +    engine.set_additional_rule_stats_listener(true);
@@ -2774,16 +2581,30 @@ index 7ba2bf7ee9ce71a917c9f17816f1224238fdb5a7..dedbcc65d1bbe2d724637052ca6e4bb0
 +        })
 +        .await
 +        .unwrap();
-+    assert!(engine.runtime().unwrap().program.stats_enabled());
++    let step_hits = || {
++        let runtime = engine.runtime().unwrap();
++        let mut run = runtime.program.start();
++        let step = run.step(&flow, &state, &MatchCtx::new(&runtime.geo));
++        assert!(matches!(
++            step,
++            Step::Candidate {
++                target: "DIRECT",
++                ..
++            }
++        ));
++        let _ = run.finish();
++        engine.rules()[1].hit_count
++    };
++    assert_eq!(step_hits(), 1);
 +    engine.set_additional_rule_stats_listener(false);
-+    assert!(!engine.runtime().unwrap().program.stats_enabled());
++    assert_eq!(step_hits(), 0);
 +
      shuts_down_promptly(&engine).await;
  }
  
-@@ -1253,3 +1269,52 @@ async fn an_empty_profile_file_changes_nothing() {
-     assert_eq!(engine.general().await.unwrap().mixed_port, port);
-     engine.shutdown().await;
+@@ -1397,3 +1427,52 @@ pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
+     std::fs::remove_dir(index).unwrap();
+     std::fs::rename(aside, index).unwrap();
  }
 +
 +#[tokio::test]
@@ -2835,10 +2656,10 @@ index 7ba2bf7ee9ce71a917c9f17816f1224238fdb5a7..dedbcc65d1bbe2d724637052ca6e4bb0
 +    engine.shutdown().await;
 +}
 diff --git a/crates/engine/src/engine/tun.rs b/crates/engine/src/engine/tun.rs
-index 7493fa385ff000112b8f753656227b15b097be00..ba609c85d5045f322093f929f6fc44aafb55e95f 100644
+index 28543c7..e5f5759 100644
 --- a/crates/engine/src/engine/tun.rs
 +++ b/crates/engine/src/engine/tun.rs
-@@ -4,17 +4,53 @@ use std::sync::Arc;
+@@ -4,19 +4,53 @@ use std::sync::Arc;
  use std::sync::atomic::Ordering;
  
  use concord_common::sync::lock;
@@ -2851,7 +2672,8 @@ index 7493fa385ff000112b8f753656227b15b097be00..ba609c85d5045f322093f929f6fc44aa
  
  use super::Engine;
  use crate::apply::Applied;
-+use crate::error::Failure;
+-#[cfg(unix)]
+ use crate::error::Failure;
  use crate::faults::{Service, ServiceFault};
  #[cfg(unix)]
  use crate::tun::{InheritedTun, TunStartError, vpn_options};
@@ -2893,7 +2715,7 @@ index 7493fa385ff000112b8f753656227b15b097be00..ba609c85d5045f322093f929f6fc44aa
  /// Every start registers its receipt before awaiting anything, and every close waits for it.
  #[derive(Default)]
  pub(crate) struct TunSlot {
-@@ -23,7 +59,7 @@ pub(crate) struct TunSlot {
+@@ -25,7 +59,7 @@ pub(crate) struct TunSlot {
  }
  
  impl TunSlot {
@@ -2902,7 +2724,7 @@ index 7493fa385ff000112b8f753656227b15b097be00..ba609c85d5045f322093f929f6fc44aa
          self.runner
              .as_ref()
              .is_some_and(|runner| !runner.is_finished())
-@@ -76,7 +112,7 @@ impl Engine {
+@@ -71,7 +105,7 @@ impl Engine {
      /// `listener.ReCreateTun`: a running device with the same settings is left alone,
      /// and a start that failed is tried again by the next call.
      pub(super) async fn reconcile_tun(&self, applied: &Applied) {
@@ -2912,13 +2734,13 @@ index 7493fa385ff000112b8f753656227b15b097be00..ba609c85d5045f322093f929f6fc44aa
          let same = lock(&self.tun_config).as_ref() == Some(&desired);
          if same && slot.running() {
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae08581bca1fa 100644
+index 2b2a895..3acac29 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -7,8 +7,10 @@ use concord_common::{
-     Change, CoreOptions, FindProcessMode, GeneralChange, LogLevel, Origin, TunnelMode,
+@@ -9,8 +9,10 @@ use concord_common::{
  };
  use concord_config::general::General;
+ use concord_config::net::IpCidr;
 +use concord_config::tun::TunConfig;
  use concord_inbound::ReservedListeners;
  
@@ -2926,7 +2748,7 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
  use super::views::users_of;
  use super::{Engine, Outcome};
  use crate::apply::{Applied, listen_spec};
-@@ -284,6 +286,7 @@ impl Engine {
+@@ -278,6 +280,7 @@ impl Engine {
          let engine = Arc::clone(self);
          self.hand_over(async move {
              let applied = state.as_mut().expect("checked before the hand-over");
@@ -2934,7 +2756,7 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
              let reserved = engine
                  .reserve_listener_patch(&request, &applied.general)
                  .await?;
-@@ -294,6 +297,26 @@ impl Engine {
+@@ -288,6 +291,26 @@ impl Engine {
          .await
      }
  
@@ -2961,7 +2783,7 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
      async fn reserve_listener_patch(
          &self,
          request: &UpdateRequest,
-@@ -375,15 +398,7 @@ impl Engine {
+@@ -365,15 +388,7 @@ impl Engine {
          }
          let tun_on = request.tun.as_ref().is_some_and(|tun| tun.enable == Some(true));
          if let Some(patch) = request.tun {
@@ -2978,7 +2800,7 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
          }
          self.patch_credentials(
              &mut applied.general,
-@@ -469,6 +484,20 @@ impl Engine {
+@@ -457,6 +472,20 @@ impl Engine {
      }
  }
  
@@ -2996,10 +2818,10 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
 +    }
 +}
 +
- /// A patch's named values, read before anything changes: a value that names nothing refuses
- /// the whole patch, as mihomo refuses a PATCH body it cannot decode.
  /// What `update` can change that a host keeps, so a patch reports only what moved.
-@@ -568,11 +597,15 @@ impl Engine {
+ struct Settled {
+     mode: TunnelMode,
+@@ -565,9 +594,13 @@ impl Engine {
          save: Option<Vec<u8>>,
          host_credential: Option<String>,
          on_committed: Option<super::OnCommitted>,
@@ -3007,25 +2829,23 @@ index 8ef9b23afe7ffc5d41f8d25ebe01f04a664118d2..7e87a8c84136eeac611a7d709abae085
      ) -> Result<(), Failure> {
          let fell_back = applied.fell_back;
          let committed = async {
-             #[cfg(test)]
-             self.test_hooks.pause_before_commit().await;
 +            if preserve_tun && let Some(current) = state.as_ref() {
 +                TunSettings::of(current).check_reload(&TunSettings::of(&applied))?;
 +            }
              let mesh = self
                  .plan_mesh_for_setup(applied.mesh.clone())
                  .await
-@@ -718,7 +751,7 @@ impl Engine {
+@@ -682,7 +715,7 @@ impl Engine {
+             if let Some(servers) = settings.system_dns.clone() {
+                 runtime.dns.set_system_servers(servers);
              }
-             let stats_enabled = lock(&self.rule_stats_enabled);
+-            runtime.program.set_stats_enabled(settings.rule_stats);
++            runtime.program.set_stats_enabled(settings.rule_stats_enabled());
              self.shared.tunnel.install(runtime.clone());
--            runtime.program.set_stats_enabled(*stats_enabled);
-+            runtime.program.set_stats_enabled(stats_enabled.enabled());
          }
-         *state = Some(applied);
-         self.configured.store(true, Ordering::SeqCst);
+         self.set_applied(state, Some(applied));
 diff --git a/crates/engine/src/engine/views.rs b/crates/engine/src/engine/views.rs
-index ea1f386bc6add4fe5950712b05646dd605a163b7..ad225cf983ecb594bc9473dea37f2773331df6dc 100644
+index f313a67..6bdc02c 100644
 --- a/crates/engine/src/engine/views.rs
 +++ b/crates/engine/src/engine/views.rs
 @@ -9,8 +9,8 @@ use crate::faults::ServiceFault;
@@ -3039,32 +2859,26 @@ index ea1f386bc6add4fe5950712b05646dd605a163b7..ad225cf983ecb594bc9473dea37f2773
  };
  
  impl Engine {
-@@ -140,12 +140,22 @@ impl Engine {
+@@ -140,8 +140,18 @@ impl Engine {
      }
  
      pub fn set_rule_stats_enabled(&self, enabled: bool) {
--        let mut flag = lock(&self.rule_stats_enabled);
--        *flag = enabled;
-+        self.update_rule_stats(|listeners| listeners.profile = enabled);
++        self.update_rule_stats(|settings| settings.rule_stats = enabled);
 +    }
 +
 +    /// An additional controller can serve rules even without a profile listener.
 +    pub fn set_additional_rule_stats_listener(&self, enabled: bool) {
-+        self.update_rule_stats(|listeners| listeners.additional = enabled);
++        self.update_rule_stats(|settings| settings.additional_rule_stats = enabled);
 +    }
 +
-+    fn update_rule_stats(&self, update: impl FnOnce(&mut super::RuleStatsListeners)) {
-+        let mut listeners = lock(&self.rule_stats_enabled);
-+        update(&mut listeners);
-+        let enabled = listeners.enabled();
++    fn update_rule_stats(&self, update: impl FnOnce(&mut super::RuntimeSettings)) {
+         let mut settings = lock(&self.runtime_settings);
+-        settings.rule_stats = enabled;
++        update(&mut settings);
++        let enabled = settings.rule_stats_enabled();
          let moved = self
              .runtime()
              .is_some_and(|runtime| runtime.program.set_stats_enabled(enabled));
--        drop(flag);
-+        drop(listeners);
-         if moved {
-             self.route.moved();
-         }
 @@ -177,8 +187,13 @@ impl Engine {
  
      /// Waits for reconciliation before reporting whether the DNS listener accepts
@@ -3107,290 +2921,8 @@ index ea1f386bc6add4fe5950712b05646dd605a163b7..ad225cf983ecb594bc9473dea37f2773
          }
      }
  
-diff --git a/crates/engine/src/resources/rule_providers.rs b/crates/engine/src/resources/rule_providers.rs
-index e0881631222e33118d57a7b2c12d4dc276f86efc..0b395c18609ee7d1c2a2111fb526fd7be27c325f 100644
---- a/crates/engine/src/resources/rule_providers.rs
-+++ b/crates/engine/src/resources/rule_providers.rs
-@@ -12,7 +12,7 @@ use concord_common::{
- use concord_config::provider::{HttpSource, RuleBehavior, RuleProviderDef, RuleSource};
- use concord_group::{
-     CacheGate, CacheGuard, CacheSync, FetchBudget, FetchRequest, Fetcher, LocalMiss, PayloadRef,
--    PayloadSource, is_stale, with_cache_gate,
-+    PayloadSource, ProviderRefresh, is_stale, with_cache_gate,
- };
- use concord_platform::HomeDir;
- use concord_rules::{
-@@ -76,7 +76,8 @@ pub(crate) struct RuleProvider {
-     path: Option<PathBuf>,
-     updated_at: Mutex<Option<SystemTime>>,
-     hash: Mutex<Option<Hash>>,
--    updating: AtomicBool,
-+    carried_loaded_set: AtomicBool,
-+    updating: Arc<tokio::sync::Mutex<()>>,
-     gate: Arc<tokio::sync::Mutex<CacheGate>>,
- }
- 
-@@ -125,6 +126,15 @@ impl RuleProvider {
-         !matches!(self.def.source, RuleSource::Inline { .. })
-     }
- 
-+    pub fn carry_set_from(&self, previous: &Self) {
-+        if (previous.carried_loaded_set.load(Ordering::Relaxed)
-+            || previous.current_hash().is_some())
-+            && self.handle.take_from(&previous.handle)
-+        {
-+            self.carried_loaded_set.store(true, Ordering::Relaxed);
-+        }
-+    }
-+
-     fn remember(&self, hash: Option<Hash>, at: SystemTime) {
-         if let Some(hash) = hash {
-             *lock(&self.hash) = Some(hash);
-@@ -216,7 +226,8 @@ impl RuleProviders {
-                 path,
-                 updated_at: Mutex::new(None),
-                 hash: Mutex::new(None),
--                updating: AtomicBool::new(false),
-+                carried_loaded_set: AtomicBool::new(false),
-+                updating: Arc::new(tokio::sync::Mutex::new(())),
-                 gate: Arc::new(tokio::sync::Mutex::new(CacheGate::default())),
-             }));
-         }
-@@ -300,8 +311,9 @@ impl RuleProviders {
-     /// mihomo's `Fetcher.loadBuf`.
-     async fn load(
-         &self,
--        provider: &RuleProvider,
-+        provider: &Arc<RuleProvider>,
-         mut load: RuleLoad<'_>,
-+        report: &mut Option<ProviderRefresh>,
-     ) -> Result<(Refresh, Option<SystemTime>), LocalMiss<RuleLoadError>> {
-         let initial = matches!(
-             load,
-@@ -375,30 +387,33 @@ impl RuleProviders {
-             last_repair = Some((hash, self.fetch_geo_faults(&parsed.geo_faults).await));
-             gate = provider.gate.clone().lock_owned().await;
-         };
-+        let live = provider.clone();
-+        let route = self.route.clone();
-         prepared
-             .sync_cache(
-                 &provider.def.name,
-                 gate,
-                 &self.home,
--                |outcome| match outcome {
-+                move |outcome| match outcome {
-                     CacheSync::Unchanged => {
--                        provider.remember(None, SystemTime::now());
-+                        live.remember(None, SystemTime::now());
-                         Refresh::Unchanged
-                     }
-                     CacheSync::Updated {
-                         hash,
-                         value: parsed,
-                     } => {
--                        provider.publish(parsed);
--                        provider.remember(
-+                        live.publish(parsed);
-+                        live.remember(
-                             Some(hash),
-                             modified.filter(|_| initial).unwrap_or_else(SystemTime::now),
-                         );
--                        self.route.moved();
-+                        route.moved();
-                         Refresh::Updated
-                     }
-                 },
-                 RuleLoadError::from_io,
-+                report,
-             )
-             .await
-             .map(|refresh| (refresh, modified))
-@@ -421,7 +436,7 @@ impl RuleProviders {
-     }
- 
-     /// True means what is on disk is older than the update interval.
--    pub(crate) async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
-+    pub(crate) async fn initial(&self, provider: &Arc<RuleProvider>) -> Result<bool, RuleLoadError> {
-         if let RuleSource::Inline { payload } = &provider.def.source {
-             let parsed = self.parse_entries(provider, payload).await;
-             let _gate = provider.gate.clone().lock_owned().await;
-@@ -430,14 +445,17 @@ impl RuleProviders {
-             return Ok(false);
-         }
-         // Parse fallback outside `gate` only so geo-fault fetches do not block concurrent commits.
--        let fallback = if !provider.def.fallback.is_empty() && provider.current_hash().is_none() {
-+        let fallback = if !provider.def.fallback.is_empty()
-+            && provider.current_hash().is_none()
-+            && !provider.carried_loaded_set.load(Ordering::Acquire)
-+        {
-             Some(self.parse_entries(provider, &provider.def.fallback).await)
-         } else {
-             None
-         };
-         if let Some(path) = provider.path.as_deref() {
-             match self
--                .load(provider, RuleLoad::InitialCache(path, fallback))
-+                .load(provider, RuleLoad::InitialCache(path, fallback), &mut None)
-                 .await
-             {
-                 Ok((refresh, modified)) => {
-@@ -456,14 +474,22 @@ impl RuleProviders {
-             return Err(ResourceError::Other("no path".to_string()).into());
-         };
-         let body = self.download(provider, http).await?;
--        self.load(provider, RuleLoad::InitialDownload(body))
-+        self.load(provider, RuleLoad::InitialDownload(body), &mut None)
-             .await
-             .map_err(|miss| miss.into_error(RuleLoadError::from_io))?;
-         Ok(false)
-     }
- 
-     /// mihomo's `Fetcher.Update`.
--    pub async fn pull(&self, provider: &RuleProvider) -> Result<Refresh, ResourceError> {
-+    pub async fn pull(&self, provider: &Arc<RuleProvider>) -> Result<Refresh, ResourceError> {
-+        self.pull_reported(provider, &mut None).await
-+    }
-+
-+    pub async fn pull_reported(
-+        &self,
-+        provider: &Arc<RuleProvider>,
-+        report: &mut Option<ProviderRefresh>,
-+    ) -> Result<Refresh, ResourceError> {
-         let load = match &provider.def.source {
-             RuleSource::Inline { .. } => {
-                 let _gate = provider.gate.clone().lock_owned().await;
-@@ -478,7 +504,7 @@ impl RuleProviders {
-             ),
-             RuleSource::Http(http) => RuleLoad::Update(self.download(provider, http).await?),
-         };
--        self.load(provider, load)
-+        self.load(provider, load, report)
-             .await
-             .map(|(refresh, _)| refresh)
-             .map_err(|miss| ResourceError::Load(Box::new(miss.into_error(RuleLoadError::from_io))))
-@@ -518,11 +544,23 @@ impl RuleProviders {
-         Ok(PayloadSource::downloaded(spilled, path))
-     }
- 
-+    #[cfg(test)]
-     pub async fn side_load(
-         &self,
--        provider: &RuleProvider,
-+        provider: &Arc<RuleProvider>,
-         bytes: Vec<u8>,
-     ) -> Result<(), RuleLoadError> {
-+        self.side_load_reported(provider, bytes, &mut None)
-+            .await
-+            .map(|_| ())
-+    }
-+
-+    pub async fn side_load_reported(
-+        &self,
-+        provider: &Arc<RuleProvider>,
-+        bytes: Vec<u8>,
-+        report: &mut Option<ProviderRefresh>,
-+    ) -> Result<Refresh, RuleLoadError> {
-         let Some(dest) = provider.path.clone() else {
-             return Err(RuleLoadError::Write(std::io::Error::new(
-                 std::io::ErrorKind::InvalidInput,
-@@ -530,16 +568,20 @@ impl RuleProviders {
-             )));
-         };
-         let limit = provider.budget().decoded_bytes;
--        self.reported(provider, async {
-+        let has_report = report.is_some();
-+        let run = async {
-             let source =
-                 PayloadSource::side_load(bytes, limit, dest).map_err(RuleLoadError::Budget)?;
--            self.load(provider, RuleLoad::Update(source))
-+            self.load(provider, RuleLoad::Update(source), report)
-                 .await
-                 .map(|(refresh, _)| refresh)
-                 .map_err(|miss| miss.into_error(RuleLoadError::from_io))
--        })
--        .await
--        .map(|_| ())
-+        };
-+        if has_report {
-+            run.await
-+        } else {
-+            self.reported(provider, run).await
-+        }
-     }
- 
-     fn report(&self, provider: &RuleProvider, phase: ResourcePhase) {
-@@ -563,11 +605,18 @@ impl RuleProviders {
-         outcome
-     }
- 
--    pub fn claim<'a>(&self, provider: &'a RuleProvider) -> Option<RuleClaim<'a>> {
--        if provider.updating.swap(true, Ordering::AcqRel) {
--            return None;
--        }
--        Some(RuleClaim(&provider.updating))
-+    pub fn claim(&self, provider: &RuleProvider) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-+        provider.updating.clone().try_lock_owned().ok()
-+    }
-+
-+    pub fn start_report(
-+        self: &Arc<Self>,
-+        provider: &Arc<RuleProvider>,
-+        claim: tokio::sync::OwnedMutexGuard<()>,
-+    ) -> ProviderRefresh {
-+        let providers = self.clone();
-+        let provider = provider.clone();
-+        ProviderRefresh::start(claim, move |phase| providers.report(&provider, phase))
-     }
- 
-     /// `answered` holds back every step of each first load, as
-@@ -595,7 +644,7 @@ impl RuleProviders {
- 
-     async fn run(
-         &self,
--        provider: &RuleProvider,
-+        provider: &Arc<RuleProvider>,
-         answered: &CancellationToken,
-         loading: &AtomicUsize,
-         stop: &CancellationToken,
-@@ -651,7 +700,10 @@ impl RuleProviders {
-         if let Some(mut watch) = watch {
-             loop {
-                 watch.changed().await;
--                self.pull_with_log(provider).await;
-+                let _claim = provider.updating.lock().await;
-+                if let Err(err) = self.reported(provider, self.pull(provider)).await {
-+                    tracing::warn!("[Provider] {} pull error: {err}", provider.def.name);
-+                }
-             }
-         }
-         if provider.def.interval == 0 || !matches!(provider.def.source, RuleSource::Http(_)) {
-@@ -672,7 +724,7 @@ impl RuleProviders {
-         }
-     }
- 
--    async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
-+    async fn pull_with_log(&self, provider: &Arc<RuleProvider>) -> bool {
-         let Some(_claim) = self.claim(provider) else {
-             return false;
-         };
-@@ -684,14 +736,6 @@ impl RuleProviders {
-     }
- }
- 
--pub(crate) struct RuleClaim<'a>(&'a AtomicBool);
--
--impl Drop for RuleClaim<'_> {
--    fn drop(&mut self) {
--        self.0.store(false, Ordering::Release);
--    }
--}
--
- #[cfg(test)]
- mod tests {
-     use std::path::PathBuf;
 diff --git a/crates/engine/src/views.rs b/crates/engine/src/views.rs
-index ef004401125ff07138d7b0b8c5e953d4dcd6ab24..81a4fd9b6da916b8f45185ebc5a763c5e52b7ab7 100644
+index ef00440..81a4fd9 100644
 --- a/crates/engine/src/views.rs
 +++ b/crates/engine/src/views.rs
 @@ -1,6 +1,7 @@
@@ -3411,281 +2943,26 @@ index ef004401125ff07138d7b0b8c5e953d4dcd6ab24..81a4fd9b6da916b8f45185ebc5a763c5
      pub current_profile: bool,
      pub fake_ip6_range: Option<concord_config::net::IpCidr>,
  }
-diff --git a/crates/engine/tests/e2e.rs b/crates/engine/tests/e2e.rs
-index 2e16a7c7ef09127882df399043a9be56cc3739de..d09fc5d93d46874d4a2bfd6fe9e666325c49eca8 100644
---- a/crates/engine/tests/e2e.rs
-+++ b/crates/engine/tests/e2e.rs
-@@ -181,6 +181,12 @@ async fn http_server<B: AsRef<[u8]> + Send + Sync + 'static>(
- 
- /// A SOCKS5 server that counts what passes through it, to show a flow took a node.
- async fn upstream_socks() -> (u16, Arc<Mutex<Vec<String>>>) {
-+    upstream_socks_with_target(None).await
-+}
-+
-+async fn upstream_socks_with_target(
-+    only_target: Option<SocketAddr>,
-+) -> (u16, Arc<Mutex<Vec<String>>>) {
-     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-     let port = listener.local_addr().unwrap().port();
-     let seen = Arc::new(Mutex::new(Vec::new()));
-@@ -196,7 +202,11 @@ async fn upstream_socks() -> (u16, Arc<Mutex<Vec<String>>>) {
-                 client.write_all(&[5, 0]).await.ok()?;
-                 let target = read_socks_target(&mut client).await?;
-                 lock(&log).push(target.clone());
--                let mut remote = TcpStream::connect(&target).await.ok()?;
-+                let mut remote = match only_target {
-+                    Some(addr) => TcpStream::connect(addr).await,
-+                    None => TcpStream::connect(&target).await,
-+                }
-+                .ok()?;
-                 client
-                     .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-                     .await
-@@ -2333,6 +2343,25 @@ async fn empty_mrs_cache_does_not_mark_provider_loaded() {
-     rig.engine.shutdown().await;
- }
- 
-+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-+async fn explicit_rule_provider_refresh_excludes_inline_rules() {
-+    let rig = Rig::new();
-+    rig.apply(
-+        "rule-providers:\n  inline: {type: inline, behavior: domain, payload: [example.com]}\n\
-+         rules:\n  - RULE-SET,inline,REJECT\n  - MATCH,DIRECT\n",
-+    )
-+    .await
-+    .unwrap();
-+
-+    let providers = rig.engine.providers();
-+    assert!(matches!(
-+        providers.update_rule("inline").await,
-+        Err(Failure::ProviderNotFound { .. })
-+    ));
-+    providers.update("inline").await.unwrap();
-+    rig.engine.shutdown().await;
-+}
-+
- #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
- async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
-     let rig = Rig::new();
-@@ -2424,3 +2453,54 @@ async fn cancelling_a_provider_caller_after_publication_preserves_its_terminal_e
-         rig.engine.shutdown().await;
-     }
- }
-+
-+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-+async fn a_rule_provider_keeps_the_loaded_file_rules_across_reload_when_the_source_is_missing() {
-+    let echo = tcp_echo().await;
-+    let rig = Rig::new();
-+    let path = rig.home.path().join("r.txt");
-+    let config = format!(
-+        "rule-providers:\n  local:\n    type: file\n    behavior: ipcidr\n    format: text\n    path: r.txt\n    payload:\n      - {}/32\n\
-+         rules:\n  - RULE-SET,local,REJECT\n  - MATCH,DIRECT\n",
-+        echo.ip()
-+    );
-+    std::fs::write(&path, "10.0.0.0/8\n").unwrap();
-+    rig.apply(&config).await.unwrap();
-+    rig.engine.start_listeners().await;
-+    assert!(wait_loaded(&rig, "local").await);
-+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
-+    round_trip(&mut stream).await;
-+    drop(stream);
-+
-+    let old_failures = rig
-+        .events
-+        .phases("local")
-+        .iter()
-+        .filter(|phase| matches!(phase, ResourcePhase::Failed(_)))
-+        .count();
-+    std::fs::remove_file(&path).unwrap();
-+    rig.apply(&config).await.unwrap();
-+    assert!(
-+        rig.events
-+            .wait_for(PATIENCE, || {
-+                rig.events
-+                    .phases("local")
-+                    .iter()
-+                    .filter(|phase| matches!(phase, ResourcePhase::Failed(_)))
-+                    .count()
-+                    > old_failures
-+            })
-+            .await
-+    );
-+    let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
-+    round_trip(&mut stream).await;
-+    drop(stream);
-+    std::fs::write(path, format!("{}/32\n", echo.ip())).unwrap();
-+    assert!(
-+        rig.events
-+            .wait_for(PATIENCE, || rig.events.loaded_count("local") >= 2)
-+            .await
-+    );
-+    assert!(refused(rig.mixed, echo).await);
-+    rig.engine.shutdown().await;
-+}
 diff --git a/crates/engine/tests/e2e/mesh.rs b/crates/engine/tests/e2e/mesh.rs
-index 89bceeb988918ec8e29562de2c19dc0fd2f019ce..a7d258500ba041459a9eabd0cb588ca6cd9624a6 100644
+index f378013..e3fb6e5 100644
 --- a/crates/engine/tests/e2e/mesh.rs
 +++ b/crates/engine/tests/e2e/mesh.rs
-@@ -538,8 +538,9 @@ async fn a_flow_taken_for_one_of_a_names_addresses_is_dialed_at_that_address() {
+@@ -595,8 +595,9 @@ async fn a_flow_taken_for_one_of_a_names_addresses_is_dialed_at_that_address() {
  
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
  async fn a_flow_to_an_address_the_network_holds_is_dialed_there_when_its_name_is_restored() {
 +    let echo = tcp_echo().await;
      let (dns, _) = nameserver(RECORDS).await;
 -    let (tailnet, to_tailnet) = upstream_socks().await;
-+    let (tailnet, to_tailnet) = upstream_socks_with_target(Some(echo)).await;
++    let (tailnet, to_tailnet) = upstream_socks_to(Some(echo.port())).await;
      let listen = port_to_bind_later();
      let rig = joined();
      rig.apply(&format!(
-diff --git a/crates/group/src/fetch.rs b/crates/group/src/fetch.rs
-index ef4c470da6971e29de9d63c5c940b5e70650f250..a69575145eb7cebdaf2a4ce0200c2ac7b6e5f36f 100644
---- a/crates/group/src/fetch.rs
-+++ b/crates/group/src/fetch.rs
-@@ -11,6 +11,7 @@ use concord_common::budget::{
-     BudgetExceeded, ByteBudget, DEFAULT_GEO_LIMIT, DEFAULT_RESOURCE_LIMIT, read_chunks_bounded,
- };
- use concord_common::stream_buffer::COPY_BUFFER_SIZE;
-+use concord_common::{Fetch, ResourcePhase};
- use concord_platform::mmap::MappedFile;
- use concord_platform::{HomeDir, ReplaceError};
- use md5::{Digest as _, Md5};
-@@ -319,10 +320,32 @@ impl PayloadSource {
-     }
- }
- 
-+/// Keeps a refresh claim and its terminal event together through a cache publication.
-+pub struct ProviderRefresh {
-+    event: Fetch<Box<dyn Fn(ResourcePhase) + Send>>,
-+    _claim: tokio::sync::OwnedMutexGuard<()>,
-+}
-+
-+impl ProviderRefresh {
-+    pub fn start(
-+        claim: tokio::sync::OwnedMutexGuard<()>,
-+        emit: impl Fn(ResourcePhase) + Send + 'static,
-+    ) -> Self {
-+        Self {
-+            event: Fetch::start(Box::new(emit)),
-+            _claim: claim,
-+        }
-+    }
-+
-+    pub fn finish(self, phase: ResourcePhase) {
-+        self.event.finish(phase);
-+    }
-+}
-+
- /// A cache decision produced from a particular body.
- pub struct PreparedPayload<T>(PayloadSource, CacheSync<T>);
- 
--impl<T> PreparedPayload<T> {
-+impl<T: Send + 'static> PreparedPayload<T> {
-     pub fn parsed(&self) -> Option<&T> {
-         match &self.1 {
-             CacheSync::Unchanged => None,
-@@ -331,19 +354,29 @@ impl<T> PreparedPayload<T> {
-     }
- 
-     /// Persists this body, then publishes the outcome through `finish` under the same gate.
--    pub async fn sync_cache<E, R>(
-+    pub async fn sync_cache<E, R: Send + 'static>(
-         self,
-         provider_name: &str,
-         mut gate: CacheGuard,
-         home: &Arc<HomeDir>,
--        finish: impl FnOnce(CacheSync<T>) -> R,
-+        finish: impl FnOnce(CacheSync<T>) -> R + Send + 'static,
-         map_io: impl FnOnce(io::Error) -> E,
-+        report: &mut Option<ProviderRefresh>,
-     ) -> Result<R, E> {
-         let Self(source, outcome) = self;
-+        let unchanged = matches!(outcome, CacheSync::Unchanged);
-         let PayloadInner::Commit { payload, hash } = source.0 else {
--            return Ok(finish(outcome));
-+            let phase = if unchanged {
-+                ResourcePhase::Unchanged
-+            } else {
-+                ResourcePhase::Updated
-+            };
-+            let result = finish(outcome);
-+            if let Some(report) = report.take() {
-+                report.finish(phase);
-+            }
-+            return Ok(result);
-         };
--        let unchanged = matches!(outcome, CacheSync::Unchanged);
-         let verify = gate.needs_verification;
-         gate.needs_verification = true;
-         let home = home.clone();
-@@ -378,6 +411,32 @@ impl<T> PreparedPayload<T> {
-                 return Err(map_io(err));
-             }
-         }
-+        if let Some(report) = report.take() {
-+            let phase = if unchanged {
-+                ResourcePhase::Unchanged
-+            } else {
-+                ResourcePhase::Updated
-+            };
-+            let subscriber = tracing::dispatcher::get_default(Clone::clone);
-+            let (mut gate, result) = match with_cache_gate(gate, move || {
-+                tracing::dispatcher::with_default(&subscriber, || {
-+                    let result = finish(outcome);
-+                    report.finish(phase);
-+                    result
-+                })
-+            })
-+            .await
-+            {
-+                Ok(pair) => pair,
-+                Err(err) => {
-+                    return Err(map_io(io::Error::other(format!(
-+                        "cache publish task failed (disk state unknown): {err}"
-+                    ))));
-+                }
-+            };
-+            gate.needs_verification = false;
-+            return Ok(result);
-+        }
-         let result = finish(outcome);
-         gate.needs_verification = false;
-         Ok(result)
-@@ -623,6 +682,7 @@ mod tests {
-                 &home,
-                 std::convert::identity,
-                 std::convert::identity,
-+                &mut None,
-             )
-             .await
-             .unwrap()
-@@ -651,6 +711,7 @@ mod tests {
-                 &home,
-                 std::convert::identity,
-                 std::convert::identity,
-+                &mut None,
-             )
-             .await
-             .unwrap()
-diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
-index 125d3aac86066d21f9351f58c4932bce5c4aa884..53e05f9b6d63fb4b25209b6bd995ccddda7e68d1 100644
---- a/crates/group/src/lib.rs
-+++ b/crates/group/src/lib.rs
-@@ -34,8 +34,8 @@ pub use deps::{
- pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
- pub use fetch::{
-     CacheGate, CacheGuard, CacheSync, FetchBudget, FetchHead, FetchRequest, Fetcher, LocalMiss,
--    PayloadRef, PayloadSource, PreparedPayload, Spilled, SpilledReader, download_spilled, is_stale,
--    with_cache_gate,
-+    PayloadRef, PayloadSource, PreparedPayload, ProviderRefresh, Spilled, SpilledReader,
-+    download_spilled, is_stale, with_cache_gate,
- };
- pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
- pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 diff --git a/crates/group/src/outbounds/select.rs b/crates/group/src/outbounds/select.rs
-index bf79bbee3f227e36b7c8cab169ae7df878b70d71..4f621393f3869dcc39b6ec697bf2d712edd29cf3 100644
+index fd3e5ad..82fbf89 100644
 --- a/crates/group/src/outbounds/select.rs
 +++ b/crates/group/src/outbounds/select.rs
-@@ -17,6 +17,7 @@ pub enum SelectError {
+@@ -18,6 +18,7 @@ pub enum SelectError {
      NoGroup,
      NotSelectable,
      NoProxy,
@@ -3693,7 +2970,7 @@ index bf79bbee3f227e36b7c8cab169ae7df878b70d71..4f621393f3869dcc39b6ec697bf2d712
  }
  
  pub struct Staged {
-@@ -65,6 +66,16 @@ impl Outbounds {
+@@ -66,6 +67,16 @@ impl Outbounds {
      /// marked under test before it is stored, so routing in between cannot drop
      /// the pick before the test decides.
      pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
@@ -3710,7 +2987,7 @@ index bf79bbee3f227e36b7c8cab169ae7df878b70d71..4f621393f3869dcc39b6ec697bf2d712
          let target = match self.lookup(group) {
              Some(Found::Node(Node::Group(target))) => target,
              Some(_) => return Err(SelectError::NotSelectable),
-@@ -73,6 +84,13 @@ impl Outbounds {
+@@ -74,6 +85,13 @@ impl Outbounds {
          if !target.is_selectable() {
              return Err(SelectError::NotSelectable);
          }
@@ -3724,7 +3001,7 @@ index bf79bbee3f227e36b7c8cab169ae7df878b70d71..4f621393f3869dcc39b6ec697bf2d712
          let before = target.now(&dummy_flow(Address::new("", 0), Network::Tcp));
          let store = &self.shared.selections;
          let mut probing = None;
-@@ -84,10 +102,6 @@ impl Outbounds {
+@@ -85,10 +103,6 @@ impl Outbounds {
                  store.remove(group);
              }
          } else {
@@ -3735,296 +3012,11 @@ index bf79bbee3f227e36b7c8cab169ae7df878b70d71..4f621393f3869dcc39b6ec697bf2d712
              target.cancel_pending_pick();
              if matches!(target.policy(), Policy::Fallback)
                  && members
-diff --git a/crates/group/src/provider/mod.rs b/crates/group/src/provider/mod.rs
-index 61c59ce2c58244e55608985c2daa278bf46e5cd4..092d2a4af47c43ccc845bce2d5bb00ffdbc87254 100644
---- a/crates/group/src/provider/mod.rs
-+++ b/crates/group/src/provider/mod.rs
-@@ -3,7 +3,6 @@ mod nodes;
- mod schedule;
- 
- use std::path::PathBuf;
--use std::sync::atomic::{AtomicBool, Ordering};
- use std::sync::{Arc, Mutex, Weak};
- use std::time::{Duration, SystemTime};
- 
-@@ -95,7 +94,7 @@ pub struct ProxyProvider {
-     nodes: ArcSwap<ProviderNodes>,
-     state: Mutex<State>,
-     gate: Arc<tokio::sync::Mutex<CacheGate>>,
--    updating: AtomicBool,
-+    updating: Arc<tokio::sync::Mutex<()>>,
-     check: Arc<Check>,
-     shared: Arc<Shared>,
- }
-@@ -246,7 +245,7 @@ impl ProxyProvider {
-                     ..State::default()
-                 }),
-                 gate: Arc::new(tokio::sync::Mutex::new(CacheGate::default())),
--                updating: AtomicBool::new(false),
-+                updating: Arc::new(tokio::sync::Mutex::new(())),
-                 check: Check::new(params, Source::Provider(weak.clone())),
-                 shared,
-             }
-@@ -422,21 +421,27 @@ impl ProxyProvider {
-         drop(self.gate.lock().await);
-     }
- 
--    async fn load_source(&self, source: PayloadSource) -> Result<Refresh, ProviderError> {
-+    async fn load_source(
-+        self: &Arc<Self>,
-+        source: PayloadSource,
-+        report: &mut Option<crate::ProviderRefresh>,
-+    ) -> Result<Refresh, ProviderError> {
-         let gate = self.gate.clone().lock_owned().await;
--        self.load_source_locked(gate, source, None).await
-+        self.load_source_locked(gate, source, None, report).await
-     }
- 
-     async fn load_source_locked(
--        &self,
-+        self: &Arc<Self>,
-         gate: CacheGuard,
-         source: PayloadSource,
-         updated_at: Option<SystemTime>,
-+        report: &mut Option<crate::ProviderRefresh>,
-     ) -> Result<Refresh, ProviderError> {
-         if *self.shared.provider_retired.lock().await {
-             return Err(ProviderError::Retired);
-         }
-         let current = self.state().hash;
-+        let provider = self.clone();
-         source
-             .prepare(current, async |payload| self.parse_source(payload).await)
-             .await?
-@@ -444,25 +449,32 @@ impl ProxyProvider {
-                 &self.name,
-                 gate,
-                 &self.shared.home,
--                |outcome| match outcome {
-+                move |outcome| match outcome {
-                     CacheSync::Unchanged => {
--                        self.state().updated_at = Some(SystemTime::now());
-+                        let mut state = provider.state();
-+                        state.updated_at = Some(SystemTime::now());
-+                        state.failures = 0;
-                         Refresh::Unchanged
-                     }
-                     CacheSync::Updated { hash, value: items } => {
--                        self.apply(items);
--                        let mut state = self.state();
-+                        provider.apply(items);
-+                        let mut state = provider.state();
-                         state.updated_at = Some(updated_at.unwrap_or_else(SystemTime::now));
-                         state.hash = Some(hash);
-+                        state.failures = 0;
-                         Refresh::Updated
-                     }
-                 },
-                 ProviderError::from_io,
-+                report,
-             )
-             .await
-     }
- 
--    async fn pull(&self) -> Result<Refresh, ProviderError> {
-+    pub(crate) async fn pull(
-+        self: &Arc<Self>,
-+        report: &mut Option<crate::ProviderRefresh>,
-+    ) -> Result<Refresh, ProviderError> {
-         match &self.vehicle {
-             Vehicle::File { path } => {
-                 let gate = self.gate.clone().lock_owned().await;
-@@ -475,7 +487,7 @@ impl ProxyProvider {
-                     .await
-                     .map_err(|err| ProviderError::Io(err.to_string()))?;
-                 let bytes = res.map_err(ProviderError::from_io)?;
--                self.load_source_locked(gate, PayloadSource::local(bytes), None)
-+                self.load_source_locked(gate, PayloadSource::local(bytes), None, report)
-                     .await
-             }
-             Vehicle::Inline { .. } => Err(ProviderError::Io(
-@@ -512,7 +524,7 @@ impl ProxyProvider {
-                 if !head.is_success() {
-                     return Err(ProviderError::status(head.status));
-                 }
--                self.load_source(PayloadSource::downloaded(spilled, path.clone()))
-+                self.load_source(PayloadSource::downloaded(spilled, path.clone()), report)
-                     .await
-             }
-         }
-@@ -522,7 +534,7 @@ impl ProxyProvider {
-     /// a local read failure (matching `RuleProviders`: `File` returns an error, `Http` falls back
-     /// to network).
-     async fn load_local_initial(
--        &self,
-+        self: &Arc<Self>,
-         gate: CacheGuard,
-         path: PathBuf,
-     ) -> Result<bool, LocalMiss<ProviderError>> {
-@@ -533,13 +545,13 @@ impl ProxyProvider {
-                 .map_err(|err| LocalMiss::Unreadable(std::io::Error::other(err)))?;
-         let (bytes, modified) = local.map_err(LocalMiss::from_io)?;
-         let refresh = self
--            .load_source_locked(gate, PayloadSource::local(bytes), modified)
-+            .load_source_locked(gate, PayloadSource::local(bytes), modified, &mut None)
-             .await
-             .map_err(LocalMiss::Failed)?;
-         Ok(matches!(refresh, Refresh::Updated) && is_stale(modified, self.interval()))
-     }
- 
--    async fn initial_once(&self) -> Result<bool, ProviderError> {
-+    async fn initial_once(self: &Arc<Self>) -> Result<bool, ProviderError> {
-         if let Some(path) = self.file_path().cloned() {
-             let gate = self.gate.clone().lock_owned().await;
-             if self.state().hash.is_some() {
-@@ -556,12 +568,12 @@ impl ProxyProvider {
-                 }
-             }
-         }
--        self.pull().await.map(|_| false)
-+        self.pull(&mut None).await.map(|_| false)
-     }
- 
-     /// Loads what is on disk, then the network if there is nothing usable.
-     /// True means the file is older than the update interval.
--    pub async fn initial(&self) -> Result<bool, ProviderError> {
-+    pub async fn initial(self: &Arc<Self>) -> Result<bool, ProviderError> {
-         if matches!(self.vehicle, Vehicle::Inline { .. }) {
-             return Ok(false);
-         }
-@@ -575,37 +587,53 @@ impl ProxyProvider {
-     }
- 
-     /// The manual update the host asks for. Two at once are refused.
--    pub async fn update(&self) -> Result<(), ProviderError> {
--        let _claim = self.claim()?;
--        self.reported(async {
--            if let Vehicle::Inline { .. } = self.vehicle {
--                self.state().updated_at = Some(SystemTime::now());
--                return Ok(Refresh::Unchanged);
--            }
--            self.pull().await
--        })
--        .await
--        .map(|_| ())
-+    pub async fn update(self: &Arc<Self>) -> Result<(), ProviderError> {
-+        let mut report = Some(self.start_report(self.claim()?));
-+        let result = if let Vehicle::Inline { .. } = self.vehicle {
-+            self.state().updated_at = Some(SystemTime::now());
-+            Ok(Refresh::Unchanged)
-+        } else {
-+            self.pull(&mut report).await
-+        };
-+        self.finish_report(report, result).map(|_| ())
-     }
- 
-     pub async fn side_load(
--        &self,
-+        self: &Arc<Self>,
-         data: impl AsRef<[u8]> + Into<Vec<u8>>,
-     ) -> Result<(), ProviderError> {
--        let _claim = self.claim()?;
-+        let claim = self.claim()?;
-         let Some(dest) = self.file_path().cloned() else {
-             return Err(ProviderError::Io(
-                 "an inline provider takes no side load".into(),
-             ));
-         };
--        let limit = self.budget().decoded_bytes;
--        self.reported(async {
--            let source =
--                PayloadSource::side_load(data, limit, dest).map_err(ProviderError::Budget)?;
--            self.load_source(source).await
--        })
--        .await
--        .map(|_| ())
-+        let mut report = Some(self.start_report(claim));
-+        let result = match PayloadSource::side_load(data, self.budget().decoded_bytes, dest) {
-+            Ok(source) => self.load_source(source, &mut report).await,
-+            Err(err) => Err(ProviderError::Budget(err)),
-+        };
-+        self.finish_report(report, result).map(|_| ())
-+    }
-+
-+    fn start_report(
-+        self: &Arc<Self>,
-+        claim: tokio::sync::OwnedMutexGuard<()>,
-+    ) -> crate::ProviderRefresh {
-+        let provider = self.clone();
-+        crate::ProviderRefresh::start(claim, move |phase| provider.report(phase))
-+    }
-+
-+    fn finish_report(
-+        &self,
-+        report: Option<crate::ProviderRefresh>,
-+        result: Result<Refresh, ProviderError>,
-+    ) -> Result<Refresh, ProviderError> {
-+        self.record_outcome(&result);
-+        if let Some(report) = report {
-+            report.finish(ResourcePhase::of(&result));
-+        }
-+        result
-     }
- 
-     fn report(&self, phase: ResourcePhase) {
-@@ -637,11 +665,11 @@ impl ProxyProvider {
-         outcome
-     }
- 
--    fn claim(&self) -> Result<Claim<'_>, ProviderError> {
--        if self.updating.swap(true, Ordering::AcqRel) {
--            return Err(ProviderError::Updating);
--        }
--        Ok(Claim(&self.updating))
-+    fn claim(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, ProviderError> {
-+        self.updating
-+            .clone()
-+            .try_lock_owned()
-+            .map_err(|_| ProviderError::Updating)
-     }
- 
-     /// The mapping a node of this provider was built from, with the provider's
-@@ -686,8 +714,8 @@ impl ProxyProvider {
-         .await?
-     }
- 
--    pub(crate) async fn update_with_log(&self) {
--        match self.reported(self.pull()).await {
-+    pub(crate) async fn update_with_log(self: &Arc<Self>) {
-+        match self.reported(self.pull(&mut None)).await {
-             Ok(Refresh::Unchanged) => {
-                 tracing::debug!("[Provider] {}'s content doesn't change", self.name);
-             }
-@@ -717,11 +745,3 @@ impl ProxyProvider {
-             .unwrap_or(Duration::MAX)
-     }
- }
--
--struct Claim<'a>(&'a AtomicBool);
--
--impl Drop for Claim<'_> {
--    fn drop(&mut self) {
--        self.0.store(false, Ordering::Release);
--    }
--}
-diff --git a/crates/group/src/provider/schedule.rs b/crates/group/src/provider/schedule.rs
-index f7c00a219e139b7436db3d2aee6ec8fb01b75f91..bc68f90cb2b0d9918ab21960acf544a952490f31 100644
---- a/crates/group/src/provider/schedule.rs
-+++ b/crates/group/src/provider/schedule.rs
-@@ -72,7 +72,7 @@ pub(crate) async fn run(
-             let Some(strong) = provider.upgrade() else {
-                 return Attempt::Gone;
-             };
--            match strong.reported(strong.pull()).await {
-+            match strong.reported(strong.pull(&mut None)).await {
-                 Ok(_) => Attempt::Loaded,
-                 Err(err) => {
-                     tracing::warn!("[Provider] {} pull error: {err}", strong.name);
 diff --git a/crates/inbound/src/lib.rs b/crates/inbound/src/lib.rs
-index cafb8dd3ca0c217a8d1e699770bc8a063a65dc12..91b810ec3ec16f478a90cb1bd897de2ac5708043 100644
+index d151161..93c5d2a 100644
 --- a/crates/inbound/src/lib.rs
 +++ b/crates/inbound/src/lib.rs
-@@ -24,7 +24,7 @@ pub use bind::LISTEN_BACKLOG;
+@@ -22,7 +22,7 @@ pub use bind::LISTEN_BACKLOG;
  pub use concord_common::serve::Protocol;
  pub use ctx::{TlsDialer, TlsFuture};
  pub use listener::{ListenerId, NamedListener, ProxyAuth, Service};
@@ -4034,10 +3026,18 @@ index cafb8dd3ca0c217a8d1e699770bc8a063a65dc12..91b810ec3ec16f478a90cb1bd897de2a
  pub use transparent::{PlatformTransparent, TproxyDatagram, Transparent};
  
 diff --git a/crates/inbound/src/listeners.rs b/crates/inbound/src/listeners.rs
-index 560f2d0961d6fc03565ea46e7e2172e6ab0bef98..155682b0751e169ed5e01498b7e522215bacef82 100644
+index c8d8217..4b8ab22 100644
 --- a/crates/inbound/src/listeners.rs
 +++ b/crates/inbound/src/listeners.rs
-@@ -28,6 +28,9 @@ use crate::udp::UdpOut;
+@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
+ use std::io;
+ use std::net::SocketAddr;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use concord_common::quota::{OwnedQuotaGuard, Quota};
+ use concord_common::serve::{
+@@ -30,6 +31,9 @@ use crate::udp::UdpOut;
  use crate::{ListenError, ListenerKind};
  use crate::{http, socks};
  
@@ -4047,31 +3047,33 @@ index 560f2d0961d6fc03565ea46e7e2172e6ab0bef98..155682b0751e169ed5e01498b7e52221
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub struct Bound {
      pub kind: ListenerKind,
-@@ -69,9 +72,11 @@ struct Port {
+@@ -65,12 +69,23 @@ struct BoundSockets {
+     transparent_udp: Option<(Arc<dyn Transparent>, tokio::net::UdpSocket)>,
+ }
+ 
++struct AliveGuard(Arc<AtomicBool>);
++
++impl Drop for AliveGuard {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
+ struct Port {
+     want: Want,
+     key: PortKey,
      local: SocketAddr,
      slot: Arc<Slot>,
      tasks: Tasks,
-+    tcp: Option<JoinHandle<()>>,
-+    udp: Option<JoinHandle<()>>,
++    tcp_alive: Option<Arc<AtomicBool>>,
++    udp_alive: Option<Arc<AtomicBool>>,
 +    dual_stack: bool,
      endpoint: Option<RunningUdpEndpoint>,
-     cancel: DropGuard,
--    handles: Vec<JoinHandle<()>>,
- }
- 
- async fn drain_stops(ports: Vec<Port>) {
-@@ -79,7 +84,7 @@ async fn drain_stops(ports: Vec<Port>) {
-     for port in ports {
-         drop(port.endpoint);
-         drop(port.cancel);
--        handles.extend(port.handles);
-+        handles.extend(port.tcp.into_iter().chain(port.udp));
-     }
-     for handle in handles {
-         let _ = handle.await;
-@@ -419,29 +424,6 @@ impl Listeners {
-         let stopped = running.drain().flat_map(|(_, ports)| ports).collect();
-         drain_stops(stopped).await;
+     _cancel: DropGuard,
+     stopped: ServeFuture,
+@@ -416,29 +431,6 @@ impl Listeners {
+             tracing::warn!(%err, "listener owner runtime stopped before draining listeners");
+         }
      }
 -
 -    pub async fn bound(&self) -> Vec<Bound> {
@@ -4098,8 +3100,8 @@ index 560f2d0961d6fc03565ea46e7e2172e6ab0bef98..155682b0751e169ed5e01498b7e52221
 -    }
  }
  
- impl ListenerRuntime {
-@@ -651,25 +633,31 @@ impl ListenerRuntime {
+ fn bound_addr(tcp: Option<SocketAddr>, udp: Option<&UdpSocket>) -> io::Result<SocketAddr> {
+@@ -646,71 +638,118 @@ impl ListenerRuntime {
              }
          };
  
@@ -4112,54 +3114,136 @@ index 560f2d0961d6fc03565ea46e7e2172e6ab0bef98..155682b0751e169ed5e01498b7e52221
 +            });
          let live = self.live(want, bind.mark, tasks, snapshot);
          let slot = Arc::new(Slot::new(live.clone()));
-         let cancel = CancellationToken::new();
--        let mut handles = Vec::new();
-         let mut endpoint = None;
--        match (udp, want.service.endpoint()) {
-+        let mut udp = match (udp, want.service.endpoint()) {
+         let cancel = tasks.child_token();
+         let mut handles = Vec::new();
+-        let (endpoint, udp_stopped) = match (udp, want.service.endpoint()) {
++        let (endpoint, udp_stopped, mut udp_alive) = match (udp, want.service.endpoint()) {
              (Some(socket), Some(service)) => {
-                 let (running, run) = service.start(socket.into_std()?, live.cx.clone())?;
--                handles.push(tasks.spawn(run));
-                 endpoint = Some(running);
-+                Some(tasks.spawn(run))
++                let flag = Arc::new(AtomicBool::new(true));
++                let guard = AliveGuard(flag.clone());
+                 let (running, serve) = service.start(socket.into_std()?, live.cx.clone())?;
+-                (Some(running), Some(serve.spawn(tasks)))
++                let future = serve.spawn(tasks);
++                (
++                    Some(running),
++                    Some(Box::pin(async move {
++                        let _guard = guard;
++                        future.await;
++                    }) as ServeFuture),
++                    Some(flag),
++                )
              }
              (Some(socket), None) => {
-                 let out = UdpOut::new(Arc::new(socket), tasks.clone());
--                handles.push(tasks.spawn(crate::udp::run(slot.clone(), out, cancel.clone())));
-+                Some(tasks.spawn(crate::udp::run(slot.clone(), out, cancel.clone())))
++                let flag = Arc::new(AtomicBool::new(true));
++                let guard = AliveGuard(flag.clone());
+                 let (socket, released) = HeldUdp::new(socket);
+                 let out = UdpOut::new(socket, tasks.with_stop(cancel.clone()));
+-                let run = crate::udp::run(slot.clone(), out, cancel.clone());
++                let udp_slot = slot.clone();
++                let udp_cancel = cancel.clone();
++                let run = async move {
++                    let _guard = guard;
++                    crate::udp::run(udp_slot, out, udp_cancel).await;
++                };
+                 (
+                     None,
+                     Some(UdpServe::with_release(Box::pin(run), released).spawn(tasks)),
++                    Some(flag),
+                 )
              }
--            (None, _) => {}
--        }
-+            (None, _) => None,
-+        };
+-            (None, _) => (None, None),
++            (None, _) => (None, None, None),
+         };
          if let Some((transparent, socket)) = transparent_udp {
 -            handles.push(tasks.spawn(crate::tproxy_udp::run(
-+            udp = Some(tasks.spawn(crate::tproxy_udp::run(
-                 slot.clone(),
-                 socket,
-                 transparent,
-@@ -678,12 +666,12 @@ impl ListenerRuntime {
-                 tasks.clone(),
-             )));
+-                slot.clone(),
+-                socket,
+-                transparent,
+-                self.fd_pressure.clone(),
+-                cancel.clone(),
+-                tasks.clone(),
+-            )));
++            let flag = Arc::new(AtomicBool::new(true));
++            let guard = AliveGuard(flag.clone());
++            udp_alive = Some(flag);
++            let run_slot = slot.clone();
++            let fd_pressure = self.fd_pressure.clone();
++            let tproxy_cancel = cancel.clone();
++            let tproxy_tasks = tasks.clone();
++            handles.push(tasks.spawn(async move {
++                let _guard = guard;
++                crate::tproxy_udp::run(
++                    run_slot,
++                    socket,
++                    transparent,
++                    fd_pressure,
++                    tproxy_cancel,
++                    tproxy_tasks,
++                )
++                .await;
++            }));
          }
 -        if let Some(listener) = tcp {
-+        let tcp = tcp.map(|listener| {
++        let tcp_alive = tcp.map(|listener| {
++            let flag = Arc::new(AtomicBool::new(true));
++            let guard = AliveGuard(flag.clone());
              let accept_slot = slot.clone();
              let connections = tasks.clone();
              let fd_pressure = self.fd_pressure.clone();
              let handshake_quota = self.handshake_quota.clone();
 -            handles.push(tasks.spawn(accept_loop(
-+            tasks.spawn(accept_loop(
-                 listener,
-                 cancel.clone(),
-                 move |stream, from| {
-@@ -705,17 +693,19 @@ impl ListenerRuntime {
-                         handshake_quota.clone(),
-                     ));
-                 },
+-                listener,
+-                cancel.clone(),
+-                move |stream, from| {
+-                    if fd_pressure.should_block() {
+-                        drop(stream);
+-                        return;
+-                    }
+-                    let Some(permit) = handshake_quota.try_acquire_owned(1) else {
+-                        drop(stream);
+-                        return;
+-                    };
+-                    connections.spawn(serve_conn(
+-                        accept_slot.load(),
+-                        stream,
+-                        from,
+-                        transparent.clone(),
+-                        local,
+-                        permit,
+-                        handshake_quota.clone(),
+-                    ));
+-                },
 -            )));
 -        }
-+            ))
++            let accept_cancel = cancel.clone();
++            handles.push(tasks.spawn(async move {
++                let _guard = guard;
++                accept_loop(
++                    listener,
++                    accept_cancel,
++                    move |stream, from| {
++                        if fd_pressure.should_block() {
++                            drop(stream);
++                            return;
++                        }
++                        let Some(permit) = handshake_quota.try_acquire_owned(1) else {
++                            drop(stream);
++                            return;
++                        };
++                        connections.spawn(serve_conn(
++                            accept_slot.load(),
++                            stream,
++                            from,
++                            transparent.clone(),
++                            local,
++                            permit,
++                            handshake_quota.clone(),
++                        ));
++                    },
++                )
++                .await;
++            }));
++            flag
 +        });
          Ok(Port {
              want: want.clone(),
@@ -4167,23 +3251,31 @@ index 560f2d0961d6fc03565ea46e7e2172e6ab0bef98..155682b0751e169ed5e01498b7e52221
              local,
              slot,
              tasks: tasks.clone(),
-+            tcp,
-+            udp,
++            tcp_alive,
++            udp_alive,
 +            dual_stack,
              endpoint,
-             cancel: cancel.drop_guard(),
--            handles,
-         })
-     }
- }
+             _cancel: cancel.drop_guard(),
+             stopped: Box::pin(async move {
+@@ -1118,6 +1157,9 @@ mod tests {
+                 listeners.runtime.live(&want, 0, &tasks, &snapshot),
+             )),
+             tasks: tasks.clone(),
++            tcp_alive: None,
++            udp_alive: None,
++            dual_stack: false,
+             endpoint: None,
+             _cancel: cancel.drop_guard(),
+             stopped,
 diff --git a/crates/inbound/src/listeners/readiness.rs b/crates/inbound/src/listeners/readiness.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e7eb8c09d251ccc742556e7a865fdcbf2c68083
+index 0000000..95d111d
 --- /dev/null
 +++ b/crates/inbound/src/listeners/readiness.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,83 @@
 +use std::net::SocketAddr;
 +use std::sync::Arc;
++use std::sync::atomic::Ordering;
 +
 +use super::{Bound, Listeners};
 +use crate::ListenerKind;
@@ -4240,8 +3332,16 @@ index 0000000000000000000000000000000000000000..8e7eb8c09d251ccc742556e7a865fdcb
 +                        }
 +                    && (target.kind != ListenerKind::Redir || port.local.ip().is_unspecified())
 +                    && (port.local.is_ipv6() == v6 || (!v6 && port.dual_stack))
-+                    && (!target.tcp || port.tcp.as_ref().is_some_and(|task| !task.is_finished()))
-+                    && (!target.udp || port.udp.as_ref().is_some_and(|task| !task.is_finished()))
++                    && (!target.tcp
++                        || port
++                            .tcp_alive
++                            .as_ref()
++                            .is_some_and(|alive| alive.load(Ordering::Acquire)))
++                    && (!target.udp
++                        || port
++                            .udp_alive
++                            .as_ref()
++                            .is_some_and(|alive| alive.load(Ordering::Acquire)))
 +            })
 +        };
 +        (!target.ipv4 || ready(false)) && (!target.ipv6 || ready(true))
@@ -4257,7 +3357,7 @@ index 0000000000000000000000000000000000000000..8e7eb8c09d251ccc742556e7a865fdcb
 +    }
 +}
 diff --git a/crates/platform/src/home/mod.rs b/crates/platform/src/home/mod.rs
-index dd30efd714f086b121fdff3cb0d3596ee2a88a2c..46f5f8eb68267740807c92d0526c332e217355b7 100644
+index dd30efd..46f5f8e 100644
 --- a/crates/platform/src/home/mod.rs
 +++ b/crates/platform/src/home/mod.rs
 @@ -602,6 +602,18 @@ impl HomeDir {
@@ -4280,7 +3380,7 @@ index dd30efd714f086b121fdff3cb0d3596ee2a88a2c..46f5f8eb68267740807c92d0526c332e
          &self,
          path: &Path,
 diff --git a/crates/platform/src/watch.rs b/crates/platform/src/watch.rs
-index ec5352e937ab8e88887afdc47c074399d8fd4370..d5af05feb5bd5c3537989b4394a8f82974290313 100644
+index ec5352e..d5af05f 100644
 --- a/crates/platform/src/watch.rs
 +++ b/crates/platform/src/watch.rs
 @@ -6,18 +6,35 @@ use tokio::time::sleep;
@@ -4379,7 +3479,7 @@ index ec5352e937ab8e88887afdc47c074399d8fd4370..d5af05feb5bd5c3537989b4394a8f829
      async fn a_file_that_goes_away_and_comes_back_counts_when_it_returns() {
          let dir = tempfile::tempdir().unwrap();
 diff --git a/crates/proxy/src/server/hysteria2/realm/sse.rs b/crates/proxy/src/server/hysteria2/realm/sse.rs
-index 3592e637b8b4343e6a78c5e50d1e2390441bea33..b697458d6e04c78dbd2268fb4ed6359f9f2fdee9 100644
+index 3592e63..b697458 100644
 --- a/crates/proxy/src/server/hysteria2/realm/sse.rs
 +++ b/crates/proxy/src/server/hysteria2/realm/sse.rs
 @@ -117,14 +117,23 @@ pub(super) async fn run_sse_loop(
@@ -4421,7 +3521,7 @@ index 3592e637b8b4343e6a78c5e50d1e2390441bea33..b697458d6e04c78dbd2268fb4ed6359f
                  backoff = (backoff * 2).min(SSE_BACKOFF_MAX);
              }
 diff --git a/crates/proxy/src/server/hysteria2/realm/tests.rs b/crates/proxy/src/server/hysteria2/realm/tests.rs
-index 503908100e57574c992cc60429f626af1539bd80..dfe48f8542100a2949d2a27b183748de4db6c6d3 100644
+index 5039081..dfe48f8 100644
 --- a/crates/proxy/src/server/hysteria2/realm/tests.rs
 +++ b/crates/proxy/src/server/hysteria2/realm/tests.rs
 @@ -625,3 +625,95 @@ async fn handle_punch_aborts_immediately_on_stop_during_unresponsive_stun() {
@@ -4521,19 +3621,19 @@ index 503908100e57574c992cc60429f626af1539bd80..dfe48f8542100a2949d2a27b183748de
 +    mock.abort();
 +}
 diff --git a/crates/proxy/src/server/mieru/packet.rs b/crates/proxy/src/server/mieru/packet.rs
-index f7f3bacf67281a0111bc6ee31ffa2df1acd92ab3..8e8bed4e5f45bf7f3b18ac66bac5c1907096af20 100644
+index 95e6f2c..585d288 100644
 --- a/crates/proxy/src/server/mieru/packet.rs
 +++ b/crates/proxy/src/server/mieru/packet.rs
-@@ -4,6 +4,7 @@ use std::net::SocketAddr;
+@@ -5,6 +5,7 @@ use std::net::SocketAddr;
  use std::sync::{Arc, Mutex};
  use std::time::Instant as StdInstant;
  
 +use concord_common::Network;
  use concord_common::addr::unmap;
- use concord_common::serve::{InboundCx, Peer, ReloadOutcome, ServeFuture, UdpEndpoint, UdpReload};
- use tokio::net::UdpSocket;
-@@ -369,7 +370,7 @@ fn open_udp_session(
-     dcx.cx.tasks.spawn(session.run());
+ use concord_common::serve::{
+     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
+@@ -380,7 +381,7 @@ fn open_udp_session(
+     dcx.cx.tasks.spawn(session.run(out_rx));
      let stream = ServerStream::new(id, sink, events_rx, meta::MAX_PDU);
      let peer = Peer {
 -        network: concord_common::Network::Udp,
@@ -4541,170 +3641,8 @@ index f7f3bacf67281a0111bc6ee31ffa2df1acd92ab3..8e8bed4e5f45bf7f3b18ac66bac5c190
          src: peer_src,
          local: dcx.local,
      };
-diff --git a/crates/proxy/src/server/mieru/stream.rs b/crates/proxy/src/server/mieru/stream.rs
-index b767509ad561a46e37800d7555c4d1ad868a4111..cb2ac3507b9966ea185a58127e9feb9e23a49797 100644
---- a/crates/proxy/src/server/mieru/stream.rs
-+++ b/crates/proxy/src/server/mieru/stream.rs
-@@ -8,7 +8,7 @@ use std::time::{Duration, Instant as StdInstant};
- 
- use bytes::Bytes;
- use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
--use concord_common::{BoxRead, BoxWrite};
-+use concord_common::{BoxRead, BoxWrite, Tasks};
- use rand::RngExt;
- use tokio::io::{AsyncReadExt, AsyncWriteExt};
- use tokio::net::TcpStream;
-@@ -236,6 +236,7 @@ async fn start_underlay(
-         out,
-         sessions: Mutex::new(HashMap::new()),
-         die: cx.tasks.child_token(),
-+        tasks: cx.tasks.clone(),
-         born: Instant::now(),
-         last_activity_ms: AtomicU64::new(0),
-         idle_timeout: shared.tcp_idle_timeout,
-@@ -278,6 +279,7 @@ struct TcpUnderlay {
-     out: mpsc::Sender<ServerOut>,
-     sessions: Mutex<HashMap<u32, Arc<TcpSession>>>,
-     die: CancellationToken,
-+    tasks: Tasks,
-     born: Instant,
-     last_activity_ms: AtomicU64,
-     idle_timeout: Option<Duration>,
-@@ -292,7 +294,9 @@ impl TcpUnderlay {
-     fn idle_deadline(&self) -> Option<Instant> {
-         let limit = self.idle_timeout?;
-         let last = self.last_activity_ms.load(Ordering::Relaxed);
--        Some(self.born + Duration::from_millis(last) + limit)
-+        self.born
-+            .checked_add(Duration::from_millis(last))?
-+            .checked_add(limit)
-     }
- 
-     fn idle_expired(&self) -> bool {
-@@ -321,7 +325,18 @@ impl ServerSink for TcpUnderlay {
-     }
- 
-     fn queue_close(&self, id: u32) {
--        let _ = self.out.try_send(ServerOut::Close { id });
-+        if let Err(mpsc::error::TrySendError::Full(close)) =
-+            self.out.try_send(ServerOut::Close { id })
-+        {
-+            let out = self.out.clone();
-+            let stop = self.die.clone();
-+            self.tasks.spawn(async move {
-+                tokio::select! {
-+                    () = stop.cancelled() => {}
-+                    _ = out.send(close) => {}
-+                }
-+            });
-+        }
-     }
- 
-     fn forget(&self, id: u32) {
-@@ -753,3 +768,60 @@ async fn read_loop(
-     }
-     underlay.close();
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    fn underlay() -> (Arc<TcpUnderlay>, mpsc::Receiver<ServerOut>) {
-+        let (out, queue) = mpsc::channel(OUT_QUEUE);
-+        (
-+            Arc::new(TcpUnderlay {
-+                out,
-+                sessions: Mutex::new(HashMap::new()),
-+                die: CancellationToken::new(),
-+                tasks: Tasks::current(Default::default(), Default::default()),
-+                born: Instant::now(),
-+                last_activity_ms: AtomicU64::new(0),
-+                idle_timeout: None,
-+            }),
-+            queue,
-+        )
-+    }
-+
-+    #[tokio::test]
-+    async fn dropping_a_session_sends_close_after_a_full_writer_queue_drains() {
-+        for full in [false, true] {
-+            let (underlay, mut queue) = underlay();
-+            let (events, rx) = mpsc::channel(EVENT_QUEUE);
-+            lock(&underlay.sessions).insert(
-+                1,
-+                Arc::new(TcpSession {
-+                    events,
-+                    low_entropy: AtomicBool::new(false),
-+                }),
-+            );
-+            let stream = ServerStream::new(1, underlay.clone(), rx, meta::MAX_PDU);
-+            if full {
-+                for _ in 0..OUT_QUEUE {
-+                    assert!(underlay.out.try_send(ServerOut::OpenResp { id: 2 }).is_ok());
-+                }
-+                assert_eq!(underlay.out.capacity(), 0);
-+            }
-+            drop(stream);
-+            assert!(underlay.session(1).is_none());
-+            if full {
-+                for _ in 0..OUT_QUEUE {
-+                    assert!(matches!(
-+                        queue.recv().await,
-+                        Some(ServerOut::OpenResp { id: 2 })
-+                    ));
-+                }
-+            }
-+            let close = tokio::time::timeout(Duration::from_secs(2), queue.recv())
-+                .await
-+                .expect("the dropped session's close was lost after draining the writer queue");
-+            assert!(matches!(close, Some(ServerOut::Close { id: 1 })));
-+        }
-+    }
-+}
-diff --git a/crates/proxy/src/server/mieru/tests.rs b/crates/proxy/src/server/mieru/tests.rs
-index cf3af352a5f024ccbc9fa3e0a072386a5bf0d885..b3a99275929488a4214812fad91adb66e01dfdd2 100644
---- a/crates/proxy/src/server/mieru/tests.rs
-+++ b/crates/proxy/src/server/mieru/tests.rs
-@@ -13,8 +13,8 @@ use concord_common::addr::Address;
- use concord_common::packet::{recv_packet, send_packet};
- use concord_common::serve::{InboundCx, OnUdp, Peer, ReloadOutcome};
- use concord_common::{
--    BoxStream, ClockOffset, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, PacketBuf,
--    Tasks, UdpFlow, UdpPayload, UdpReply,
-+    BoxStream, ClockOffset, DialCx, FlowHandler, FlowMeta, InboundKind, Initiator, Network,
-+    PacketBuf, Tasks, UdpFlow, UdpPayload, UdpReply,
- };
- use concord_config::listener::{MieruServer, MieruTransport};
- use concord_config::{Capabilities, ProxyParse, parse_proxy};
-@@ -308,7 +308,11 @@ async fn start_tcp_server(
-     });
-     tasks.spawn(async move {
-         while let Ok((stream, src)) = listener.accept().await {
--            let peer = Peer { network: concord_common::Network::Tcp, src, local };
-+            let peer = Peer {
-+                network: Network::Tcp,
-+                src,
-+                local,
-+            };
-             cx.tasks
-                 .spawn(service.clone().serve(stream, peer, cx.clone()));
-         }
-@@ -613,7 +617,11 @@ async fn tcp_idle_timeout_closes_idle_and_partial_frame_connections() {
-     });
-     tasks.spawn(async move {
-         while let Ok((stream, src)) = listener.accept().await {
--            let peer = Peer { network: concord_common::Network::Tcp, src, local };
-+            let peer = Peer {
-+                network: Network::Tcp,
-+                src,
-+                local,
-+            };
-             cx.tasks
-                 .spawn(service.clone().serve(stream, peer, cx.clone()));
-         }
 diff --git a/crates/proxy/src/stack/egress.rs b/crates/proxy/src/stack/egress.rs
-index 7bb0bb3677f4457f483cd9978ac2496813c1ad96..9b344798b3514ed542c767c233db33b1e4aaf296 100644
+index 7bb0bb3..9b34479 100644
 --- a/crates/proxy/src/stack/egress.rs
 +++ b/crates/proxy/src/stack/egress.rs
 @@ -179,7 +179,7 @@ impl StackRecv {
@@ -4734,7 +3672,7 @@ index 7bb0bb3677f4457f483cd9978ac2496813c1ad96..9b344798b3514ed542c767c233db33b1
                  Err(_) => break,
              }
 diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
-index dba4e38a02104fe59af5caa2ba75c23bc3624831..092e258d8821b7f5eef9299799b30a2f1c48147d 100644
+index b1a11a6..35c8bc4 100644
 --- a/crates/quic/src/lib.rs
 +++ b/crates/quic/src/lib.rs
 @@ -13,7 +13,7 @@ mod transport;
@@ -4756,7 +3694,7 @@ index dba4e38a02104fe59af5caa2ba75c23bc3624831..092e258d8821b7f5eef9299799b30a2f
              },
          }
 diff --git a/crates/quic/src/socket.rs b/crates/quic/src/socket.rs
-index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b5650b9788f 100644
+index 014a8d7..f3b3945 100644
 --- a/crates/quic/src/socket.rs
 +++ b/crates/quic/src/socket.rs
 @@ -1,3 +1,4 @@
@@ -4849,7 +3787,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
  }
  
  /// Opens a replacement local UDP socket for each port hop.
-@@ -326,6 +403,16 @@ impl WrappedSocket {
+@@ -297,6 +374,16 @@ impl WrappedSocket {
          if !self.obfuscating() && base_port.is_none() {
              return received;
          }
@@ -4866,7 +3804,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
          let mut kept = 0;
          for index in 0..received {
              let (Some(buf), Some(mut info)) = (bufs.get_mut(index), meta.get(index).copied())
-@@ -484,41 +571,21 @@ impl WrappedSocket {
+@@ -455,41 +542,21 @@ impl WrappedSocket {
                  true
              }
              Obfs::Gecko(gecko) => {
@@ -4922,7 +3860,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
              }
          }
      }
-@@ -592,7 +659,7 @@ impl AsyncUdpSocket for WrappedSocket {
+@@ -566,7 +633,7 @@ impl AsyncUdpSocket for WrappedSocket {
              }
              Obfs::Gecko(gecko) => {
                  let mut datagrams = Vec::new();
@@ -4931,7 +3869,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
                  for (index, datagram) in datagrams.iter().enumerate() {
                      match Self::send_raw(&*socket, transmit, to, datagram, None) {
                          Ok(()) => {}
-@@ -611,6 +678,12 @@ impl AsyncUdpSocket for WrappedSocket {
+@@ -585,6 +652,12 @@ impl AsyncUdpSocket for WrappedSocket {
          bufs: &mut [IoSliceMut<'_>],
          meta: &mut [RecvMeta],
      ) -> Poll<io::Result<usize>> {
@@ -4944,7 +3882,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
          match &self.transport {
              SocketTransport::Fixed(inner) => loop {
                  let received = ready!(inner.poll_recv(cx, bufs, meta))?;
-@@ -815,6 +888,132 @@ mod tests {
+@@ -789,6 +862,132 @@ mod tests {
          }
      }
  
@@ -5078,7 +4016,7 @@ index 40c0e0b6d2b09a94a8e3ebd2db2d25b4eb46ee50..ea21a47a79a487a3d8baca5901ae4b56
          socket: tokio::net::UdpSocket,
          obfs: Obfs,
 diff --git a/crates/transport/src/h2io/tests/direct_write/maturity.rs b/crates/transport/src/h2io/tests/direct_write/maturity.rs
-index f60329ddde6d047dacd50d86c334f0ca76bf1652..acb726c43e9d5e2814a63f2214b7c67cf8f35b3f 100644
+index c16f5bd..10dc754 100644
 --- a/crates/transport/src/h2io/tests/direct_write/maturity.rs
 +++ b/crates/transport/src/h2io/tests/direct_write/maturity.rs
 @@ -527,29 +527,59 @@ async fn mt_protocol_error_records_conn_error_before_waking_writers() {
@@ -5158,7 +4096,7 @@ index f60329ddde6d047dacd50d86c334f0ca76bf1652..acb726c43e9d5e2814a63f2214b7c67c
  
      trigger_tx.send(()).unwrap();
 diff --git a/crates/tsnet/go/build.sh b/crates/tsnet/go/build.sh
-index 5bee74a992959ba0869cfa91c6758c83d997ef87..fac7edf7b69bd095166982589ada2027a0cd4d07 100755
+index 5bee74a..fac7edf 100755
 --- a/crates/tsnet/go/build.sh
 +++ b/crates/tsnet/go/build.sh
 @@ -3,7 +3,8 @@
@@ -5201,7 +4139,7 @@ index 5bee74a992959ba0869cfa91c6758c83d997ef87..fac7edf7b69bd095166982589ada2027
  echo "$out/$name"
 diff --git a/crates/tsnet/go/openwrt-musl-overlay.py b/crates/tsnet/go/openwrt-musl-overlay.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..85554443aaca49ef8fc431857f93853c5c4e9383
+index 0000000..8555444
 --- /dev/null
 +++ b/crates/tsnet/go/openwrt-musl-overlay.py
 @@ -0,0 +1,82 @@
@@ -5288,10 +4226,10 @@ index 0000000000000000000000000000000000000000..85554443aaca49ef8fc431857f93853c
 +))
 +(output / "overlay.json").write_text(json.dumps({"Replace": replacements}))
 diff --git a/crates/tsnet/src/host.rs b/crates/tsnet/src/host.rs
-index 66f550e73e303561fba6ee5558bc883a99b3b597..9903de2a9d0b9437a7e7a8a506d71eaeb2aa5bd9 100644
+index b1cb702..beeb5c8 100644
 --- a/crates/tsnet/src/host.rs
 +++ b/crates/tsnet/src/host.rs
-@@ -88,6 +88,8 @@ impl Io {
+@@ -89,6 +89,8 @@ impl Io {
  
  #[derive(Debug, thiserror::Error)]
  pub enum LoadError {
@@ -5301,10 +4239,10 @@ index 66f550e73e303561fba6ee5558bc883a99b3b597..9903de2a9d0b9437a7e7a8a506d71eae
          "the Tailscale library {name} was not found ({cause}); a tailscale node needs it next to Concord"
      )]
 diff --git a/crates/tsnet/src/lib.rs b/crates/tsnet/src/lib.rs
-index f81280a66d7ea46c7f7281b5f9a38e6921d0a453..8f3dae2370dc01b0d2c324d30e0bec2dd497936f 100644
+index e46241a..888b417 100644
 --- a/crates/tsnet/src/lib.rs
 +++ b/crates/tsnet/src/lib.rs
-@@ -110,11 +110,14 @@ pub struct Library {
+@@ -112,11 +112,14 @@ pub struct Library {
  static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
  
  /// Elevated, only paths beside the core remain, which on macOS its caller can still redirect.
@@ -5320,7 +4258,7 @@ index f81280a66d7ea46c7f7281b5f9a38e6921d0a453..8f3dae2370dc01b0d2c324d30e0bec2d
      if let Some(dir) = std::env::current_exe()
          .ok()
          .and_then(|exe| exe.parent().map(PathBuf::from))
-@@ -146,10 +149,18 @@ impl Library {
+@@ -148,10 +151,18 @@ impl Library {
      fn load() -> Result<Library, LoadError> {
          let mut causes = Vec::new();
          let elevated = concord_platform::is_setuid_elevated();
@@ -5341,7 +4279,7 @@ index f81280a66d7ea46c7f7281b5f9a38e6921d0a453..8f3dae2370dc01b0d2c324d30e0bec2d
                      Ok(stage::Opened::Loaded(lib)) => Some(
                          kept_on_error(lib, Library::bind).map(|(fns, lib)| fns.into_library(lib)),
                      ),
-@@ -706,11 +717,11 @@ mod tests {
+@@ -711,11 +722,11 @@ mod tests {
  
      #[test]
      fn an_elevated_core_looks_for_the_library_only_beside_itself() {
@@ -5356,7 +4294,7 @@ index f81280a66d7ea46c7f7281b5f9a38e6921d0a453..8f3dae2370dc01b0d2c324d30e0bec2d
  
      struct Loaded(Arc<AtomicBool>);
 diff --git a/crates/tsnet/src/stage.rs b/crates/tsnet/src/stage.rs
-index b9d2567bd59f1564ac97250c77c685a36a0b1e45..652597d866e7b6eb50ffa14f725b47eccfb8e54d 100644
+index b9d2567..652597d 100644
 --- a/crates/tsnet/src/stage.rs
 +++ b/crates/tsnet/src/stage.rs
 @@ -23,8 +23,13 @@ pub(crate) enum Opened {
@@ -5390,7 +4328,7 @@ index b9d2567bd59f1564ac97250c77c685a36a0b1e45..652597d866e7b6eb50ffa14f725b47ec
          .map(Opened::Loaded)
          .map_err(|err| LoadError::Stage(err.to_string()))
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 522f0768b61699c6852a4790a0d88a7541b0eb6c..54e5004d8ac60e2e282a859916fb5ad6d69d5121 100644
+index 825664a..81fc761 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
 @@ -22,10 +22,10 @@ stable `code` and are returned by
@@ -5408,7 +4346,7 @@ index 522f0768b61699c6852a4790a0d88a7541b0eb6c..54e5004d8ac60e2e282a859916fb5ad6
  ## Deliberate Differences
  
 diff --git a/tools/bench/src/cases.rs b/tools/bench/src/cases.rs
-index 8bc6e83b856d45a0e4c75089b52812c7b2b39c98..e41fdf0d8dafa03b40d2779556b3650a3f8f7ff4 100644
+index 8bc6e83..e41fdf0 100644
 --- a/tools/bench/src/cases.rs
 +++ b/tools/bench/src/cases.rs
 @@ -6,6 +6,8 @@ use std::path::Path;
@@ -5448,7 +4386,7 @@ index 8bc6e83b856d45a0e4c75089b52812c7b2b39c98..e41fdf0d8dafa03b40d2779556b3650a
  pub fn needs_decoy(spec: Spec) -> bool {
      spec.name == "trojan-shadowtls"
 diff --git a/tools/bench/src/main.rs b/tools/bench/src/main.rs
-index 2152ba7f51c85599cc13fafdcad8fa6612384eb2..e3cc24dfb223e97686c8cf456b3296a7728774ef 100644
+index 2152ba7..e3cc24d 100644
 --- a/tools/bench/src/main.rs
 +++ b/tools/bench/src/main.rs
 @@ -471,26 +471,6 @@ fn seconds(value: f64) -> Duration {
@@ -5488,7 +4426,7 @@ index 2152ba7f51c85599cc13fafdcad8fa6612384eb2..e3cc24dfb223e97686c8cf456b3296a7
          &cores,
          !attached.is_empty() || args.sing_box.is_some(),
 diff --git a/tools/bench/src/runner.rs b/tools/bench/src/runner.rs
-index a34fea4ec4b012059fa9a4b00990c29555e0bc9e..2cb85d6cd1264f0fff9cdc8ac60b26e1ca14f501 100644
+index a34fea4..2cb85d6 100644
 --- a/tools/bench/src/runner.rs
 +++ b/tools/bench/src/runner.rs
 @@ -2,8 +2,7 @@
@@ -5578,7 +4516,7 @@ index a34fea4ec4b012059fa9a4b00990c29555e0bc9e..2cb85d6cd1264f0fff9cdc8ac60b26e1
 -    }
 -}
 diff --git a/tools/bench/src/sockets.rs b/tools/bench/src/sockets.rs
-index 8c5448f86ed83d9f29cd43bce21056e7beab4397..1dd8f74db6dd1e9d9099d53dec032da418abea60 100644
+index 8c5448f..1dd8f74 100644
 --- a/tools/bench/src/sockets.rs
 +++ b/tools/bench/src/sockets.rs
 @@ -5,6 +5,8 @@
@@ -5646,7 +4584,7 @@ index 8c5448f86ed83d9f29cd43bce21056e7beab4397..1dd8f74db6dd1e9d9099d53dec032da4
      fn tcp(rx: u64, tx: u64, segs_in: u32, data_in: u32, segs_out: u32, data_out: u32) -> Tcp {
          Tcp {
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index c4ea220fb775aee842b63ea5eaf3abe3b3172f23..6da881e0a6053078b42ff0497714b8e84c9a23b5 100644
+index f4c4789..fb7642e 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
 @@ -1,6 +1,6 @@
@@ -5655,10 +4593,10 @@ index c4ea220fb775aee842b63ea5eaf3abe3b3172f23..6da881e0a6053078b42ff0497714b8e8
 -file-lines tools/bench/src/runner.rs 874 raised from 870: the sing-box client arm is handed the bench server certificate, which its naive outbound needs in place of skipping verification; the rig carries the Tailscale tools and the embedded core's log level, and starts the Tailscale peers
 +file-lines tools/bench/src/runner.rs 846
  fn-lines crates/config/src/profile.rs::load_raw 170
- fn-lines crates/config/src/profile.rs::resolve_groups 144 raised from 142: a group in `use` and GLOBAL as a member are refused at load, as mihomo does
- fn-lines crates/config/src/rule.rs::build_cond 124
-@@ -10,7 +10,7 @@ fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN ne
- fn-lines crates/tun/src/route/linux.rs::rules_for 164
+ fn-lines crates/config/src/profile.rs::resolve_groups 130
+ fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this entry replaces Resolver::new 149, whose body measured 144; the body moved here under a new name and takes the resolver a joined network's own lookups use; back down when the nameserver groups are assembled apart from the resolver
+@@ -8,7 +8,7 @@ fn-lines crates/rules/src/compile.rs::node_for_cond 160 raised from 158: deferre
+ fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
  fn-lines tools/bench/src/cases.rs::build 280
  fn-lines tools/bench/src/core.rs::Running::start 137
 -fn-lines tools/bench/src/main.rs::run 280
