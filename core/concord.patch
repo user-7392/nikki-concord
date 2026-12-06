@@ -813,6 +813,19 @@ index aaed7d8..180caa8 100644
 +    retried.unwrap();
 +    rig.finish().await;
 +}
+diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
+index b510748..2154778 100644
+--- a/crates/common/src/lib.rs
++++ b/crates/common/src/lib.rs
+@@ -99,7 +99,7 @@ pub use outbound::{
+     OutboundKind, SockOpts, SocketFactory, arrange, candidates,
+ };
+ #[cfg(feature = "io")]
+-pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
++pub use owned_tcp::{Guarded, OwnedTcp, TcpRead, TcpWrite};
+ #[cfg(feature = "io")]
+ pub use packet::{
+     Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index ebdb00f..b3c89d3 100644
 --- a/crates/common/src/outbound.rs
@@ -825,6 +838,149 @@ index ebdb00f..b3c89d3 100644
      pub ipv6: bool,
      /// The network the device joined, when this config can carry what the network holds.
      pub mesh: Option<Arc<dyn crate::mesh::MeshClaims>>,
+diff --git a/crates/common/src/owned_tcp.rs b/crates/common/src/owned_tcp.rs
+index d5e6f06..79fc537 100644
+--- a/crates/common/src/owned_tcp.rs
++++ b/crates/common/src/owned_tcp.rs
+@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
+ 
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio::net::TcpStream;
+-use tokio::net::tcp::OwnedReadHalf;
++use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+ 
+ use crate::{BoxRead, BoxStream, BoxWrite, Stream};
+ 
+@@ -34,19 +34,42 @@ impl OwnedTcp {
+         Ok((self.stream.into_std()?, self.guard))
+     }
+ 
+-    pub fn into_halves(self) -> (TcpRead, BoxWrite) {
++    pub fn into_tcp_halves(self) -> (TcpRead, TcpWrite) {
+         let (read, write) = self.stream.into_split();
+         (
+             TcpRead(Guarded {
+                 inner: read,
+                 _guard: self.guard.clone(),
+             }),
+-            Box::new(Guarded {
++            TcpWrite(Guarded {
+                 inner: write,
+                 _guard: self.guard,
+             }),
+         )
+     }
++
++    pub fn reunite(read: TcpRead, write: TcpWrite) -> Result<Self, (TcpRead, TcpWrite)> {
++        let guard = read.0._guard;
++        let write_guard = write.0._guard;
++        match read.0.inner.reunite(write.0.inner) {
++            Ok(stream) => Ok(OwnedTcp::new(stream, guard)),
++            Err(err) => Err((
++                TcpRead(Guarded {
++                    inner: err.0,
++                    _guard: guard,
++                }),
++                TcpWrite(Guarded {
++                    inner: err.1,
++                    _guard: write_guard,
++                }),
++            )),
++        }
++    }
++
++    pub fn into_halves(self) -> (TcpRead, BoxWrite) {
++        let (read, write) = self.into_tcp_halves();
++        (read, Box::new(write))
++    }
+ }
+ 
+ impl From<TcpStream> for OwnedTcp {
+@@ -143,6 +166,46 @@ impl AsyncRead for TcpRead {
+     }
+ }
+ 
++/// The write half of a split `OwnedTcp`, which keeps its socket handle so a direct stream
++/// can reunite both halves back into an `OwnedTcp`.
++pub struct TcpWrite(Guarded<OwnedWriteHalf>);
++
++impl TcpWrite {
++    pub fn tcp(&self) -> &TcpStream {
++        self.0.inner.as_ref()
++    }
++}
++
++impl AsyncWrite for TcpWrite {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        bytes: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().0).poll_write(cx, bytes)
++    }
++
++    fn poll_write_vectored(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buffers: &[IoSlice<'_>],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, buffers)
++    }
++
++    fn is_write_vectored(&self) -> bool {
++        self.0.is_write_vectored()
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().0).poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
++    }
++}
++
+ /// A stream, or one half of a split one, holding something that goes when all of it has.
+ pub struct Guarded<T> {
+     inner: T,
+@@ -312,4 +375,37 @@ mod tests {
+         socket.read_to_end(&mut reply).await.unwrap();
+         assert_eq!(reply, b"reply");
+     }
++
++    #[tokio::test]
++    async fn reunite_restores_owned_tcp_and_keeps_guard() {
++        let dropped = Arc::<AtomicUsize>::default();
++        let (socket, mut peer) = pair().await;
++        let expected_addr = socket.local_addr().unwrap();
++        let socket = OwnedTcp::new(socket, Some(Arc::new(Ticket(dropped.clone()))));
++        let (mut read, mut write) = socket.into_tcp_halves();
++        assert_eq!(read.tcp().local_addr().unwrap(), expected_addr);
++        assert_eq!(write.tcp().local_addr().unwrap(), expected_addr);
++
++        write.write_all(b"ping").await.unwrap();
++        let mut buf = [0u8; 4];
++        peer.read_exact(&mut buf).await.unwrap();
++        assert_eq!(&buf, b"ping");
++
++        peer.write_all(b"pong").await.unwrap();
++        read.read_exact(&mut buf).await.unwrap();
++        assert_eq!(&buf, b"pong");
++
++        let mut reunited = OwnedTcp::reunite(read, write).ok().unwrap();
++        assert_eq!(reunited.stream().local_addr().unwrap(), expected_addr);
++        assert_eq!(dropped.load(Ordering::Relaxed), 0);
++
++        reunited.write_all(b"after").await.unwrap();
++        reunited.shutdown().await.unwrap();
++        let mut tail = Vec::new();
++        peer.read_to_end(&mut tail).await.unwrap();
++        assert_eq!(tail, b"after");
++
++        drop(reunited);
++        assert_eq!(dropped.load(Ordering::Relaxed), 1);
++    }
+ }
 diff --git a/crates/common/src/serve.rs b/crates/common/src/serve.rs
 index 00ab0ce..43b3b88 100644
 --- a/crates/common/src/serve.rs
@@ -3956,6 +4112,77 @@ index daa4958..7d4f22b 100644
  }
  
  impl ProviderError {
+diff --git a/crates/group/src/first_write.rs b/crates/group/src/first_write.rs
+index c18fd0f..5c360e0 100644
+--- a/crates/group/src/first_write.rs
++++ b/crates/group/src/first_write.rs
+@@ -3,7 +3,7 @@ use std::pin::Pin;
+ use std::task::{Context, Poll};
+ 
+ use concord_common::stream_buffer::StreamBuffer;
+-use concord_common::{BoxRead, BoxWrite, Stream};
++use concord_common::{BoxRead, BoxStream, BoxWrite, OwnedTcp, Stream};
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ 
+ type Report = Box<dyn FnOnce(Result<(), &io::Error>) + Send>;
+@@ -76,10 +76,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstWrite<S> {
+ 
+ impl<S: Stream> Stream for FirstWrite<S> {
+     concord_common::stream_policy!(inner;
+-        forward: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr,
++        forward: read_requirements, write_requirements, poll_read_buffer, peer_addr,
+             needs_handshake, direct;
+-        own: into_split, poll_write_buffer;
+-        default: into_tcp);
++        own: into_split, poll_write_buffer, tcp, into_tcp);
++
++    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
++        if self.report.is_none() {
++            self.inner.tcp()
++        } else {
++            None
++        }
++    }
++
++    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
++        if self.report.is_none() {
++            Box::new(self.inner).into_tcp()
++        } else {
++            Err(self)
++        }
++    }
+ 
+     fn poll_write_buffer(
+         &mut self,
+@@ -340,4 +355,28 @@ mod tests {
+         far.shutdown().await.unwrap();
+         assert_eq!(reader.await.unwrap(), b"down");
+     }
++
++    #[tokio::test]
++    async fn tcp_and_into_tcp_unlock_after_first_write() {
++        let (near, mut far) = concord_test_support::tcp_pair().await;
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let sink = seen.clone();
++        let mut stream: concord_common::BoxStream = Box::new(FirstWrite::new(
++            concord_common::OwnedTcp::from(near),
++            Box::new(move |result| lock(&sink).push(result.is_ok())),
++        ));
++        assert!(stream.tcp().is_none());
++        stream = stream.into_tcp().err().unwrap();
++
++        stream.write_all(b"hi").await.unwrap();
++        assert_eq!(*lock(&seen), [true]);
++        assert!(stream.tcp().is_some());
++
++        let mut recovered = stream.into_tcp().ok().unwrap();
++        recovered.write_all(b"!").await.unwrap();
++        recovered.shutdown().await.unwrap();
++        let mut got = Vec::new();
++        far.read_to_end(&mut got).await.unwrap();
++        assert_eq!(got, b"hi!");
++    }
+ }
 diff --git a/crates/group/src/outbounds.rs b/crates/group/src/outbounds.rs
 index 1e4c699..70ae6b8 100644
 --- a/crates/group/src/outbounds.rs
@@ -4959,6 +5186,92 @@ index 1e78bf6..6542aef 100644
      #[tokio::test]
      async fn close_and_send_never_drop_confirmed_packet_or_confirm_after_close() {
          use std::sync::atomic::AtomicUsize;
+diff --git a/crates/proxy/src/lazy.rs b/crates/proxy/src/lazy.rs
+index 2c2786c..58d0e54 100644
+--- a/crates/proxy/src/lazy.rs
++++ b/crates/proxy/src/lazy.rs
+@@ -8,7 +8,7 @@ use concord_common::stream_buffer::{
+     BufferRequirements, ReadBufferOptions, StreamBuffer, poll_write_buffer,
+ };
+ use concord_common::sync::lock;
+-use concord_common::{BoxRead, BoxWrite, Stream};
++use concord_common::{BoxRead, BoxStream, BoxWrite, OwnedTcp, Stream};
+ use concord_transport::Outgoing;
+ use futures_util::task::AtomicWaker;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+@@ -30,9 +30,21 @@ impl<S> HeadFirst<S> {
+         }
+     }
+ 
++    pub(crate) fn get_ref(&self) -> &S {
++        &self.inner
++    }
++
+     pub(crate) fn get_mut(&mut self) -> &mut S {
+         &mut self.inner
+     }
++
++    pub(crate) fn is_idle(&self) -> bool {
++        self.head.is_none() && self.out.is_empty() && self.out.is_active()
++    }
++
++    pub(crate) fn into_inner(self) -> S {
++        self.inner
++    }
+ }
+ 
+ impl<S: AsyncRead + Unpin> AsyncRead for HeadFirst<S> {
+@@ -403,8 +415,24 @@ impl AsyncWrite for KickWrite {
+ impl<S: Stream> Stream for Kick<S> {
+     concord_common::stream_policy!(inner;
+         forward: read_requirements, write_requirements, peer_addr;
+-        own: into_split, poll_read_buffer, poll_write_buffer, needs_handshake;
+-        default: tcp, direct, into_tcp);
++        own: into_split, poll_read_buffer, poll_write_buffer, needs_handshake, tcp, into_tcp;
++        default: direct);
++
++    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
++        if self.state == KickState::Done {
++            self.inner.tcp()
++        } else {
++            None
++        }
++    }
++
++    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
++        if self.state == KickState::Done {
++            Box::new(self.inner).into_tcp()
++        } else {
++            Err(self)
++        }
++    }
+ 
+     fn poll_read_buffer(
+         &mut self,
+@@ -1255,4 +1283,23 @@ mod tests {
+         assert_eq!(flush_only.get_mut().written, b"HEAD");
+         assert_eq!(flush_only.get_mut().flushes, 1);
+     }
++
++    #[tokio::test]
++    async fn kick_forwards_tcp_and_into_tcp_only_when_done() {
++        let (near, mut far) = concord_test_support::tcp_pair().await;
++        let mut stream: concord_common::BoxStream =
++            Box::new(Kick::new(concord_common::OwnedTcp::from(near)));
++        assert!(stream.tcp().is_none());
++        stream = stream.into_tcp().err().unwrap();
++
++        stream.write_all(b"go").await.unwrap();
++        assert!(stream.tcp().is_some());
++
++        let mut recovered = stream.into_tcp().ok().unwrap();
++        recovered.write_all(b"ne").await.unwrap();
++        recovered.shutdown().await.unwrap();
++        let mut got = Vec::new();
++        far.read_to_end(&mut got).await.unwrap();
++        assert_eq!(got, b"gone");
++    }
+ }
 diff --git a/crates/proxy/src/lib.rs b/crates/proxy/src/lib.rs
 index 8275991..572216a 100644
 --- a/crates/proxy/src/lib.rs
@@ -8976,6 +9289,563 @@ index 71eddc2..80e2f7e 100644
          ipv6: true,
          mesh: None,
      }
+diff --git a/crates/proxy/src/vless/stream.rs b/crates/proxy/src/vless/stream.rs
+index 513c723..de68e95 100644
+--- a/crates/proxy/src/vless/stream.rs
++++ b/crates/proxy/src/vless/stream.rs
+@@ -4,13 +4,13 @@ use std::pin::Pin;
+ use std::sync::{Arc, Mutex, MutexGuard};
+ use std::task::{Context, Poll, ready};
+ 
+-use concord_common::{Address, BoxRead, BoxWrite, Stream};
++use concord_common::{Address, BoxRead, BoxStream, BoxWrite, OwnedTcp, Stream};
+ use concord_tls::{TlsConn, TlsRead, TlsWrite};
+ use concord_transport::Outgoing;
+ use rand::RngExt;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ 
+-use super::vision_io::{VisionRead, VisionWrite};
++use super::vision_io::{HalvesStream, VisionRead, VisionWrite};
+ use crate::addr_codec::VMESS;
+ use crate::lazy::HeadFirst;
+ 
+@@ -76,9 +76,21 @@ impl<S> ResponseSkip<S> {
+         }
+     }
+ 
++    fn get_ref(&self) -> &S {
++        &self.inner
++    }
++
+     fn get_mut(&mut self) -> &mut S {
+         &mut self.inner
+     }
++
++    fn is_done(&self) -> bool {
++        matches!(self.state, Response::Done)
++    }
++
++    fn into_inner(self) -> S {
++        self.inner
++    }
+ }
+ 
+ impl<S: AsyncRead + Unpin> AsyncRead for ResponseSkip<S> {
+@@ -445,6 +457,18 @@ impl<R: VisionRead> VisionReader<R> {
+         self.io.get_mut()
+     }
+ 
++    fn is_direct_idle(&self) -> bool {
++        self.direct_read && self.plain_pos >= self.plain.len() && self.io.is_done()
++    }
++
++    fn raw_tcp(&self) -> Option<&tokio::net::TcpStream> {
++        if self.is_direct_idle() {
++            self.io.get_ref().raw_tcp()
++        } else {
++            None
++        }
++    }
++
+     fn switch_to_direct_read(&mut self) -> io::Result<()> {
+         let mut plain = std::mem::take(&mut self.plain);
+         plain.drain(..self.plain_pos);
+@@ -465,6 +489,23 @@ impl<R: VisionRead> VisionReader<R> {
+ }
+ 
+ impl<W: VisionWrite> VisionWriter<W> {
++    fn is_direct_idle(&self) -> bool {
++        matches!(self.phase, WritePhase::Direct)
++            && self.tls_out.is_empty()
++            && self.tls_out.is_active()
++            && self.raw_out.is_empty()
++            && self.raw_out.is_active()
++            && self.io.is_idle()
++    }
++
++    fn raw_tcp(&self) -> Option<&tokio::net::TcpStream> {
++        if self.is_direct_idle() {
++            self.io.get_ref().raw_tcp()
++        } else {
++            None
++        }
++    }
++
+     fn stage_filtered(&mut self, data: &[u8]) {
+         if data.is_empty() {
+             let user_once = &mut self.user_once;
+@@ -701,8 +742,38 @@ impl<R: VisionRead, W: VisionWrite> AsyncWrite for Vision<R, W> {
+ }
+ 
+ impl<R: VisionRead, W: VisionWrite> Stream for Vision<R, W> {
+-    concord_common::stream_policy!(own: into_split;
+-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
++    concord_common::stream_policy!(own: into_split, tcp, into_tcp;
++        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr, needs_handshake, direct);
++
++    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
++        let read = self.reader.raw_tcp()?;
++        let write = self.writer.raw_tcp()?;
++        std::ptr::eq(read, write).then_some(read)
++    }
++
++    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
++        if self.tcp().is_none() {
++            return Err(self);
++        }
++        let Vision { reader, writer } = *self;
++        let read = match reader.io.into_inner().into_raw_tcp() {
++            Ok(read) => read,
++            Err(read) => {
++                return Err(Box::new(HalvesStream {
++                    read,
++                    write: writer.io.into_inner(),
++                }));
++            }
++        };
++        let write = match writer.io.into_inner().into_raw_tcp() {
++            Ok(write) => write,
++            Err(write) => return Err(Box::new(HalvesStream { read, write })),
++        };
++        OwnedTcp::reunite(read, write).map_err(|(read, write)| {
++            let stream: BoxStream = Box::new(HalvesStream { read, write });
++            stream
++        })
++    }
+ 
+     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+         let Vision { reader, writer } = *self;
+@@ -1008,4 +1079,297 @@ mod tests {
+         }
+         assert_eq!(payloads, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+     }
++
++    #[tokio::test]
++    async fn vision_keeps_tcp_none_for_non_tcp_writers() {
++        struct DummyRead(tokio::io::DuplexStream);
++
++        impl AsyncRead for DummyRead {
++            fn poll_read(
++                mut self: Pin<&mut Self>,
++                cx: &mut Context<'_>,
++                buf: &mut ReadBuf<'_>,
++            ) -> Poll<io::Result<()>> {
++                Pin::new(&mut self.0).poll_read(cx, buf)
++            }
++        }
++
++        impl VisionRead for DummyRead {
++            type Raw = dyn AsyncRead + Send + Unpin;
++            fn raw_read(&mut self) -> &mut Self::Raw {
++                &mut self.0
++            }
++            fn has_pending_plaintext(&mut self) -> bool {
++                false
++            }
++            fn drain_plaintext(&mut self, _out: &mut Vec<u8>) {}
++            fn at_record_boundary(&self) -> bool {
++                true
++            }
++        }
++
++        let writer = filtered_writer(false, true, true);
++        let (near, _far) = tokio::io::duplex(64);
++        let mut vision = Vision::over(
++            ResponseSkip::passed(DummyRead(near)),
++            HeadFirst::new(writer.io.into_inner(), Vec::new()),
++            [2; 16],
++        );
++        vision.reader.direct_read = true;
++        vision.writer.phase = WritePhase::Direct;
++        let boxed: concord_common::BoxStream = Box::new(vision);
++        assert!(boxed.tcp().is_none());
++        assert!(boxed.into_tcp().is_err());
++    }
++
++    #[cfg(feature = "server")]
++    #[tokio::test]
++    async fn vision_over_tls_exposes_and_reunites_raw_tcp_after_direct_handoff() {
++        use concord_common::{Address, OwnedTcp, Stream};
++        use concord_tls::server::{Certs, ClientAuth, ServerOptions, TlsServer};
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
++        let cert = made.cert.der().clone();
++        let key = made.signing_key.serialize_pem();
++        let certs = Certs::new(made.cert.pem().as_bytes(), key.as_bytes()).unwrap();
++        let tls_server = TlsServer::new(&ServerOptions {
++            certs: Arc::new(certs),
++            client_auth: ClientAuth::None,
++            client_ca_pem: None,
++            alpn: Vec::new(),
++        })
++        .unwrap();
++
++        let outer_connector = concord_tls::TlsConnector::new(
++            concord_tls::TlsOptions {
++                skip_cert_verify: true,
++                ..Default::default()
++            },
++            concord_tls::TrustStore::new(b"", Vec::new()),
++        )
++        .unwrap();
++
++        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
++        let inner_key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
++        let inner_server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .unwrap()
++            .with_no_client_auth()
++            .with_single_cert(vec![cert.clone()], inner_key.into())
++            .unwrap();
++        let mut inner_roots = rustls::RootCertStore::empty();
++        inner_roots.add(cert).unwrap();
++        let inner_client_cfg = Arc::new(
++            rustls::ClientConfig::builder_with_provider(provider)
++                .with_protocol_versions(&[&rustls::version::TLS13])
++                .unwrap()
++                .with_root_certificates(inner_roots)
++                .with_no_client_auth(),
++        );
++
++        let (client_tcp, server_tcp) = concord_test_support::tcp_pair().await;
++        let (outer_client, outer_server) = tokio::join!(
++            outer_connector.connect(Box::new(OwnedTcp::from(client_tcp)), "localhost"),
++            tls_server.accept_records(Box::new(OwnedTcp::from(server_tcp))),
++        );
++        let user = [0x42u8; 16];
++        let req = request_header(&user, Some(FLOW_VISION), CMD_TCP, &Address::new("1.2.3.4", 443)).unwrap();
++        let client_vision = Vision::new(outer_client.unwrap(), req, user).unwrap();
++        let client_stream: concord_common::BoxStream =
++            Box::new(crate::lazy::Kick::new(client_vision));
++        // Must NOT expose raw TCP before inner TLS 1.3 handshake completes and switches both halves.
++        assert!(client_stream.tcp().is_none());
++
++        let mut server_tls = outer_server.unwrap();
++        let server_task = tokio::spawn(async move {
++            // Drain the VLESS request header sent by `client_vision` on first write.
++            let mut head = [0u8; 44];
++            server_tls.read_exact(&mut head).await.unwrap();
++            let server_vision = Vision::serve(server_tls, vec![0, 0], user).unwrap();
++            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(inner_server_cfg));
++            let mut inner_tls = acceptor.accept(server_vision).await.unwrap();
++            let mut ping = [0u8; 12];
++            inner_tls.read_exact(&mut ping).await.unwrap();
++            assert_eq!(&ping, b"hello-vision");
++            inner_tls.write_all(b"direct-ok!").await.unwrap();
++            inner_tls.flush().await.unwrap();
++            let (mut vision, _server_conn) = inner_tls.into_inner();
++            // Wait until peer cleanly shuts down or verify direct mode on server side too.
++            let mut rest = [0u8; 6];
++            vision.read_exact(&mut rest).await.unwrap();
++            assert_eq!(&rest, b"raw-rw");
++            assert!(vision.tcp().is_some());
++            let mut raw_server = Box::new(vision).into_tcp().ok().unwrap();
++            raw_server.write_all(b"done").await.unwrap();
++            raw_server.shutdown().await.unwrap();
++        });
++
++        let connector = tokio_rustls::TlsConnector::from(inner_client_cfg);
++        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
++        let mut inner_client = connector.connect(name, client_stream).await.unwrap();
++        inner_client.write_all(b"hello-vision").await.unwrap();
++        inner_client.flush().await.unwrap();
++        let mut pong = [0u8; 10];
++        inner_client.read_exact(&mut pong).await.unwrap();
++        assert_eq!(&pong, b"direct-ok!");
++
++        let (client_stream_back, _client_conn) = inner_client.into_inner();
++        assert!(
++            client_stream_back.tcp().is_some(),
++            "client Kick<Vision> should expose raw TCP once both directions switched to direct and drained"
++        );
++        let mut raw_client = client_stream_back.into_tcp().ok().unwrap();
++        raw_client.write_all(b"raw-rw").await.unwrap();
++        let mut tail = Vec::new();
++        raw_client.read_to_end(&mut tail).await.unwrap();
++        assert_eq!(tail, b"done");
++        server_task.await.unwrap();
++    }
++
++    #[cfg(feature = "server")]
++    #[tokio::test]
++    async fn relay_drives_kick_vision_across_direct_transition() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++
++        use concord_common::{Address, OwnedTcp};
++        use concord_net::{Meter, RelayEnd, relay};
++        use concord_tls::server::{Certs, ClientAuth, ServerOptions, TlsServer};
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio_util::sync::CancellationToken;
++
++        struct CountMeter {
++            up: AtomicU64,
++            down: AtomicU64,
++        }
++
++        impl Meter for CountMeter {
++            fn on_upload(&self, bytes: u64) {
++                self.up.fetch_add(bytes, Ordering::Relaxed);
++            }
++            fn on_download(&self, bytes: u64) {
++                self.down.fetch_add(bytes, Ordering::Relaxed);
++            }
++        }
++
++        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
++        let cert = made.cert.der().clone();
++        let key = made.signing_key.serialize_pem();
++        let certs = Certs::new(made.cert.pem().as_bytes(), key.as_bytes()).unwrap();
++        let tls_server = TlsServer::new(&ServerOptions {
++            certs: Arc::new(certs),
++            client_auth: ClientAuth::None,
++            client_ca_pem: None,
++            alpn: Vec::new(),
++        })
++        .unwrap();
++
++        let outer_connector = concord_tls::TlsConnector::new(
++            concord_tls::TlsOptions {
++                skip_cert_verify: true,
++                ..Default::default()
++            },
++            concord_tls::TrustStore::new(b"", Vec::new()),
++        )
++        .unwrap();
++
++        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
++        let inner_key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
++        let inner_server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .unwrap()
++            .with_no_client_auth()
++            .with_single_cert(vec![cert.clone()], inner_key.into())
++            .unwrap();
++        let mut inner_roots = rustls::RootCertStore::empty();
++        inner_roots.add(cert).unwrap();
++        let inner_client_cfg = Arc::new(
++            rustls::ClientConfig::builder_with_provider(provider)
++                .with_protocol_versions(&[&rustls::version::TLS13])
++                .unwrap()
++                .with_root_certificates(inner_roots)
++                .with_no_client_auth(),
++        );
++
++        let (app_near, app_far) = concord_test_support::tcp_pair().await;
++        let (tunnel_client_tcp, tunnel_server_tcp) = concord_test_support::tcp_pair().await;
++        let (dest_near, dest_far) = concord_test_support::tcp_pair().await;
++
++        let (outer_client, outer_server) = tokio::join!(
++            outer_connector.connect(Box::new(OwnedTcp::from(tunnel_client_tcp)), "localhost"),
++            tls_server.accept_records(Box::new(OwnedTcp::from(tunnel_server_tcp))),
++        );
++        let user = [0x24u8; 16];
++        let req = request_header(&user, Some(FLOW_VISION), CMD_TCP, &Address::new("1.2.3.4", 443))
++            .unwrap();
++        let client_vision = Vision::new(outer_client.unwrap(), req, user).unwrap();
++        let client_remote: concord_common::BoxStream =
++            Box::new(crate::lazy::Kick::new(client_vision));
++
++        let mut server_tls = outer_server.unwrap();
++        let server_cancel = CancellationToken::new();
++        let server_meter = CountMeter {
++            up: AtomicU64::new(0),
++            down: AtomicU64::new(0),
++        };
++        let server_task = tokio::spawn(async move {
++            let mut head = [0u8; 44];
++            server_tls.read_exact(&mut head).await.unwrap();
++            let server_vision = Box::new(Vision::serve(server_tls, vec![0, 0], user).unwrap());
++            relay(
++                server_vision,
++                Box::new(OwnedTcp::from(dest_near)),
++                &server_meter,
++                &server_cancel,
++            )
++            .await
++        });
++
++        let payload: Vec<u8> = (0..256 * 1024u32).map(|n| (n % 251) as u8).collect();
++        let expected = payload.clone();
++        let target_task = tokio::spawn(async move {
++            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(inner_server_cfg));
++            let mut inner_tls = acceptor.accept(dest_far).await.unwrap();
++            let mut got = Vec::new();
++            inner_tls.read_to_end(&mut got).await.unwrap();
++            assert_eq!(got, expected);
++            inner_tls.write_all(&expected).await.unwrap();
++            inner_tls.shutdown().await.unwrap();
++        });
++
++        let client_cancel = CancellationToken::new();
++        let client_meter = CountMeter {
++            up: AtomicU64::new(0),
++            down: AtomicU64::new(0),
++        };
++        let relay_task = tokio::spawn(async move {
++            relay(
++                Box::new(OwnedTcp::from(app_far)),
++                client_remote,
++                &client_meter,
++                &client_cancel,
++            )
++            .await
++        });
++
++        let connector = tokio_rustls::TlsConnector::from(inner_client_cfg);
++        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
++        let mut app_tls = connector.connect(name, app_near).await.unwrap();
++        app_tls.write_all(&payload).await.unwrap();
++        app_tls.shutdown().await.unwrap();
++        let mut echoed = Vec::new();
++        let read_res = app_tls.read_to_end(&mut echoed).await;
++        let client_outcome = relay_task.await.unwrap();
++        let server_outcome = server_task.await.unwrap();
++        target_task.await.unwrap();
++        read_res.unwrap_or_else(|err| {
++            panic!(
++                "read_to_end failed after {} bytes: {err}; client={client_outcome:?}; server={server_outcome:?}",
++                echoed.len()
++            )
++        });
++        assert_eq!(echoed, payload);
++        assert!(matches!(client_outcome.end, RelayEnd::Eof));
++        assert!(matches!(server_outcome.end, RelayEnd::Eof));
++    }
+ }
+diff --git a/crates/proxy/src/vless/vision_io.rs b/crates/proxy/src/vless/vision_io.rs
+index 47b0bd6..65663dc 100644
+--- a/crates/proxy/src/vless/vision_io.rs
++++ b/crates/proxy/src/vless/vision_io.rs
+@@ -1,18 +1,102 @@
++use std::io;
++use std::pin::Pin;
++use std::task::{Context, Poll};
++
++use concord_common::{BoxRead, BoxWrite, Stream, TcpRead, TcpWrite};
+ use concord_tls::{TlsRead, TlsWrite};
+-use tokio::io::{AsyncRead, AsyncWrite};
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++use tokio::net::TcpStream;
+ 
+ use super::encryption::{EncryptedRead, EncryptedWrite};
+ 
++pub(super) struct HalvesStream<R, W> {
++    pub(super) read: R,
++    pub(super) write: W,
++}
++
++impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for HalvesStream<R, W> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
++    }
++}
++
++impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for HalvesStream<R, W> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().write).poll_write(cx, data)
++    }
++
++    fn poll_write_vectored(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        bufs: &[io::IoSlice<'_>],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().write).poll_write_vectored(cx, bufs)
++    }
++
++    fn is_write_vectored(&self) -> bool {
++        self.write.is_write_vectored()
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().write).poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
++    }
++}
++
++impl<R: AsyncRead + Send + Unpin + 'static, W: AsyncWrite + Send + Unpin + 'static> Stream
++    for HalvesStream<R, W>
++{
++    concord_common::stream_policy!(own: into_split;
++        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
++
++    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
++        (Box::new(self.read), Box::new(self.write))
++    }
++}
++
+ pub(crate) trait VisionRead: AsyncRead + Send + Unpin + 'static {
+     type Raw: AsyncRead + Send + Unpin + ?Sized;
+     fn raw_read(&mut self) -> &mut Self::Raw;
+     fn has_pending_plaintext(&mut self) -> bool;
+     fn drain_plaintext(&mut self, out: &mut Vec<u8>);
+     fn at_record_boundary(&self) -> bool;
++    /// Some only when the underlying read half is a bare `TcpRead` at a record boundary with no buffered plaintext.
++    fn raw_tcp(&self) -> Option<&TcpStream> {
++        None
++    }
++    /// Must succeed whenever `raw_tcp()` returned `Some`.
++    fn into_raw_tcp(self) -> Result<TcpRead, Self>
++    where
++        Self: Sized,
++    {
++        Err(self)
++    }
+ }
+ 
+ pub(crate) trait VisionWrite: AsyncWrite + Send + Unpin + 'static {
+     fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin);
++    /// Some only when the underlying write half is a bare `TcpWrite` with no queued records.
++    fn raw_tcp(&self) -> Option<&TcpStream> {
++        None
++    }
++    /// Must succeed whenever `raw_tcp()` returned `Some`.
++    fn into_raw_tcp(self) -> Result<TcpWrite, Self>
++    where
++        Self: Sized,
++    {
++        Err(self)
++    }
+ }
+ 
+ impl VisionRead for TlsRead {
+@@ -29,12 +113,24 @@ impl VisionRead for TlsRead {
+     fn at_record_boundary(&self) -> bool {
+         self.at_record_boundary()
+     }
++    fn raw_tcp(&self) -> Option<&TcpStream> {
++        TlsRead::raw_tcp(self)
++    }
++    fn into_raw_tcp(self) -> Result<TcpRead, Self> {
++        TlsRead::into_raw_tcp(self)
++    }
+ }
+ 
+ impl VisionWrite for TlsWrite {
+     fn raw_write(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin) {
+         self.raw_mut()
+     }
++    fn raw_tcp(&self) -> Option<&TcpStream> {
++        TlsWrite::raw_tcp(self)
++    }
++    fn into_raw_tcp(self) -> Result<TcpWrite, Self> {
++        TlsWrite::into_raw_tcp(self)
++    }
+ }
+ 
+ impl VisionRead for EncryptedRead {
 diff --git a/crates/proxy/tests/interop.rs b/crates/proxy/tests/interop.rs
 index f8cdfa4..cf9957a 100644
 --- a/crates/proxy/tests/interop.rs
@@ -9167,6 +10037,283 @@ index 2b52b59..014a8d7 100644
          advance_hop(period).await;
          assert_eq!(
              gone0.try_recv(),
+diff --git a/crates/tls/src/record/halves.rs b/crates/tls/src/record/halves.rs
+index bdbc008..fbf9cd2 100644
+--- a/crates/tls/src/record/halves.rs
++++ b/crates/tls/src/record/halves.rs
+@@ -2,10 +2,11 @@ use std::io::{self, IoSlice};
+ use std::pin::Pin;
+ use std::task::{Context, Poll};
+ 
+-use concord_common::BoxWrite;
++use concord_common::{TcpRead, TcpWrite};
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++use tokio::net::TcpStream;
+ 
+-use crate::record_io::{ReadHalf, RecordIo};
++use crate::record_io::{ReadHalf, RecordIo, Socket, WriteHalf};
+ 
+ use super::recv::Recv;
+ use super::send::Send;
+@@ -22,6 +23,37 @@ impl TlsRead {
+         self.io.get_mut().as_dyn()
+     }
+ 
++    /// The underlying TCP socket when the reader is idle at a record boundary.
++    pub fn raw_tcp(&self) -> Option<&TcpStream> {
++        if self.at_record_boundary() && !self.has_pending_plaintext() {
++            self.io.get_ref().socket()
++        } else {
++            None
++        }
++    }
++
++    /// Releases the underlying `TcpRead` half once the reader is idle at a record boundary.
++    pub fn into_raw_tcp(self) -> Result<TcpRead, Self> {
++        if !self.at_record_boundary()
++            || self.has_pending_plaintext()
++            || self.io.get_ref().socket().is_none()
++        {
++            return Err(self);
++        }
++        let aligned = self.io.is_aligned();
++        match self.io.into_inner().into_tcp() {
++            Ok(tcp) => Ok(tcp),
++            Err(inner) => Err(Self {
++                io: if aligned {
++                    RecordIo::new(inner)
++                } else {
++                    RecordIo::unaligned(inner)
++                },
++                recv: self.recv,
++            }),
++        }
++    }
++
+     pub fn at_record_boundary(&self) -> bool {
+         self.io.at_record_boundary() && self.recv.at_boundary()
+     }
+@@ -48,14 +80,37 @@ impl AsyncRead for TlsRead {
+ 
+ /// The write half of a connection on the record layer.
+ pub struct TlsWrite {
+-    pub(super) io: BoxWrite,
++    pub(super) io: WriteHalf,
+     pub(super) send: Send,
+ }
+ 
+ impl TlsWrite {
+     /// The transport under the records; flush first so no sealed record is left behind.
+-    pub fn raw_mut(&mut self) -> &mut BoxWrite {
+-        &mut self.io
++    pub fn raw_mut(&mut self) -> &mut (dyn AsyncWrite + std::marker::Send + Unpin + 'static) {
++        self.io.as_dyn()
++    }
++
++    /// The underlying TCP socket once no sealed records remain queued.
++    pub fn raw_tcp(&self) -> Option<&TcpStream> {
++        if !self.send.closed && self.send.out.is_empty() {
++            self.io.socket()
++        } else {
++            None
++        }
++    }
++
++    /// Releases the underlying `TcpWrite` half once no sealed records remain queued.
++    pub fn into_raw_tcp(self) -> Result<TcpWrite, Self> {
++        if self.send.closed || !self.send.out.is_empty() || self.io.socket().is_none() {
++            return Err(self);
++        }
++        match self.io.into_tcp() {
++            Ok(tcp) => Ok(tcp),
++            Err(io) => Err(Self {
++                io,
++                send: self.send,
++            }),
++        }
+     }
+ }
+ 
+diff --git a/crates/tls/src/record/mod.rs b/crates/tls/src/record/mod.rs
+index 175c582..ce0d949 100644
+--- a/crates/tls/src/record/mod.rs
++++ b/crates/tls/src/record/mod.rs
+@@ -20,7 +20,7 @@ pub(crate) use keys::{KeySchedule, Keys};
+ #[cfg(test)]
+ pub(crate) use keys::{test_decrypter, test_encrypter};
+ #[cfg(test)]
+-pub(crate) use recv::record_buffer_takes;
++pub(crate) use recv::{RecordReader, record_buffer_takes};
+ 
+ use keys::Shared;
+ use recv::{RecordBuffer, Recv};
+diff --git a/crates/tls/src/record/recv.rs b/crates/tls/src/record/recv.rs
+index 6ac1d5c..8f013f5 100644
+--- a/crates/tls/src/record/recv.rs
++++ b/crates/tls/src/record/recv.rs
+@@ -81,7 +81,7 @@ impl DerefMut for RecordBuffer {
+     }
+ }
+ 
+-pub(super) trait RecordReader: AsyncRead + Unpin {
++pub(crate) trait RecordReader: AsyncRead + Unpin {
+     fn record_aligned(&self) -> bool;
+ 
+     fn tcp(&self) -> Option<&tokio::net::TcpStream>;
+diff --git a/crates/tls/src/record_io.rs b/crates/tls/src/record_io.rs
+index f261736..7530541 100644
+--- a/crates/tls/src/record_io.rs
++++ b/crates/tls/src/record_io.rs
+@@ -3,7 +3,7 @@ use std::io;
+ use std::pin::Pin;
+ use std::task::{Context, Poll, ready};
+ 
+-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, TcpRead};
++use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, TcpRead, TcpWrite};
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ 
+ use crate::error::invalid_data;
+@@ -117,6 +117,76 @@ impl ReadHalf {
+             ReadHalf::Other(read) => read,
+         }
+     }
++
++    pub(crate) fn into_tcp(self) -> Result<TcpRead, Self> {
++        match self {
++            ReadHalf::Tcp(read) => Ok(read),
++            other @ ReadHalf::Other(_) => Err(other),
++        }
++    }
++}
++
++/// The write half of a split transport. A bare TCP socket keeps its type so a direct protocol
++/// can later reunite it with `ReadHalf` back into an `OwnedTcp`.
++pub(crate) enum WriteHalf {
++    Tcp(TcpWrite),
++    Other(BoxWrite),
++}
++
++impl WriteHalf {
++    pub(crate) fn socket(&self) -> Option<&tokio::net::TcpStream> {
++        match self {
++            WriteHalf::Tcp(write) => Some(write.tcp()),
++            WriteHalf::Other(_) => None,
++        }
++    }
++
++    pub(crate) fn as_dyn(&mut self) -> &mut (dyn AsyncWrite + Send + Unpin + 'static) {
++        match self {
++            WriteHalf::Tcp(write) => write,
++            WriteHalf::Other(write) => write,
++        }
++    }
++
++    pub(crate) fn into_tcp(self) -> Result<TcpWrite, Self> {
++        match self {
++            WriteHalf::Tcp(write) => Ok(write),
++            other @ WriteHalf::Other(_) => Err(other),
++        }
++    }
++}
++
++impl AsyncWrite for WriteHalf {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(self.get_mut().as_dyn()).poll_write(cx, data)
++    }
++
++    fn poll_write_vectored(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        bufs: &[io::IoSlice<'_>],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(self.get_mut().as_dyn()).poll_write_vectored(cx, bufs)
++    }
++
++    fn is_write_vectored(&self) -> bool {
++        match self {
++            WriteHalf::Tcp(write) => write.is_write_vectored(),
++            WriteHalf::Other(write) => write.is_write_vectored(),
++        }
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.get_mut().as_dyn()).poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.get_mut().as_dyn()).poll_shutdown(cx)
++    }
+ }
+ 
+ impl AsyncRead for ReadHalf {
+@@ -131,18 +201,18 @@ impl AsyncRead for ReadHalf {
+ 
+ impl RecordIo<BoxStream> {
+     /// The read half keeps the record position, so a split mid-record stays aligned.
+-    pub(crate) fn into_split(self) -> (RecordIo<ReadHalf>, BoxWrite) {
++    pub(crate) fn into_split(self) -> (RecordIo<ReadHalf>, WriteHalf) {
+         let RecordIo {
+             inner,
+             header,
+             state,
+             aligned,
+         } = self;
+-        let (read, write) = if !aligned && inner.tcp().is_some() {
++        let (read, write) = if inner.tcp().is_some() {
+             match inner.into_tcp() {
+                 Ok(tcp) => {
+-                    let (read, write) = tcp.into_halves();
+-                    (ReadHalf::Tcp(read), write)
++                    let (read, write) = tcp.into_tcp_halves();
++                    (ReadHalf::Tcp(read), WriteHalf::Tcp(write))
+                 }
+                 Err(inner) => split_other(inner),
+             }
+@@ -159,9 +229,9 @@ impl RecordIo<BoxStream> {
+     }
+ }
+ 
+-fn split_other(inner: BoxStream) -> (ReadHalf, BoxWrite) {
++fn split_other(inner: BoxStream) -> (ReadHalf, WriteHalf) {
+     let (read, write) = inner.into_split();
+-    (ReadHalf::Other(read), write)
++    (ReadHalf::Other(read), WriteHalf::Other(write))
+ }
+ 
+ fn read_some<S: AsyncRead + Unpin>(
+@@ -416,18 +486,23 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn an_unaligned_split_of_a_bare_socket_keeps_the_socket() {
++    async fn splitting_a_bare_socket_keeps_both_tcp_halves_for_handoff() {
+         let (near, _far) = concord_test_support::tcp_pair().await;
+-        let (read, _) = RecordIo::unaligned(Box::new(near) as BoxStream).into_split();
++        let (read, write) = RecordIo::unaligned(Box::new(near) as BoxStream).into_split();
+         assert!(read.get_ref().socket().is_some());
++        assert!(write.socket().is_some());
++        assert!(crate::record::RecordReader::tcp(&read).is_some());
+ 
+         let (near, _far) = concord_test_support::tcp_pair().await;
+-        let (read, _) = RecordIo::new(Box::new(near) as BoxStream).into_split();
+-        assert!(read.get_ref().socket().is_none());
++        let (read, write) = RecordIo::new(Box::new(near) as BoxStream).into_split();
++        assert!(read.get_ref().socket().is_some());
++        assert!(write.socket().is_some());
++        assert!(crate::record::RecordReader::tcp(&read).is_none());
+ 
+         let (near, _far) = duplex(64);
+-        let (read, _) = RecordIo::unaligned(Box::new(near) as BoxStream).into_split();
++        let (read, write) = RecordIo::unaligned(Box::new(near) as BoxStream).into_split();
+         assert!(read.get_ref().socket().is_none());
++        assert!(write.socket().is_none());
+     }
+ 
+     #[tokio::test]
 diff --git a/crates/transport/src/gost_plugin.rs b/crates/transport/src/gost_plugin.rs
 index 1bb4a6d..014b929 100644
 --- a/crates/transport/src/gost_plugin.rs
