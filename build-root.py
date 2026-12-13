@@ -1270,6 +1270,7 @@ put("etc/nikkic/mixin.yaml", renamed((upstream / "mixin.yaml").read_text()))
 put("etc/nikkic/profiles/default.yaml", project / "files/default.yaml", 0o600)
 for directory in ("subscriptions", "run/core/providers/rule", "run/core/providers/proxy"):
     (root / "etc/nikkic" / directory).mkdir(parents=True, exist_ok=True)
+put("etc/hotplug.d/net/99-nikkic", project / "files/hotplug-net.sh", 0o755)
 put("etc/uci-defaults/99_init_nikkic", project / "files/first-boot.sh", 0o755)
 put("etc/uci-defaults/99_firewall_nikkic", project / "files/firewall-register.sh", 0o755)
 put("etc/nikkic/scripts/first-boot.sh", project / "files/first-boot.sh", 0o755)

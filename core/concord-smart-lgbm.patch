@@ -1,8 +1,8 @@
 diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
-index d5ce221..5e29961 100644
+index 8a56efd8..30437410 100644
 --- a/.agents/reference-choices.md
 +++ b/.agents/reference-choices.md
-@@ -1593,6 +1593,11 @@ each row's value to the code.
+@@ -1829,6 +1829,11 @@ each row's value to the code.
  | `tunnel::udp::batch::BATCH_DATAGRAMS` | 64 | C | Equals the TUN driver's read batch `RX_BATCH` = 64 (`crates/tun/src/stack/driver.rs::RX_BATCH`, sing-tun goReadBatch `stack_go_profile_default.go:14`): a round holds no more datagrams of one session than one read can bring, so the cap never splits a round. |
  | `tunnel::usage::MAX_ENTRIES` | 32768 | O | Bounds what a host that does not collect costs: 32,768 keys of app, host and exit names of tens of bytes each, with their counters, stay within a few MiB. It does not bound a reply, which `usage.take` cuts to the room the request leaves (`crates/rpc/src/envelope.rs`, `result_room`); past the cap the bytes are kept by direction alone (`crates/tunnel/src/usage.rs:17`). |
  
@@ -14,7 +14,7 @@ index d5ce221..5e29961 100644
  ## Wire And Format Constants
  
  Numeric constants a protocol, a file format, a platform API or Concord's own host wire format fixes; they are not
-@@ -1601,6 +1606,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
+@@ -1837,6 +1842,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
  
  | Item or module | Spec |
  |---|---|
@@ -23,7 +23,7 @@ index d5ce221..5e29961 100644
  | `tunnel::usage::SLOT_SECONDS` | 900 s, the slot of `usage.take` entries on Concord's host wire format: UTC offsets in the IANA time zone database are whole multiples of 15 minutes (`zone1970.tab`, as `Asia/Kathmandu` +05:45), so a host regroups slots into any local hour or day |
  | `tunnel::smart::TLS_RECORD` | TLS record content type handshake = 22 (RFC 8446 §5.1, RFC 5246 §6.2.1), the first byte a TLS client sends |
 diff --git a/crates/config/src/general.rs b/crates/config/src/general.rs
-index 4eb9076..cf17190 100644
+index cd5c856d..29a356d0 100644
 --- a/crates/config/src/general.rs
 +++ b/crates/config/src/general.rs
 @@ -73,6 +73,9 @@ pub struct General {
@@ -58,7 +58,7 @@ index 4eb9076..cf17190 100644
          general.secret = f.string("secret")?;
          general.memory_watchdog = f.boolean("memory-watchdog")?;
 diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
-index 5e13e47..f01de3b 100644
+index 2d2a5635..5ca33068 100644
 --- a/crates/config/src/group.rs
 +++ b/crates/config/src/group.rs
 @@ -94,6 +94,7 @@ pub struct GroupDef {
@@ -79,7 +79,7 @@ index 5e13e47..f01de3b 100644
          ("collectdata", "this core does not collect training data"),
          ("sample-rate", "this core does not collect training data"),
          ("prefer-asn", "this core does not key nodes by ASN"),
-@@ -550,7 +551,12 @@ mod tests {
+@@ -551,7 +552,12 @@ mod tests {
                  .collect::<Vec<_>>()
          };
          assert!(warned(json!({"uselightgbm": false, "collectdata": false})).is_empty());
@@ -94,7 +94,7 @@ index 5e13e47..f01de3b 100644
              warned(json!({"collectdata": true, "sample-rate": 0.5, "prefer-asn": true})),
              ["collectdata", "sample-rate", "prefer-asn"]
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
-index 45ecd02..69911d4 100644
+index b59af0cf..479c1afb 100644
 --- a/crates/config/src/keys.rs
 +++ b/crates/config/src/keys.rs
 @@ -80,7 +80,6 @@ pub const GROUP: Tiers = tiers(
@@ -134,7 +134,7 @@ index 45ecd02..69911d4 100644
  
  pub const DNS_T0: &[&str] = &[
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index d6f7cc2..5a764e2 100644
+index a15c3026..d19a8b40 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
 @@ -176,6 +176,9 @@ const SAMPLES: &[(&str, &str)] = &[
@@ -147,10 +147,10 @@ index d6f7cc2..5a764e2 100644
      (
          "tun.auto-detect-interface",
          "tun: {auto-detect-interface: false}",
-@@ -524,7 +527,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -522,7 +525,14 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
      let changed = load_str(&text("policy-priority: 'hk:1.5'"), &LoadOptions::default()).unwrap();
      assert_ne!(changed.groups[0], base.groups[0]);
-     assert!(changed.report.warnings.is_empty());
+     assert!(changed.warnings().is_empty());
 -    for key in ["uselightgbm", "collectdata", "sample-rate", "prefer-asn"] {
 +    assert_eq!(
 +        concord_config::keys::GROUP.of("uselightgbm"),
@@ -158,12 +158,12 @@ index d6f7cc2..5a764e2 100644
 +    );
 +    let lgbm_on = load_str(&text("uselightgbm: true"), &LoadOptions::default()).unwrap();
 +    assert!(lgbm_on.groups[0].use_lightgbm);
-+    assert!(lgbm_on.report.warnings.is_empty());
++    assert!(lgbm_on.warnings().is_empty());
 +    for key in ["collectdata", "sample-rate", "prefer-asn"] {
          assert_eq!(concord_config::keys::GROUP.of(key), Some(Tier::T2), "{key}");
          let warned = load_str(&text(&format!("{key}: true")), &LoadOptions::default()).unwrap();
          assert!(
-@@ -540,13 +550,23 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
+@@ -537,13 +547,23 @@ fn smart_group_keys_have_tiers_and_the_unsupported_ones_warn() {
  
  #[test]
  fn smart_collector_and_lgbm_keys_are_warned_as_unsupported() {
@@ -185,7 +185,7 @@ index d6f7cc2..5a764e2 100644
 +    );
 +    assert!(lgbm_loaded.general.lgbm_auto_update);
 +    assert_eq!(lgbm_loaded.general.lgbm_update_interval, 24);
-+    assert!(lgbm_loaded.report.warnings.is_empty());
++    assert!(lgbm_loaded.warnings().is_empty());
 +
 +    for (text, path) in [(
 +        "profile: {smart-collector-size: 50}",
@@ -195,7 +195,7 @@ index d6f7cc2..5a764e2 100644
          assert!(
              warnings.contains(&(path.to_string(), "unsupported_key")),
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
-index 96b99f3..b46574f 100644
+index 96b99f3b..b46574f7 100644
 --- a/crates/controller/src/routes.rs
 +++ b/crates/controller/src/routes.rs
 @@ -64,6 +64,9 @@ impl Routes {
@@ -229,11 +229,11 @@ index 96b99f3..b46574f 100644
              ) => method_not_allowed(),
              _ => not_found_text(),
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
-index c691198..f0a7e74 100644
+index ca5ddb3d..6f97e67d 100644
 --- a/crates/engine/src/apply.rs
 +++ b/crates/engine/src/apply.rs
-@@ -362,6 +362,8 @@ pub(crate) struct Shared {
-     pub carried: Arc<crate::inbounds::Carried>,
+@@ -343,6 +343,8 @@ pub(crate) struct Shared {
+     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
      pub mesh: Arc<concord_mesh::Mesh>,
      pub test_mesh: Option<Arc<dyn MeshClaims>>,
 +    pub smart_model: Arc<ArcSwapOption<concord_group::WeightModel>>,
@@ -242,20 +242,20 @@ index c691198..f0a7e74 100644
  
  /// Why a config could not be applied. Only the text reaches the host, as the failure message.
 diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
-index cb77d51..8302e0e 100644
+index db6a24db..05a7a92a 100644
 --- a/crates/engine/src/engine.rs
 +++ b/crates/engine/src/engine.rs
-@@ -322,6 +322,8 @@ impl Engine {
+@@ -333,6 +333,8 @@ impl Engine {
+             proxy_tasks,
              scripts: Arc::default(),
-             carried: Arc::default(),
              test_mesh: mesh,
 +            smart_model: Arc::new(ArcSwapOption::empty()),
 +            smart_model_loading: Arc::new(AtomicBool::new(false)),
          };
          Arc::new(Engine {
-             #[cfg(not(feature = "mitm"))]
-@@ -674,6 +676,154 @@ impl Engine {
-         }
+             initialized: AtomicBool::new(false),
+@@ -687,6 +689,154 @@ impl Engine {
+         })
      }
  
 +    pub fn smart_weights(
@@ -361,7 +361,7 @@ index cb77d51..8302e0e 100644
 +                url,
 +                headers: Vec::new(),
 +                via_proxy: None,
-+                budget: concord_group::FetchBudget::uniform(64 << 20),
++                limit: 64 << 20,
 +                timeout: Duration::from_secs(120),
 +            };
 +            let spilled = tokio::select! {
@@ -410,19 +410,19 @@ index cb77d51..8302e0e 100644
      pub fn tasks(&self) -> Tasks {
          self.shared.proxy_tasks.tasks()
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 3acac29..6aa0c76 100644
+index 5afb6fbe..623a37e3 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -750,6 +750,7 @@ impl Engine {
+@@ -675,6 +675,7 @@ impl Engine {
+             );
          }
-         self.sync_dns_server_with(applied, sockets.dns).await;
          self.start_ntp(applied, &outbounds);
 +        self.sync_smart_model(home, &applied.general, &outbounds, applied.stop.clone());
          let answered = concord_common::sync::lock(&self.answered).clone();
          outbounds.start_background(applied.stop.clone(), answered.clone());
          self.own
 diff --git a/crates/group/src/group.rs b/crates/group/src/group.rs
-index 741a3cb..31eaa64 100644
+index e40627c4..4a9ddce6 100644
 --- a/crates/group/src/group.rs
 +++ b/crates/group/src/group.rs
 @@ -31,9 +31,17 @@ pub enum Touch {
@@ -466,11 +466,11 @@ index 741a3cb..31eaa64 100644
              _ => None,
          };
 diff --git a/crates/group/src/lib.rs b/crates/group/src/lib.rs
-index 795d226..6c08d31 100644
+index cd04bef4..96bf6071 100644
 --- a/crates/group/src/lib.rs
 +++ b/crates/group/src/lib.rs
-@@ -45,7 +45,7 @@ pub use outbounds::{Outbounds, Resolved, SelectError, Staged, load_balancer_exit
- pub use provider::{ProviderNodes, ProviderView, ProxyProvider, SubscriptionInfo, VehicleType};
+@@ -46,7 +46,7 @@ pub use provider::{
+ };
  pub use public_suffix::registrable_domain;
  pub use selection::SelectionStore;
 -pub use smart::{FlowEnd, SmartFlow};
@@ -479,7 +479,7 @@ index 795d226..6c08d31 100644
  pub use urltest::{DelayTarget, DelayTest};
  pub use views::{GroupView, NodeStateView, NodeView, ProxyView, ProxyViews};
 diff --git a/crates/group/src/outbounds/build.rs b/crates/group/src/outbounds/build.rs
-index 8e1c685..d7b265c 100644
+index 90278d2e..3df50cb8 100644
 --- a/crates/group/src/outbounds/build.rs
 +++ b/crates/group/src/outbounds/build.rs
 @@ -70,6 +70,7 @@ fn policy_of(def: &GroupDef) -> Policy {
@@ -491,10 +491,10 @@ index 8e1c685..d7b265c 100644
          GroupKind::Fallback => Policy::Fallback,
          GroupKind::LoadBalance => {
 diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
-index be5ceb5..a699482 100644
+index 10360ed8..901f0d39 100644
 --- a/crates/group/src/outbounds/smart.rs
 +++ b/crates/group/src/outbounds/smart.rs
-@@ -6,7 +6,7 @@ use concord_common::{CoreError, FlowMeta, Network};
+@@ -6,7 +6,7 @@ use concord_common::{CoreError, FlowMeta, Network, is_refused};
  use concord_platform::is_local_exhaustion;
  
  use super::{Entry, Outbounds, Resolved};
@@ -503,7 +503,7 @@ index be5ceb5..a699482 100644
  use crate::node::Node;
  use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
  use crate::strategy::destination_key;
-@@ -116,16 +116,73 @@ impl Outbounds {
+@@ -118,16 +118,73 @@ impl Outbounds {
      }
  
      pub fn smart_flow(&self, chain: &[Arc<str>], site: &Arc<str>, tls: bool) -> Option<SmartFlow> {
@@ -579,7 +579,7 @@ index be5ceb5..a699482 100644
      pub(crate) fn smart_epochs(&self) -> Vec<Option<u64>> {
          self.groups
 diff --git a/crates/group/src/shared.rs b/crates/group/src/shared.rs
-index d6efb66..9a265b9 100644
+index 517134ad..fc9e73f3 100644
 --- a/crates/group/src/shared.rs
 +++ b/crates/group/src/shared.rs
 @@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
@@ -598,7 +598,7 @@ index d6efb66..9a265b9 100644
  
  const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
  
-@@ -31,6 +33,7 @@ pub(crate) struct Shared {
+@@ -32,6 +34,7 @@ pub(crate) struct Shared {
      pub provider_retired: Arc<tokio::sync::Mutex<bool>>,
      loop_reports: Mutex<HashMap<Arc<str>, Instant>>,
      pub missing_reported: AtomicBool,
@@ -606,7 +606,7 @@ index d6efb66..9a265b9 100644
  }
  
  impl Shared {
-@@ -50,6 +53,7 @@ impl Shared {
+@@ -52,6 +55,7 @@ impl Shared {
              provider_retired: Arc::new(tokio::sync::Mutex::new(false)),
              loop_reports: Mutex::new(HashMap::new()),
              missing_reported: AtomicBool::new(false),
@@ -615,7 +615,7 @@ index d6efb66..9a265b9 100644
      }
  
 diff --git a/crates/group/src/smart/diff_tests.rs b/crates/group/src/smart/diff_tests.rs
-index b22dfd0..8d5715e 100644
+index b22dfd02..8d5715e9 100644
 --- a/crates/group/src/smart/diff_tests.rs
 +++ b/crates/group/src/smart/diff_tests.rs
 @@ -895,6 +895,11 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
@@ -631,7 +631,7 @@ index b22dfd0..8d5715e 100644
          let done_at = t0.after(Duration::from_millis(ms));
          s4_live.flow_answered(&f_ref, done_at);
 diff --git a/crates/group/src/smart/flow.rs b/crates/group/src/smart/flow.rs
-index e0aebab..d233fde 100644
+index 415687db..d973dd10 100644
 --- a/crates/group/src/smart/flow.rs
 +++ b/crates/group/src/smart/flow.rs
 @@ -1,4 +1,4 @@
@@ -683,7 +683,7 @@ index e0aebab..d233fde 100644
      ) -> FlowTap {
          FlowTap {
              state,
-@@ -47,21 +59,42 @@ impl FlowTap {
+@@ -47,14 +59,27 @@ impl FlowTap {
              node,
              site,
              tls,
@@ -711,22 +711,24 @@ index e0aebab..d233fde 100644
          if self.uploaded.load(Ordering::Relaxed) {
              return;
          }
-         self.first_upload();
+@@ -62,7 +87,16 @@ impl FlowTap {
      }
  
+     /// What the first call of a flow asks the group to do; `None` after it.
 +    #[cfg(test)]
-     pub fn on_download(&self) {
-+        self.on_download_bytes(0);
+     pub fn on_download(&self) -> Option<Actions> {
++        self.on_download_bytes(0)
 +    }
 +
-+    pub fn on_download_bytes(&self, bytes: u64) {
++    /// What the first call of a flow asks the group to do; `None` after it.
++    pub fn on_download_bytes(&self, bytes: u64) -> Option<Actions> {
 +        if bytes > 0 {
 +            self.download_bytes.fetch_add(bytes, Ordering::Relaxed);
 +        }
          if self.answered.load(Ordering::Relaxed) {
-             return;
+             return None;
          }
-@@ -105,6 +138,11 @@ impl FlowTap {
+@@ -106,6 +140,11 @@ impl FlowTap {
              node: &self.node,
              site: &self.site,
              tls: self.tls,
@@ -740,7 +742,7 @@ index e0aebab..d233fde 100644
      }
 diff --git a/crates/group/src/smart/lgbm.rs b/crates/group/src/smart/lgbm.rs
 new file mode 100644
-index 0000000..75780c5
+index 00000000..75780c57
 --- /dev/null
 +++ b/crates/group/src/smart/lgbm.rs
 @@ -0,0 +1,2461 @@
@@ -3206,7 +3208,7 @@ index 0000000..75780c5
 +    }
 +}
 diff --git a/crates/group/src/smart/mod.rs b/crates/group/src/smart/mod.rs
-index 68daa20..1908456 100644
+index 66993322..0a05b63b 100644
 --- a/crates/group/src/smart/mod.rs
 +++ b/crates/group/src/smart/mod.rs
 @@ -7,6 +7,7 @@ mod book;
@@ -3217,9 +3219,9 @@ index 68daa20..1908456 100644
  mod node;
  mod owner;
  mod select;
-@@ -17,10 +18,12 @@ mod stamp;
+@@ -19,10 +20,12 @@ mod tests;
  #[cfg(test)]
- mod tests;
+ mod timeline_tests;
  
 +use std::collections::HashMap;
  use std::sync::Arc;
@@ -3231,7 +3233,7 @@ index 68daa20..1908456 100644
  use concord_common::sync::lock;
  use std::sync::Mutex;
  
-@@ -28,6 +31,7 @@ use std::sync::Mutex;
+@@ -30,6 +33,7 @@ use std::sync::Mutex;
  pub(crate) use book::take_align_scans;
  use book::{Book, Failure};
  pub use flow::{FlowEnd, FlowTap};
@@ -3239,7 +3241,7 @@ index 68daa20..1908456 100644
  use node::Rtt;
  #[cfg(test)]
  pub(crate) use node::take_exp2_calls;
-@@ -116,19 +120,59 @@ pub(crate) enum FailKind {
+@@ -118,19 +122,59 @@ pub(crate) enum FailKind {
  
  pub(crate) struct SmartState {
      settings: Settings,
@@ -3299,7 +3301,7 @@ index 68daa20..1908456 100644
      /// TCP with a site key, or UDP (`site` `None`). `touch` false is read-only: no memory update, no judgement
      /// and no actions. `candidates` is every member, ejected ones included.
      pub fn pick(
-@@ -161,6 +205,7 @@ impl SmartState {
+@@ -163,6 +207,7 @@ impl SmartState {
              book.default.as_deref(),
              tolerance,
              touch,
@@ -3307,7 +3309,7 @@ index 68daa20..1908456 100644
          );
          if touch {
              let default = candidates.name(summary.global);
-@@ -190,19 +235,26 @@ impl SmartState {
+@@ -192,19 +237,26 @@ impl SmartState {
                                  now,
                              )
                          });
@@ -3337,7 +3339,7 @@ index 68daa20..1908456 100644
                              )
                          }
                      }
-@@ -234,6 +286,7 @@ impl SmartState {
+@@ -236,6 +288,7 @@ impl SmartState {
              book.default.as_deref(),
              f64::from(self.settings.tolerance_ms),
              false,
@@ -3345,7 +3347,7 @@ index 68daa20..1908456 100644
          )
          .global
      }
-@@ -405,7 +458,13 @@ impl SmartState {
+@@ -430,7 +483,13 @@ impl SmartState {
          exclude: &[Arc<str>],
      ) -> Vec<usize> {
          let book = lock(&self.book);
@@ -3360,7 +3362,7 @@ index 68daa20..1908456 100644
          let open = |row: &Row<'_>| !exclude.contains(row.name);
          let tolerance = f64::from(self.settings.tolerance_ms);
          let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
-@@ -441,9 +500,21 @@ impl SmartState {
+@@ -466,9 +525,21 @@ impl SmartState {
          order
      }
  
@@ -3383,7 +3385,7 @@ index 68daa20..1908456 100644
      }
  
      pub(super) fn flow_uploaded(&self, flow: &flow::FlowRef<'_>, now: Stamp) {
-@@ -461,9 +532,97 @@ impl SmartState {
+@@ -488,9 +559,97 @@ impl SmartState {
          answered: bool,
          end: &FlowEnd,
      ) -> Actions {
@@ -3485,7 +3487,7 @@ index 68daa20..1908456 100644
  
      pub(super) fn stash(&self, actions: Actions) {
 diff --git a/crates/group/src/smart/node.rs b/crates/group/src/smart/node.rs
-index 7b3e806..0d016df 100644
+index b599e503..4e80da81 100644
 --- a/crates/group/src/smart/node.rs
 +++ b/crates/group/src/smart/node.rs
 @@ -61,6 +61,19 @@ fn decay_factor(dt: Duration, half_life: Duration) -> f64 {
@@ -3532,7 +3534,7 @@ index 7b3e806..0d016df 100644
          let dt = now.since(&self.counted_at);
          if dt.is_zero() {
 diff --git a/crates/group/src/smart/owner.rs b/crates/group/src/smart/owner.rs
-index 9b61109..b828f93 100644
+index 91eba00d..63be597c 100644
 --- a/crates/group/src/smart/owner.rs
 +++ b/crates/group/src/smart/owner.rs
 @@ -1,13 +1,18 @@
@@ -3552,7 +3554,7 @@ index 9b61109..b828f93 100644
 +    Actions, Arbitrate, DEFAULT_HALF_LIFE, FlowEnd, FlowTap, Settings, SmartState, Stamp,
 +    WeightModel,
 +};
- use crate::group::{Group, Members, Touch};
+ use crate::group::{Emptiness, Group, Members, Touch};
  use crate::health::{History, Outcome};
  use crate::node::Node;
 @@ -70,6 +75,10 @@ impl<'a> CandidateView<'a> {
@@ -3614,7 +3616,7 @@ index 9b61109..b828f93 100644
      pub fn bind(&self, outbounds: Weak<Outbounds>) {
          let _ = self.outbounds.set(outbounds);
      }
-@@ -337,14 +361,22 @@ impl SmartFlow {
+@@ -350,14 +374,22 @@ impl SmartFlow {
      }
  
      pub fn on_upload(&self) {
@@ -3633,14 +3635,14 @@ index 9b61109..b828f93 100644
 +    }
 +
 +    pub fn on_download_bytes(&self, bytes: u64) {
-         for (_, tap) in &self.taps {
--            tap.on_download();
-+            tap.on_download_bytes(bytes);
+         for (group, tap) in &self.taps {
+-            if let Some(actions) = tap.on_download() {
++            if let Some(actions) = tap.on_download_bytes(bytes) {
+                 run(group, actions);
+             }
          }
-     }
- 
 diff --git a/crates/group/src/smart/select.rs b/crates/group/src/smart/select.rs
-index a8dfe16..870141a 100644
+index 45f5043c..ed974794 100644
 --- a/crates/group/src/smart/select.rs
 +++ b/crates/group/src/smart/select.rs
 @@ -81,6 +81,7 @@ pub(super) fn summarize(
@@ -3738,7 +3740,7 @@ index a8dfe16..870141a 100644
          && !entry.is_demoted(&entry.node)
      {
 diff --git a/crates/group/src/smart/site.rs b/crates/group/src/smart/site.rs
-index 7afea4d..95a8e61 100644
+index 7afea4d7..95a8e619 100644
 --- a/crates/group/src/smart/site.rs
 +++ b/crates/group/src/smart/site.rs
 @@ -18,6 +18,7 @@ pub(super) struct Site {
@@ -3789,7 +3791,7 @@ index 7afea4d..95a8e61 100644
      pub fn overdue(&mut self, now: Stamp, limit: Duration) -> Vec<(Arc<str>, Arc<str>, Duration)> {
          let mut out = Vec::new();
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
-index 96f08f0..a60e083 100644
+index 96f08f0e..a60e083e 100644
 --- a/crates/tunnel/src/smart.rs
 +++ b/crates/tunnel/src/smart.rs
 @@ -27,12 +27,12 @@ pub(crate) struct SmartMeter<'a> {
@@ -3827,7 +3829,7 @@ index 96f08f0..a60e083 100644
  
  fn attempt_deadline(started: Instant, overall: Instant, budget: Option<Duration>) -> Instant {
 diff --git a/schema/config-schema.json b/schema/config-schema.json
-index 20edb38..6db6466 100644
+index 35ba1a11..2f6d8862 100644
 --- a/schema/config-schema.json
 +++ b/schema/config-schema.json
 @@ -33,6 +33,9 @@
@@ -3868,22 +3870,3 @@ index 20edb38..6db6466 100644
        "collectdata",
        "sample-rate",
        "prefer-asn"
-diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index fb7642e..31213fc 100644
---- a/xtask/ratchets.txt
-+++ b/xtask/ratchets.txt
-@@ -1,9 +1,14 @@
- # Generated by `cargo test -p xtask ratchets::tests::regenerate -- --ignored`, then reviewed.
- # A number may go up only with `raised from <old>: <reason>`; see `.agents/rules.md`.
-+file-lines crates/group/src/smart/lgbm.rs 2249
- file-lines tools/bench/src/runner.rs 846
- fn-lines crates/config/src/profile.rs::load_raw 170
- fn-lines crates/config/src/profile.rs::resolve_groups 130
- fn-lines crates/dns/src/build.rs::Resolver::assemble 147 raised from 144: this entry replaces Resolver::new 149, whose body measured 144; the body moved here under a new name and takes the resolver a joined network's own lookups use; back down when the nameserver groups are assembled apart from the resolver
-+fn-lines crates/engine/src/engine.rs::Engine::sync_smart_model 133
-+fn-lines crates/group/src/smart/lgbm.rs::calculate_weight 156
-+fn-lines crates/group/src/smart/lgbm.rs::parse_transforms_tail 135
-+fn-lines crates/group/src/smart/lgbm.rs::parse_tree 241
- fn-lines crates/rules/src/compile.rs::node_for_cond 160 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
- fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
- fn-lines tools/bench/src/cases.rs::build 280
