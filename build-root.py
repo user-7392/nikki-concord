@@ -3013,12 +3013,18 @@ const callDeleteProfile = rpc.declare({
             nikkic.configWarnings(),
             nikkic.upgradeStatus ? nikkic.upgradeStatus() : Promise.resolve({ state: 'idle' })""")
             text = replace_once(text, "        const profiles = data[3];", """        const profiles = data[3];
-        const warningBox = E('div', { class: 'alert-message warning', hidden: '' });
-        const updateBox = E('div', { class: 'alert-message notice', hidden: '' });
+        const warningBox = E('div', { class: 'alert-message warning', hidden: '', style: 'display: none;' });
+        const updateBox = E('div', { class: 'alert-message notice', hidden: '', style: 'display: none;' });
         let previousReport;
         let upgradeActive = false;
         let upgradeSeenAt = null;
         let previousUpgrade;
+        function setBoxVisible(box, visible) {
+            box.hidden = !visible;
+            box.style.display = visible ? '' : 'none';
+        }
+        setBoxVisible(warningBox, false);
+        setBoxVisible(updateBox, false);
         function showWarnings(report) {
             const serialized = JSON.stringify(report);
             if (serialized === previousReport)
@@ -3027,27 +3033,36 @@ const callDeleteProfile = rpc.declare({
             if (report?.error) {
                 warningBox.replaceChildren(E('strong', {}, _('Concord configuration was rejected')),
                     E('div', {}, report.error));
-                warningBox.hidden = false;
+                setBoxVisible(warningBox, true);
                 return;
             }
-            const warnings = report?.warnings ?? [];
+            const rawWarnings = Array.isArray(report?.warnings) ? report.warnings : [];
+            const warnings = rawWarnings.filter(warning => warning && warning.level !== 'info');
+            if (warnings.length === 0 && !report?.truncated) {
+                warningBox.replaceChildren();
+                setBoxVisible(warningBox, false);
+                return;
+            }
             const items = warnings.map(warning => E('li', {},
                 [warning.path, warning.code, warning.message].filter(Boolean).join(' · ')));
-            const total = report?.total ?? warnings.length;
+            const total = warnings.length === rawWarnings.length
+                ? (report?.total ?? warnings.length)
+                : warnings.length;
             const title = _('Concord configuration warnings') + (report?.truncated ? '' : ' (' + total + ')');
             const content = [E('strong', {}, title), E('ul', {}, items)];
             if (report?.truncated || total > warnings.length)
                 content.push(E('div', {}, _('See the core log for the full warning report.')));
             warningBox.replaceChildren(...content);
-            warningBox.hidden = warnings.length === 0 && !report?.truncated;
+            setBoxVisible(warningBox, true);
         }
         function setUpdateBox(kind, ...content) {
             updateBox.className = 'alert-message ' + kind;
             updateBox.replaceChildren(...content);
-            updateBox.hidden = false;
+            setBoxVisible(updateBox, true);
         }
         function dismissUpdateBox() {
-            updateBox.hidden = true;
+            updateBox.replaceChildren();
+            setBoxVisible(updateBox, false);
             previousUpgrade = undefined;
         }
         function formatSize(bytes) {

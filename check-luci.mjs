@@ -288,15 +288,25 @@ const view = new Function('view', 'form', 'uci', 'poll', 'nikkic', 'E', 'documen
 );
 const [warningBox, updateBox] = await view.render(await view.load());
 assert.equal(warningBox.hidden, false);
+assert.equal(warningBox.style.display, '');
 assert.equal(updateBox.hidden, true);
+assert.equal(updateBox.style.display, 'none');
 assert.equal(warningBox.children[0].children, 'Concord configuration warnings (1)');
 assert.equal(warningBox.children[1].children[0].children, 'geodata-mode · not_applied · This setting is ignored');
 warningReport = { warnings: [], total: 0 };
 await reloadAction.onclick();
 assert.equal(warningBox.hidden, true);
+assert.equal(warningBox.style.display, 'none');
+assert.deepEqual(warningBox.children, []);
+warningReport = { warnings: [{ path: 'dns', code: 'notice', level: 'info', message: 'Informational notice' }], total: 1 };
+await pollStatus();
+assert.equal(warningBox.hidden, true);
+assert.equal(warningBox.style.display, 'none');
+assert.deepEqual(warningBox.children, []);
 warningReport = { error: 'rule-providers.test.path: path is outside the home directory' };
 await pollStatus();
 assert.equal(warningBox.hidden, false);
+assert.equal(warningBox.style.display, '');
 assert.equal(warningBox.children[1].children, warningReport.error);
 warningReport = {};
 assert.deepEqual(statusColumns, [
@@ -350,6 +360,8 @@ const dismissBtn = updateBox.children[1].children.find((node) => node?.children 
 assert.ok(dismissBtn?.click);
 dismissBtn.click();
 assert.equal(updateBox.hidden, true);
+assert.equal(updateBox.style.display, 'none');
+assert.deepEqual(updateBox.children, []);
 upgradeState = { state: 'idle', current: '0.1.0-r25' };
 console.log('PASS LuCI update check, upgrade trigger, live polling and dismissal');
 assert.equal(initialStatus.cfgvalue().value, 'Running');
