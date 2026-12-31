@@ -1,0 +1,47 @@
+diff --git a/crates/engine/src/engine/peer_ports.rs b/crates/engine/src/engine/peer_ports.rs
+index a128c66..4c5ec90 100644
+--- a/crates/engine/src/engine/peer_ports.rs
++++ b/crates/engine/src/engine/peer_ports.rs
+@@ -97,7 +97,15 @@ pub(super) fn refuse_own_ports(
+     };
+     held.extend(named("dns.listen", &applied.dns_listen, true));
+     held.extend(named("external-controller", controller, false));
++    // The dashboard controller may be reached from the tailnet only when an API
++    // secret is configured: an authenticated panel stays safe behind the
++    // Tailscale ACL and the explicit `mesh.tailscale.inbound.tcp` allow. A
++    // secret-less panel remains loopback-only, so the port is still refused.
++    let controller_is_protected = !applied.general.secret.is_empty();
+     for holder in held {
++        if holder.label == "external-controller" && controller_is_protected {
++            continue;
++        }
+         let protocol = if holder.tcp && listed.tcp.contains(&holder.port) {
+             "tcp"
+         } else if holder.udp && listed.udp.contains(&holder.port) {
+diff --git a/crates/engine/src/engine/peer_ports_tests.rs b/crates/engine/src/engine/peer_ports_tests.rs
+index d9cdfd4..9714865 100644
+--- a/crates/engine/src/engine/peer_ports_tests.rs
++++ b/crates/engine/src/engine/peer_ports_tests.rs
+@@ -230,6 +230,22 @@ async fn the_controllers_port_is_held_however_its_address_is_written() {
+     }
+ }
+ 
++#[tokio::test]
++async fn a_protected_controller_port_is_open_to_the_tailnet() {
++    let rig = Rig::new(true).await;
++    let profile = |secret: &str| {
++        format!(
++            "external-controller: 127.0.0.1:19090\nsecret: {secret}\n{JOINED}    inbound: {{tcp: [19090]}}\n"
++        )
++    };
++    // No secret: the panel stays loopback-only, so the inbound port is still refused.
++    refused(rig.standalone(&profile("\"\"")).await, "external-controller");
++    // A non-empty secret lets the authenticated dashboard port through the explicit tailnet allow.
++    rig.standalone(&profile("\"dashboard-secret\"")).await.unwrap();
++    assert_eq!(rig.committed().await, Some(ports(&[19090], &[])));
++    rig.engine.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn the_system_proxys_port_is_refused_by_a_start_and_by_an_apply() {
+     let rig = Rig::new(false).await;
