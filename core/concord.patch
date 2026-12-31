@@ -3249,7 +3249,7 @@ index fb9e5b28..076b0d74 100644
  
      fn apply_configure_stopped(&mut self, lease: &AtomicBool) -> StepOutcome {
 diff --git a/crates/mesh/src/slot_inbound.rs b/crates/mesh/src/slot_inbound.rs
-index 301004a9..27f41ad2 100644
+index 301004a9..afe6d721 100644
 --- a/crates/mesh/src/slot_inbound.rs
 +++ b/crates/mesh/src/slot_inbound.rs
 @@ -4,8 +4,9 @@
@@ -3278,7 +3278,7 @@ index 301004a9..27f41ad2 100644
      pub handler: Arc<dyn FlowHandler>,
  }
  
-@@ -28,13 +31,39 @@ pub(super) struct Admission {
+@@ -28,13 +31,37 @@ pub(super) struct Admission {
  
  struct Committed {
      ports: InboundPorts,
@@ -3314,13 +3314,11 @@ index 301004a9..27f41ad2 100644
  impl Admission {
 -    /// Puts the committed ports on the tunnel's stack, or with `open` unset takes them off it.
 -    fn admit(&self, tunnel: &Tunnel, open: bool) -> Retired {
-+    /// Puts the committed ports and control-approved routes on the tunnel's stack, or with `open`
-+    /// unset takes them off it.
 +    fn admit(&self, tunnel: &Tunnel, approved: &[IpCidr], open: bool) -> Retired {
          let Some(committed) = &self.committed else {
              return Retired::default();
          };
-@@ -43,7 +72,19 @@ impl Admission {
+@@ -43,7 +70,19 @@ impl Admission {
          };
          let none = InboundPorts::default();
          let ports = if open { &committed.ports } else { &none };
@@ -3341,7 +3339,7 @@ index 301004a9..27f41ad2 100644
      }
  }
  
-@@ -58,9 +99,28 @@ impl SlotState {
+@@ -58,9 +97,28 @@ impl SlotState {
          }
      }
  
@@ -3371,7 +3369,7 @@ index 301004a9..27f41ad2 100644
              None => Retired::default(),
          }
      }
-@@ -72,10 +132,11 @@ impl SlotState {
+@@ -72,10 +130,11 @@ impl SlotState {
          if let Some(old) = before
              && now.is_none_or(|now| !Arc::ptr_eq(now, &old))
          {
@@ -3385,7 +3383,7 @@ index 301004a9..27f41ad2 100644
          }
          retired
      }
-@@ -87,6 +148,8 @@ impl SlotState {
+@@ -87,6 +146,8 @@ impl SlotState {
          };
          self.inbound.committed = next.map(|next| Committed {
              ports: next.ports,
@@ -4097,16 +4095,15 @@ index b50d2628..e1ec7537 100644
  /// Every address on the host's interfaces, as Go's `net.InterfaceAddrs`.
  #[cfg(unix)]
 diff --git a/crates/platform/src/netinfo/tables.rs b/crates/platform/src/netinfo/tables.rs
-index c091960f..eb4f105d 100644
+index c091960f..ed718538 100644
 --- a/crates/platform/src/netinfo/tables.rs
 +++ b/crates/platform/src/netinfo/tables.rs
-@@ -12,9 +12,45 @@ use crate::InterfaceInfo;
+@@ -12,9 +12,43 @@ use crate::InterfaceInfo;
  /// changes no monitor reports.
  const MAX_AGE: Duration = Duration::from_secs(20);
  
 -/// One reading of the interfaces and the default route. A dial answers from it: reading
 -/// them live dumps the kernel's interface, address and route tables on every connection.
-+/// How a routed peer may reach a destination on this host.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum LocalIp {
 +    External,
@@ -4132,7 +4129,6 @@ index c091960f..eb4f105d 100644
 +    }
 +}
 +
-+/// All default interfaces matter for inbound access, not just the preferred outbound one.
 +#[cfg(any(linux_host, test))]
 +fn uplinks(v4: &str, v6: &str) -> Vec<String> {
 +    use super::route_proc::{parse_route_v4, parse_route_v6};
@@ -4148,7 +4144,7 @@ index c091960f..eb4f105d 100644
      subnets: Vec<Subnet>,
      interfaces: Vec<InterfaceInfo>,
      local: Vec<IpAddr>,
-@@ -53,7 +89,15 @@ impl Tables {
+@@ -53,7 +87,15 @@ impl Tables {
                  })
              })
              .collect();
@@ -4164,7 +4160,7 @@ index c091960f..eb4f105d 100644
              subnets,
              interfaces,
              local,
-@@ -66,6 +110,7 @@ impl Tables {
+@@ -66,6 +108,7 @@ impl Tables {
      pub fn read(excluded: &[String]) -> Self {
          let adapters = super::win::adapters();
          Self {
@@ -4172,7 +4168,7 @@ index c091960f..eb4f105d 100644
              subnets: super::win::subnets(&adapters),
              interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
              local: super::win::local_addrs(),
-@@ -98,6 +143,69 @@ impl Tables {
+@@ -98,6 +141,67 @@ impl Tables {
          self.local.contains(&ip)
      }
  
@@ -4208,7 +4204,6 @@ index c091960f..eb4f105d 100644
 +                    .iter()
 +                    .any(|info| info.name.as_ref() == def && info.addrs.contains(&ip))
 +        });
-+        // Never infer LAN from a missing default route or a second, lower-priority WAN.
 +        let named_lan = active.iter().all(|s| {
 +            matches!(s.name.as_str(), "br-lan" | "lan")
 +                || s.name.starts_with("br-lan.")
@@ -4217,8 +4212,7 @@ index c091960f..eb4f105d 100644
 +        if active.iter().any(|s| self.uplinks.contains(&s.name)) && !on_default {
 +            return LocalIp::Blocked;
 +        }
-+        // OpenWrt policy routing can omit a WAN from /proc/net/route. Unknown local
-+        // interfaces fail closed; forwarding to other machines does not require a LAN name.
++        // OpenWrt policy routing can omit a WAN from /proc/net/route.
 +        if !on_default {
 +            return if named_lan || (default_name.is_some() && !cfg!(linux_host)) {
 +                LocalIp::Lan
@@ -4242,7 +4236,7 @@ index c091960f..eb4f105d 100644
      pub fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
          self.subnets
              .iter()
-@@ -170,6 +278,7 @@ mod tests {
+@@ -170,6 +274,7 @@ mod tests {
  
      fn sample(excluded: &[&str]) -> Tables {
          Tables {
@@ -4250,7 +4244,7 @@ index c091960f..eb4f105d 100644
              subnets: vec![Subnet {
                  name: "eth0".into(),
                  addr: "192.168.1.5".parse().unwrap(),
-@@ -182,6 +291,30 @@ mod tests {
+@@ -182,6 +287,30 @@ mod tests {
          }
      }
  
@@ -4281,7 +4275,7 @@ index c091960f..eb4f105d 100644
      #[test]
      fn a_destination_off_every_subnet_takes_the_default_interface() {
          let tables = sample(&[]);
-@@ -245,4 +378,122 @@ mod tests {
+@@ -245,4 +374,122 @@ mod tests {
          counted(&cache, &reads, start + MAX_AGE, 1);
          assert_eq!(reads.get(), 4);
      }
@@ -4962,7 +4956,7 @@ index 81d16750..f4cc41dc 100644
                  }
                  continue;
 diff --git a/crates/proxy/src/stack/inbound.rs b/crates/proxy/src/stack/inbound.rs
-index 3a2a64eb..605114c6 100644
+index 3a2a64eb..e63174fd 100644
 --- a/crates/proxy/src/stack/inbound.rs
 +++ b/crates/proxy/src/stack/inbound.rs
 @@ -1,5 +1,5 @@
@@ -4990,7 +4984,7 @@ index 3a2a64eb..605114c6 100644
  use tokio_util::sync::CancellationToken;
  
  use super::{Inner, Stack};
-@@ -22,6 +24,14 @@ use crate::util::lock;
+@@ -22,6 +24,19 @@ use crate::util::lock;
  /// Set in every admitted connection's tag; a listener's tag is its port, which never reaches it.
  const TAG: u32 = 1 << 31;
  
@@ -5002,10 +4996,15 @@ index 3a2a64eb..605114c6 100644
 +    pub platform: Option<&'a Arc<dyn Platform>>,
 +}
 +
++struct RouteUpdate {
++    approved: Vec<IpCidr>,
++    rotate: Vec<IpCidr>,
++}
++
  struct TcpEntry {
      /// This entry's alone: a port admitted again gets another, so a handshake begun under the
      /// entry that was removed finds nothing.
-@@ -30,16 +40,41 @@ struct TcpEntry {
+@@ -30,16 +45,41 @@ struct TcpEntry {
      handler: Arc<dyn FlowHandler>,
  }
  
@@ -5047,7 +5046,7 @@ index 3a2a64eb..605114c6 100644
          payload: Vec<u8>,
      },
  }
-@@ -47,45 +82,143 @@ pub(super) enum Arrival {
+@@ -47,45 +87,143 @@ pub(super) enum Arrival {
  #[derive(Default)]
  pub(super) struct Admitted {
      tcp: HashMap<u16, TcpEntry>,
@@ -5201,7 +5200,7 @@ index 3a2a64eb..605114c6 100644
      pub(super) fn datagram(
          &mut self,
          peer: SocketAddr,
-@@ -93,16 +226,21 @@ impl Admitted {
+@@ -93,16 +231,21 @@ impl Admitted {
          payload: &[u8],
          own: [Option<IpAddr>; 2],
      ) {
@@ -5228,7 +5227,7 @@ index 3a2a64eb..605114c6 100644
              payload: payload.to_vec(),
          });
      }
-@@ -117,12 +255,135 @@ impl Admitted {
+@@ -117,12 +260,138 @@ impl Admitted {
  
      pub(super) fn stop(&mut self) -> (Retired, Vec<Arrival>) {
          self.stopped = true;
@@ -5306,13 +5305,16 @@ index 3a2a64eb..605114c6 100644
 +    fn reconcile_routes(
 +        &mut self,
 +        ports: &InboundPorts,
-+        unique_routes: Vec<IpCidr>,
-+        rotate: &[IpCidr],
++        update: RouteUpdate,
 +        handler: &Arc<dyn FlowHandler>,
 +        made_routes: Vec<(IpCidr, Arc<dyn UdpAssoc>)>,
 +        made_local: Vec<((IpCidr, u16), Arc<dyn UdpAssoc>)>,
 +        retired: &mut Retired,
 +    ) {
++        let RouteUpdate {
++            approved: unique_routes,
++            rotate,
++        } = update;
 +        self.route_tcp.retain(|net, entry| {
 +            let keep = unique_routes.contains(net) && !rotate.contains(net);
 +            if !keep {
@@ -5368,7 +5370,7 @@ index 3a2a64eb..605114c6 100644
  }
  
  pub(super) fn is_tag(tag: u32) -> bool {
-@@ -162,16 +423,63 @@ impl Stack {
+@@ -162,16 +431,63 @@ impl Stack {
      /// removed port had admitted ends when the returned [`Retired`] drops. Calls for one stack
      /// must not overlap.
      pub fn admit_inbound(&self, ports: &InboundPorts, handler: &Arc<dyn FlowHandler>) -> Retired {
@@ -5436,7 +5438,7 @@ index 3a2a64eb..605114c6 100644
          let mut retired = Retired::default();
          let mut inner = lock(&self.inner);
          let admitted = &mut inner.inbound;
-@@ -179,35 +487,26 @@ impl Stack {
+@@ -179,35 +495,28 @@ impl Stack {
              retired
                  .assocs
                  .extend(made.into_iter().map(|(_, assoc)| assoc));
@@ -5480,8 +5482,10 @@ index 3a2a64eb..605114c6 100644
 +        admitted.reconcile_ports(ports, handler, made, &mut retired);
 +        admitted.reconcile_routes(
 +            ports,
-+            unique_routes,
-+            &rotate,
++            RouteUpdate {
++                approved: unique_routes,
++                rotate,
++            },
 +            handler,
 +            made_routes,
 +            made_local,
@@ -5490,7 +5494,7 @@ index 3a2a64eb..605114c6 100644
          retired
      }
  }
-@@ -251,35 +550,50 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
+@@ -251,35 +560,50 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
      for arrival in arrivals {
          match arrival {
              Arrival::Tcp {
@@ -5545,7 +5549,7 @@ index 3a2a64eb..605114c6 100644
                      dscp: 0,
                  };
                  assoc.handle(flow, UdpPayload::Borrowed(&payload), &reply);
-@@ -291,7 +605,9 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
+@@ -291,7 +615,9 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
  /// Answers a peer from the address and port it sent to, whatever address the answer came from
  /// on this device.
  struct Reply {
@@ -5555,7 +5559,7 @@ index 3a2a64eb..605114c6 100644
      node: SocketAddr,
      peer: SocketAddr,
  }
-@@ -304,10 +620,32 @@ impl UdpReply for Reply {
+@@ -304,10 +630,32 @@ impl UdpReply for Reply {
          payload: &[u8],
          _from: &Address,
      ) -> Poll<io::Result<()>> {
@@ -5590,7 +5594,7 @@ index 3a2a64eb..605114c6 100644
  }
  
 diff --git a/crates/proxy/src/stack/inbound/tests.rs b/crates/proxy/src/stack/inbound/tests.rs
-index 3a0ffa24..534d389f 100644
+index 3a0ffa24..b6512312 100644
 --- a/crates/proxy/src/stack/inbound/tests.rs
 +++ b/crates/proxy/src/stack/inbound/tests.rs
 @@ -472,11 +472,18 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
@@ -5612,7 +5616,7 @@ index 3a0ffa24..534d389f 100644
      let from = Address::new("10.9.0.1", 53);
      let noop = &mut Context::from_waker(std::task::Waker::noop());
      let full = (0..4096).any(|_| {
-@@ -498,3 +505,243 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
+@@ -498,3 +505,242 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
      drop((write, waker));
      assert_eq!(Arc::strong_count(&waiter), 1);
  }
@@ -5815,7 +5819,6 @@ index 3a0ffa24..534d389f 100644
 +        );
 +    }
 +
-+    // A newly excluded target invalidates previously opened TCP and UDP handles.
 +    let dns: SocketAddr = "192.168.1.50:53".parse().unwrap();
 +    rig.datagram(at(PEER_V4, 42999), dns, b"query");
 +    let (_, destination, _, stale) = rig.delivered_udp().await.unwrap();
@@ -6907,7 +6910,7 @@ index 8941c553..121f67ba 100644
          deserialize_with = "nullable::or_default",
          skip_serializing_if = "Vec::is_empty"
 diff --git a/crates/tls/src/record/halves.rs b/crates/tls/src/record/halves.rs
-index bdbc008c..dd13c187 100644
+index bdbc008c..46111932 100644
 --- a/crates/tls/src/record/halves.rs
 +++ b/crates/tls/src/record/halves.rs
 @@ -2,10 +2,11 @@ use std::io::{self, IoSlice};
@@ -6924,7 +6927,7 @@ index bdbc008c..dd13c187 100644
  
  use super::recv::Recv;
  use super::send::Send;
-@@ -22,6 +23,28 @@ impl TlsRead {
+@@ -22,6 +23,27 @@ impl TlsRead {
          self.io.get_mut().as_dyn()
      }
  
@@ -6937,7 +6940,6 @@ index bdbc008c..dd13c187 100644
 +        }
 +    }
 +
-+    /// Releases the underlying `TcpRead` half once the reader is idle at a record boundary.
 +    pub fn into_raw_tcp(self) -> Result<TcpRead, Box<Self>> {
 +        if self.raw_tcp().is_none() {
 +            return Err(Box::new(self));
@@ -6953,7 +6955,7 @@ index bdbc008c..dd13c187 100644
      pub fn at_record_boundary(&self) -> bool {
          self.io.at_record_boundary() && self.recv.at_boundary()
      }
-@@ -48,14 +71,31 @@ impl AsyncRead for TlsRead {
+@@ -48,14 +70,29 @@ impl AsyncRead for TlsRead {
  
  /// The write half of a connection on the record layer.
  pub struct TlsWrite {
@@ -6970,7 +6972,6 @@ index bdbc008c..dd13c187 100644
 +        self.io.as_dyn()
 +    }
 +
-+    /// The underlying TCP socket once no sealed records remain queued.
 +    pub fn raw_tcp(&self) -> Option<&TcpStream> {
 +        if !self.send.closed && self.send.out.is_empty() {
 +            self.io.socket()
@@ -6979,7 +6980,6 @@ index bdbc008c..dd13c187 100644
 +        }
 +    }
 +
-+    /// Releases the underlying `TcpWrite` half once no sealed records remain queued.
 +    pub fn into_raw_tcp(self) -> Result<TcpWrite, Self> {
 +        match self.io {
 +            WriteHalf::Tcp(write) if !self.send.closed && self.send.out.is_empty() => Ok(write),
@@ -7941,7 +7941,7 @@ index 6ff9e2a9..67552a00 100644
              let (now, forgotten) = (batch.open, batch.forgotten);
              (flow, RoundLease { now, forgotten })
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index 78618ea8..ffa8fbfb 100644
+index 78618ea8..3a517a0d 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
 @@ -75,8 +75,16 @@ fn nat_src(src: SocketAddr, conn: u64) -> SocketAddr {
@@ -7983,7 +7983,18 @@ index 78618ea8..ffa8fbfb 100644
      /// Set only for a protocol whose session is bound to one destination.
      dst: Option<Address>,
  }
-@@ -513,12 +525,33 @@ pub(crate) mod tests {
+@@ -186,6 +198,10 @@ enum ActiveState {
+     Ready(UdpTarget),
+ }
+ 
++#[allow(
++    clippy::large_enum_variant,
++    reason = "one phase per UDP flow, boxing the binding would add an allocation to every active flow"
++)]
+ enum FlowPhase {
+     Setting,
+     Active(FlowBinding, ActiveState),
+@@ -513,12 +529,33 @@ pub(crate) mod tests {
      pub(crate) mod lifecycle;
      mod quic_block;
  
@@ -8017,7 +8028,7 @@ index 78618ea8..ffa8fbfb 100644
              src: nat_src(source(), 7),
              conn: 7,
              dst: target(),
-@@ -898,6 +931,8 @@ pub(crate) mod tests {
+@@ -898,6 +935,8 @@ pub(crate) mod tests {
              0,
          ));
          let key = SessionKey {
@@ -8026,7 +8037,7 @@ index 78618ea8..ffa8fbfb 100644
              src: source(),
              conn: 0,
              outbound: Arc::as_ptr(leaf).cast::<()>() as usize,
-@@ -925,6 +960,7 @@ pub(crate) mod tests {
+@@ -925,6 +964,7 @@ pub(crate) mod tests {
              .slots
              .insert(key, SessionSlot::Ready(session.clone()));
          let id = FlowId {
@@ -8034,7 +8045,7 @@ index 78618ea8..ffa8fbfb 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -955,6 +991,7 @@ pub(crate) mod tests {
+@@ -955,6 +995,7 @@ pub(crate) mod tests {
          let nat = &tunnel.inner().nat;
          for port in 1..=5 {
              let id = FlowId {
@@ -8042,7 +8053,7 @@ index 78618ea8..ffa8fbfb 100644
                  src: SocketAddr::from(([10, 0, 0, 2], port)),
                  conn: 0,
                  dst: target(),
-@@ -970,6 +1007,7 @@ pub(crate) mod tests {
+@@ -970,6 +1011,7 @@ pub(crate) mod tests {
          let flows: Vec<_> = (1..=3)
              .map(|port| {
                  let id = FlowId {
@@ -8050,7 +8061,7 @@ index 78618ea8..ffa8fbfb 100644
                      src: SocketAddr::from(([10, 0, 0, 2], port)),
                      conn: 0,
                      dst: target(),
-@@ -990,6 +1028,7 @@ pub(crate) mod tests {
+@@ -990,6 +1032,7 @@ pub(crate) mod tests {
  
      fn ready_flow(session: &Arc<Session>) -> Arc<Flow> {
          let id = FlowId {
@@ -8058,7 +8069,7 @@ index 78618ea8..ffa8fbfb 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1186,6 +1225,7 @@ pub(crate) mod tests {
+@@ -1186,6 +1229,7 @@ pub(crate) mod tests {
          let session = session(&inner, wire, client.clone());
          tokio::time::advance(Duration::from_secs(42)).await;
          let id = FlowId {
@@ -8066,7 +8077,7 @@ index 78618ea8..ffa8fbfb 100644
              src: source(),
              conn: 0,
              dst: target(),
-@@ -1814,44 +1854,45 @@ pub(crate) mod tests {
+@@ -1814,44 +1858,45 @@ pub(crate) mod tests {
          let (_tunnel, inner) = inner();
          let session = session(&inner, batching(), Arc::default());
          let id = FlowId {
@@ -8121,7 +8132,7 @@ index 78618ea8..ffa8fbfb 100644
              "a new round starts empty"
          );
      }
-@@ -1866,17 +1907,18 @@ pub(crate) mod tests {
+@@ -1866,17 +1911,18 @@ pub(crate) mod tests {
          });
          let session = session(&inner, wire, Arc::default());
          let id = FlowId {
