@@ -8,12 +8,25 @@
 
 ---
 
-## Experimental Notice & Disclaimer
-
 > [!IMPORTANT]
-> - **Experimental purpose & no long-term maintenance**: This repository is a personal, experimental project created to **evaluate the real-world runtime behavior and flash/memory footprint of the Rust-based Concord core on resource-constrained OpenWrt routers**. It is **not** a long-term maintained project, carries no guarantee of future updates, bug fixes, or support, and may be discontinued or archived at any time. Interested users are encouraged to fork and build from source, or wait for potential official integration in upstream [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki).
-> - **Intended use & compliance**: This repository only contains open-source integration, build, and packaging scripts. It **does not** include, provide, host, or endorse any proxy nodes, subscriptions, or third-party network services. All code and prebuilt artifacts are provided **"AS IS"** without warranty of any kind, strictly for lawful technical learning, benchmarking, and research. Users assume all risks and responsibility for complying with applicable local laws and regulations.
-> - **No affiliation**: This project is independent and not affiliated with or endorsed by OpenWrt, OpenWrt Nikki, Concord, or Zashboard. All upstream copyrights and licenses remain with their respective authors.
+> ## Experimental Research Project
+>
+> This is a personal, independent research project created solely to evaluate the feasibility of running **Concord, a Rust-based networking core, on memory-constrained devices** such as OpenWrt routers, with particular attention to memory consumption, flash storage requirements, performance, and runtime stability.
+>
+> **Maintenance policy**
+>
+> - Upstream changes may be incorporated occasionally, primarily when significant architectural or technical changes warrant further study.
+> - No regular updates, long-term maintenance, or continued compatibility are guaranteed.
+> - Pull requests, feature requests, device-specific adaptations, and technical support are not accepted or provided.
+> - This experiment may be discontinued or archived at any time without prior notice.
+>
+> **Disclaimer**
+>
+> This project is intended for technical research, learning, and experimental evaluation. It does not provide, operate, or endorse any proxy servers, subscription services, or third-party network services.
+>
+> All source code and prebuilt binaries are provided **“AS IS”**, without warranty of any kind, to the extent permitted by applicable law. Users are responsible for their own use of the software and for compliance with applicable laws and regulations.
+>
+> This project is independent of and is neither affiliated with nor endorsed by OpenWrt, OpenWrt Nikki, Concord, or Zashboard. All third-party components remain subject to their respective copyrights and licenses.
 
 This package ports [OpenWrt Nikki](https://github.com/nikkinikki-org/OpenWrt-nikki)'s service scripts and LuCI UI into a separate namespace (**Services → Nikki Concord**, isolated UCI config and nftables table) bundled with the [Concord](https://github.com/concord-net/concord) core and [Zashboard](https://github.com/Zephyruso/zashboard) for side-by-side evaluation.
 
