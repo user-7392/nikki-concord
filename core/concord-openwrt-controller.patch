@@ -618,10 +618,10 @@ index 0e519acc..062cf860 100644
          ("iptables: {enable: true}\n", "unsupported_key", "iptables"),
          ("tls: {certificate: x}\n", "not_applied", "tls.certificate"),
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index 213330c1..52a16679 100644
+index 3bb0428d..37390f68 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
-@@ -479,9 +479,16 @@ fn every_unsupported_key_is_warned() {
+@@ -487,9 +487,16 @@ fn every_unsupported_key_is_warned() {
              }
          }
          let path = path(section, "no-such-key");
@@ -3085,10 +3085,10 @@ index b5988279..c5593325 100644
          self.status.services.tun()
      }
 diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
-index 4aec7513..6d42fb75 100644
+index 366afbf2..5a6f0539 100644
 --- a/crates/engine/src/tun.rs
 +++ b/crates/engine/src/tun.rs
-@@ -365,7 +365,7 @@ impl Engine {
+@@ -368,7 +368,7 @@ impl Engine {
          });
          let request = GeneralPatch {
              tun: Some(TunPatch {
@@ -3097,7 +3097,7 @@ index 4aec7513..6d42fb75 100644
                  device,
                  auto_route: None,
              }),
-@@ -384,7 +384,7 @@ impl Engine {
+@@ -387,7 +387,7 @@ impl Engine {
          let ticket = self.life_ticket()?;
          let request = GeneralPatch {
              tun: Some(TunPatch {

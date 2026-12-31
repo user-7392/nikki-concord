@@ -500,6 +500,25 @@ index dfa88f1a..eb6801e2 100644
 +    );
 +    assert!(status.success(), "{output}");
 +}
+diff --git a/bins/ios/src/platform.rs b/bins/ios/src/platform.rs
+index e330913f..8671b071 100644
+--- a/bins/ios/src/platform.rs
++++ b/bins/ios/src/platform.rs
+@@ -37,6 +37,14 @@ impl Platform for IosPlatform {
+         self.native.gateway()
+     }
+ 
++    fn is_local_ip(&self, ip: IpAddr) -> bool {
++        self.native.is_local_ip(ip)
++    }
++
++    fn local_ip_kind(&self, ip: IpAddr) -> concord_platform::LocalIp {
++        self.native.local_ip_kind(ip)
++    }
++
+     fn fd_pressure(&self) -> bool {
+         self.pressure.should_block()
+     }
 diff --git a/crates/api/src/control.rs b/crates/api/src/control.rs
 index 467fd66a..99b80564 100644
 --- a/crates/api/src/control.rs
@@ -843,6 +862,178 @@ index 3ee42465..0531755d 100644
          sockets: Arc::new(Nowhere),
          resolver: Arc::new(Nowhere),
          nodes: Arc::new(Nowhere),
+diff --git a/crates/compose/src/recipe/restrict.rs b/crates/compose/src/recipe/restrict.rs
+index 6a32e141..90d510ca 100644
+--- a/crates/compose/src/recipe/restrict.rs
++++ b/crates/compose/src/recipe/restrict.rs
+@@ -1,6 +1,7 @@
+ use serde_json::{Value, json};
+ 
+ use concord_config::Map;
++use concord_config::lenient::to_bool;
+ 
+ use super::{Losses, Source};
+ 
+@@ -17,6 +18,8 @@ enum Action {
+     List,
+     Server,
+     Tailnet,
++    TailnetList,
++    TailnetFlag,
+     Address,
+     Flag,
+     Remove,
+@@ -39,6 +42,16 @@ const RULES: &[(Scope, Path, Action)] = &[
+     (Inbound, &["vmess-config"], Address),
+     (Inbound, &["tuic-server", "enable"], Server),
+     (Inbound, &["mesh", "tailscale", "inbound"], Tailnet),
++    (
++        Inbound,
++        &["mesh", "tailscale", "advertise-routes"],
++        TailnetList,
++    ),
++    (
++        Inbound,
++        &["mesh", "tailscale", "advertise-exit-node"],
++        TailnetFlag,
++    ),
+     (Host, &["dns", "listen"], Address),
+     (System, &["iptables", "enable"], Server),
+     (System, &["ntp", "write-to-system"], Flag),
+@@ -46,6 +59,18 @@ const RULES: &[(Scope, Path, Action)] = &[
+     (Certificate, &["tls", "custom-certifactes"], Remove),
+ ];
+ 
++fn is_truthy(value: &Value) -> bool {
++    to_bool(value) == Some(true)
++}
++
++fn list_count(value: &Value) -> usize {
++    match value {
++        Value::Array(items) => items.len(),
++        Value::Null | Value::Object(_) => 0,
++        Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
++    }
++}
++
+ pub fn restrict_source(root: &mut Map, source: &Source) -> Losses {
+     restrict(root, Some(source))
+ }
+@@ -79,6 +104,7 @@ fn restrict(root: &mut Map, source: Option<&Source>) -> Losses {
+         else {
+             continue;
+         };
++        let tailnet_on = map.get("enable").is_some_and(is_truthy);
+         let value = match (scope, action) {
+             (Host, Flag) => map.entry(*key).or_insert(Value::Bool(false)),
+             _ => match map.get_mut(*key) {
+@@ -87,20 +113,22 @@ fn restrict(root: &mut Map, source: Option<&Source>) -> Losses {
+             },
+         };
+         let count = match action {
+-            List => std::mem::replace(value, json!([]))
+-                .as_array()
+-                .map_or(0, Vec::len),
++            List => {
++                let old = std::mem::replace(value, json!([]));
++                list_count(&old)
++            }
+             Address => {
+                 let old = std::mem::replace(value, json!(""));
+                 usize::from(old.as_str().is_some_and(|s| !s.is_empty()))
+             }
+             Server => {
+                 let old = std::mem::replace(value, json!({"enable": false}));
+-                usize::from(old.get("enable") == Some(&Value::Bool(true)))
++                usize::from(old.get("enable").is_some_and(is_truthy))
+             }
+             Flag => {
++                let was_true = is_truthy(value);
+                 *value = Value::Bool(false);
+-                0
++                usize::from(was_true)
+             }
+             Tailnet => {
+                 let open = ["tcp", "udp"].iter().any(|k| {
+@@ -110,7 +138,16 @@ fn restrict(root: &mut Map, source: Option<&Source>) -> Losses {
+                         .is_some_and(|a| !a.is_empty())
+                 });
+                 map.shift_remove(*key);
+-                usize::from(open && map.get("enable") == Some(&Value::Bool(true)))
++                usize::from(open && tailnet_on)
++            }
++            TailnetList => {
++                let old = std::mem::replace(value, json!([]));
++                if tailnet_on { list_count(&old) } else { 0 }
++            }
++            TailnetFlag => {
++                let was_true = is_truthy(value);
++                *value = Value::Bool(false);
++                usize::from(was_true && tailnet_on)
+             }
+             Remove => {
+                 map.remove(*key);
+diff --git a/crates/compose/src/recipe/tests.rs b/crates/compose/src/recipe/tests.rs
+index 1831229a..cbd3b090 100644
+--- a/crates/compose/src/recipe/tests.rs
++++ b/crates/compose/src/recipe/tests.rs
+@@ -336,15 +336,32 @@ fn only_settings_taken_over_by_the_patch_leave_the_count() {
+ 
+ #[test]
+ fn a_host_that_supplies_the_mesh_and_ports_loses_no_inbounds() {
+-    let yaml = "mixed-port: 7890\ndns: {listen: ':53'}\nmesh: {tailscale: {enable: true, inbound: {tcp: [22]}}}\n";
+-    assert_eq!(restricted(yaml, json!([])), 1);
++    let yaml = "mixed-port: 7890\ndns: {listen: ':53'}\nmesh: {tailscale: {enable: true, inbound: {tcp: [22]}, advertise-routes: ['192.168.1.0/24'], advertise-exit-node: true}}\n";
++    assert_eq!(restricted(yaml, json!([])), 3);
++    assert_eq!(
++        restricted(
++            "mesh: {tailscale: {enable: 'true', inbound: {tcp: [22]}, advertise-routes: '192.168.1.0/24', advertise-exit-node: 'true'}}\n",
++            json!([])
++        ),
++        3
++    );
++    assert_eq!(
++        restricted(
++            "mesh: {tailscale: {enable: false, inbound: {tcp: [22]}, advertise-routes: ['192.168.1.0/24'], advertise-exit-node: true}}\n",
++            json!([])
++        ),
++        0
++    );
+     for mesh in [
+         json!({"op":"delete","path":"/mesh"}),
+         json!({"op":"replace","path":"/mesh","value":{"tailscale":{"enable":true}}}),
+     ] {
+         let mut doc = document(yaml);
+         let losses = restrict_source(&mut doc.root, &untrusted());
+-        assert_eq!(doc.root["mesh"], json!({"tailscale":{"enable":true}}));
++        assert_eq!(
++            doc.root["mesh"],
++            json!({"tailscale":{"enable":true,"advertise-routes":[],"advertise-exit-node":false}})
++        );
+         let inbounds = apply_patch(
+             &mut doc,
+             &patch(json!([mesh,{"op":"replace","path":"/mixed-port","value":0}])),
+@@ -378,7 +395,7 @@ fn host_effects_are_withheld_whoever_turned_them_on() {
+             {"op": "replace", "path": "/tun/enable", "value": true},
+             {"op": "replace", "path": "/external-controller", "value": "127.0.0.1:9090"},
+             {"op": "replace", "path": "/listeners", "value": [{"name": "a"}]},
+-            {"op": "replace", "path": "/mesh/tailscale", "value": {"inbound": {"tcp": [22]}}},
++            {"op": "replace", "path": "/mesh/tailscale", "value": {"inbound": {"tcp": [22]}, "advertise-routes": ["192.168.1.0/24"], "advertise-exit-node": true}},
+             {"op": "replace", "path": "/dns/listen", "value": ":53"},
+         ]),
+     )
+@@ -388,7 +405,10 @@ fn host_effects_are_withheld_whoever_turned_them_on() {
+     assert_eq!(root["tun"]["enable"], json!(false));
+     assert_eq!(root["external-controller"], json!(""));
+     assert_eq!(root["listeners"], json!([]));
+-    assert_eq!(root["mesh"], json!({"tailscale": {}}));
++    assert_eq!(
++        root["mesh"],
++        json!({"tailscale": {"advertise-routes": [], "advertise-exit-node": false}})
++    );
+     assert_eq!(root["dns"]["listen"], json!(""));
+     assert_eq!(root["mixed-port"], json!(7890));
+     assert_eq!(root["tls"], json!({"custom-certificates": ["c"]}));
 diff --git a/crates/config/src/dns.rs b/crates/config/src/dns.rs
 index a9b7db62..635f92c1 100644
 --- a/crates/config/src/dns.rs
@@ -945,7 +1136,7 @@ index 80a06642..e6c31064 100644
          general.interface_name = f.string("interface-name")?;
          general.routing_mark = f.mark("routing-mark")?;
 diff --git a/crates/config/src/keys.rs b/crates/config/src/keys.rs
-index 95e3a640..76a1ac40 100644
+index 95e3a640..0238ba86 100644
 --- a/crates/config/src/keys.rs
 +++ b/crates/config/src/keys.rs
 @@ -40,9 +40,8 @@ const fn tiers(
@@ -976,6 +1167,230 @@ index 95e3a640..76a1ac40 100644
      "iptables",
      "clash-for-android",
      "inbound-tfo",
+@@ -328,6 +329,8 @@ pub const MESH_TAILSCALE_KEYS: &[&str] = &[
+     "state-dir",
+     "ephemeral",
+     "accept-routes",
++    "advertise-routes",
++    "advertise-exit-node",
+     "exit-node",
+     "exit-node-allow-lan-access",
+     "dialer-proxy",
+diff --git a/crates/config/src/mesh.rs b/crates/config/src/mesh.rs
+index ca0e7ee4..da8ffb16 100644
+--- a/crates/config/src/mesh.rs
++++ b/crates/config/src/mesh.rs
+@@ -1,7 +1,10 @@
+ //! `mesh`: the networks this device joins. Their traffic and names are theirs before any mode
+ //! or rule is asked, so a network is not a proxy and has no place among `proxies`.
+ 
+-use concord_common::mesh::{InboundPorts, PEERAPI_PORT, TAILSCALE};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++
++use concord_common::cidr::IpCidr;
++use concord_common::mesh::{InboundPorts, PEERAPI_PORT, TAILSCALE, assigned_by_tailscale};
+ use serde_json::Value;
+ 
+ use crate::Map;
+@@ -26,6 +29,8 @@ pub struct TailscaleMesh {
+     pub state_dir: String,
+     pub ephemeral: bool,
+     pub accept_routes: bool,
++    pub advertise_routes: Vec<IpCidr>,
++    pub advertise_exit_node: bool,
+     pub exit_node: String,
+     pub exit_node_allow_lan_access: bool,
+     pub dialer_proxy: String,
+@@ -157,7 +162,30 @@ fn names_a_server(url: &str) -> bool {
+ }
+ 
+ impl TailscaleMesh {
++    /// Every prefix this node offers to the tailnet, exit-node defaults included.
++    pub fn routable_ips(&self) -> Vec<IpCidr> {
++        let mut routes = self.advertise_routes.clone();
++        if self.advertise_exit_node {
++            for default in [
++                IpCidr {
++                    addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
++                    prefix: 0,
++                },
++                IpCidr {
++                    addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
++                    prefix: 0,
++                },
++            ] {
++                if !routes.contains(&default) {
++                    routes.push(default);
++                }
++            }
++        }
++        routes
++    }
++
+     fn read(f: &mut Fields<'_>) -> Result<TailscaleMesh> {
++        let advertise_routes = parse_advertised_routes(&f.strings("advertise-routes")?)?;
+         let mesh = TailscaleMesh {
+             hostname: f.string("hostname")?,
+             auth_key: f.string("auth-key")?,
+@@ -165,6 +193,8 @@ impl TailscaleMesh {
+             state_dir: f.string("state-dir")?,
+             ephemeral: f.boolean("ephemeral")?,
+             accept_routes: f.boolean("accept-routes")?,
++            advertise_routes,
++            advertise_exit_node: f.boolean("advertise-exit-node")?,
+             exit_node: f.string("exit-node")?.trim().to_string(),
+             exit_node_allow_lan_access: f.boolean("exit-node-allow-lan-access")?,
+             dialer_proxy: f.string("dialer-proxy")?,
+@@ -194,6 +224,90 @@ impl TailscaleMesh {
+     }
+ }
+ 
++fn parse_advertised_routes(entries: &[String]) -> Result<Vec<IpCidr>> {
++    let mut routes = Vec::with_capacity(entries.len());
++    for entry in entries {
++        let text = entry.trim();
++        let Some(cidr) = IpCidr::parse(text) else {
++            return Err(ConfigError::new(format!(
++                "'mesh.tailscale.advertise-routes': {entry:?} is not an IP prefix"
++            )));
++        };
++        if matches!(cidr.addr, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
++            return Err(ConfigError::new(format!(
++                "'mesh.tailscale.advertise-routes': {entry:?} is an IPv4-mapped IPv6 prefix"
++            )));
++        }
++        let cidr = cidr.masked();
++        if let Some(why) = invalid_advertised_route(cidr) {
++            return Err(ConfigError::new(format!(
++                "'mesh.tailscale.advertise-routes': {entry:?} {why}"
++            )));
++        }
++        if !routes.contains(&cidr) {
++            routes.push(cidr);
++        }
++    }
++    Ok(routes)
++}
++
++fn invalid_advertised_route(cidr: IpCidr) -> Option<&'static str> {
++    if cidr.prefix == 0 {
++        return None;
++    }
++    let overlaps = |net: IpCidr| {
++        cidr.is_ipv4() == net.is_ipv4()
++            && concord_common::cidr::same_net(cidr.addr, net.addr, cidr.prefix.min(net.prefix))
++    };
++    let loopback = match cidr.addr {
++        IpAddr::V4(_) => IpCidr {
++            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
++            prefix: 8,
++        },
++        IpAddr::V6(_) => IpCidr {
++            addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
++            prefix: 128,
++        },
++    };
++    if overlaps(loopback) {
++        return Some("cannot advertise loopback addresses");
++    }
++    if cidr.addr.is_unspecified() {
++        return Some("cannot advertise unspecified addresses");
++    }
++    if cidr.addr.is_multicast() {
++        return Some("cannot advertise multicast addresses");
++    }
++    let link_local = match cidr.addr {
++        IpAddr::V4(_) => IpCidr {
++            addr: IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)),
++            prefix: 16,
++        },
++        IpAddr::V6(_) => IpCidr {
++            addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
++            prefix: 10,
++        },
++    };
++    if overlaps(link_local) {
++        return Some("cannot advertise link-local addresses");
++    }
++    let tailscale_v4 = IpCidr {
++        addr: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)),
++        prefix: 10,
++    };
++    let tailscale_v6 = IpCidr {
++        addr: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0)),
++        prefix: 48,
++    };
++    if assigned_by_tailscale(cidr.addr)
++        || (cidr.is_ipv4() && cidr.prefix < 10 && overlaps(tailscale_v4))
++        || (!cidr.is_ipv4() && cidr.prefix < 48 && overlaps(tailscale_v6))
++    {
++        return Some("cannot advertise Tailscale's own address range");
++    }
++    None
++}
++
+ #[cfg(test)]
+ mod tests {
+     use serde_json::json;
+@@ -382,4 +496,58 @@ mod tests {
+             assert!(with(good).is_ok(), "{good}");
+         }
+     }
++
++    #[test]
++    fn advertised_routes_are_masked_deduplicated_and_checked() {
++        let mesh = read(json!({
++            "tailscale": {
++                "enable": true,
++                "advertise-routes": ["192.168.1.42/24", "192.168.1.0/24", "fd00:1::5/64"],
++                "advertise-exit-node": true
++            }
++        }))
++        .unwrap()
++        .tailscale
++        .unwrap();
++        assert!(mesh.advertise_exit_node);
++        assert_eq!(
++            mesh.advertise_routes,
++            vec![
++                IpCidr::parse("192.168.1.0/24").unwrap(),
++                IpCidr::parse("fd00:1::/64").unwrap(),
++            ]
++        );
++        assert_eq!(
++            mesh.routable_ips(),
++            vec![
++                IpCidr::parse("192.168.1.0/24").unwrap(),
++                IpCidr::parse("fd00:1::/64").unwrap(),
++                IpCidr::parse("0.0.0.0/0").unwrap(),
++                IpCidr::parse("::/0").unwrap(),
++            ]
++        );
++
++        for bad in [
++            "not-a-cidr",
++            "192.168.1.1",
++            "127.0.0.0/8",
++            "127.0.0.1/32",
++            "::1/128",
++            "0.0.0.0/8",
++            "::/64",
++            "224.0.0.0/4",
++            "ff00::/8",
++            "169.254.1.0/24",
++            "fe80::/10",
++            "100.64.0.1/32",
++            "100.64.0.0/10",
++            "96.0.0.0/3",
++            "fd7a:115c:a1e0::1/128",
++            "fd7a::/16",
++            "::ffff:192.168.1.0/120",
++        ] {
++            let cfg = json!({"tailscale": {"enable": true, "advertise-routes": [bad]}});
++            assert!(read(cfg).is_err(), "expected {bad} to be rejected");
++        }
++    }
+ }
 diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
 index cef358c6..e835f60a 100644
 --- a/crates/config/src/raw.rs
@@ -1035,7 +1450,7 @@ index cef358c6..e835f60a 100644
      fn the_removed_global_fingerprint_points_at_the_nodes() {
          let raw = parse_raw_str("global-client-fingerprint: chrome\n").unwrap();
 diff --git a/crates/config/tests/tiers.rs b/crates/config/tests/tiers.rs
-index 50e6c9a0..213330c1 100644
+index 50e6c9a0..3bb0428d 100644
 --- a/crates/config/tests/tiers.rs
 +++ b/crates/config/tests/tiers.rs
 @@ -41,6 +41,10 @@ const SAMPLES: &[(&str, &str)] = &[
@@ -1049,6 +1464,21 @@ index 50e6c9a0..213330c1 100644
      ("find-process-mode", "find-process-mode: always"),
      ("interface-name", "interface-name: en9"),
      ("routing-mark", "routing-mark: 6666"),
+@@ -323,6 +327,14 @@ const SAMPLES: &[(&str, &str)] = &[
+         "mesh.tailscale.accept-routes",
+         "mesh: {tailscale: {enable: true, accept-routes: true}}",
+     ),
++    (
++        "mesh.tailscale.advertise-routes",
++        "mesh: {tailscale: {enable: true, advertise-routes: [\"192.168.1.0/24\"]}}",
++    ),
++    (
++        "mesh.tailscale.advertise-exit-node",
++        "mesh: {tailscale: {enable: true, advertise-exit-node: true}}",
++    ),
+     (
+         "mesh.tailscale.exit-node",
+         "mesh: {tailscale: {enable: true, exit-node: \"auto:any\"}}",
 diff --git a/crates/controller/src/routes.rs b/crates/controller/src/routes.rs
 index 160f9081..ca45ad34 100644
 --- a/crates/controller/src/routes.rs
@@ -1827,6 +2257,36 @@ index 1aad4070..37cbeecf 100644
      };
      Failure::Request {
          provider: Some(name.to_string()),
+diff --git a/crates/engine/src/engine/reconcile.rs b/crates/engine/src/engine/reconcile.rs
+index 1dda9f07..39d43f49 100644
+--- a/crates/engine/src/engine/reconcile.rs
++++ b/crates/engine/src/engine/reconcile.rs
+@@ -79,8 +79,25 @@ impl Engine {
+         } else {
+             concord_mesh::CommitTarget::Stopped
+         };
++        let mut blocked = Vec::new();
++        if applied.tun.enable || self.env.host.platform.host_owns_tun() {
++            if let Some(prefix) = applied.tun_inet4
++                && let Some(net) = concord_common::cidr::IpCidr::new(prefix.addr, prefix.prefix)
++            {
++                blocked.push(net);
++            }
++            for text in ["198.18.0.1/30", "fdfe:dcba:9876::1/126"] {
++                if let Some(net) = concord_common::cidr::IpCidr::parse(text)
++                    && !blocked.contains(&net)
++                {
++                    blocked.push(net);
++                }
++            }
++        }
+         let inbound = concord_mesh::Inbound {
+             ports: applied.peer_ports.clone(),
++            routes: spec.routable_ips(),
++            blocked,
+             handler: self.env.peer_handler.clone(),
+         };
+         let candidate = concord_mesh::Candidate {
 diff --git a/crates/engine/src/engine/setup.rs b/crates/engine/src/engine/setup.rs
 index a44b80a7..c26a4466 100644
 --- a/crates/engine/src/engine/setup.rs
@@ -2241,6 +2701,38 @@ index 66b38b1c..14dc575d 100644
          let body = Arc::new(body);
          let digest = body.sha256();
          let compiled = self.compiled_name(provider, &digest);
+diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
+index 4aec7513..366afbf2 100644
+--- a/crates/engine/src/tun.rs
++++ b/crates/engine/src/tun.rs
+@@ -47,12 +47,12 @@ impl SelfExclusion for KeepOffDevice {
+             .set_excluded_interfaces(vec![device.to_string()]);
+         self.sockets.set_auto_detect_interface(self.auto_detect);
+         self.sockets.set_forced_mark(output_mark.unwrap_or(0));
+-        if (self.auto_detect || output_mark.is_some())
+-            && let Some(runtime) = self.tunnel.runtime()
+-        {
+-            runtime.outbounds.reset_sessions();
++        if let Some(runtime) = self.tunnel.runtime() {
++            if self.auto_detect || output_mark.is_some() {
++                runtime.outbounds.reset_sessions();
++                runtime.dns.reset_connections();
++            }
+             runtime.outbounds.link_changed();
+-            runtime.dns.reset_connections();
+         }
+     }
+ 
+@@ -60,6 +60,9 @@ impl SelfExclusion for KeepOffDevice {
+         self.sockets.set_auto_detect_interface(false);
+         self.sockets.set_forced_mark(0);
+         self.platform.set_excluded_interfaces(Vec::new());
++        if let Some(runtime) = self.tunnel.runtime() {
++            runtime.outbounds.link_changed();
++        }
+     }
+ 
+     fn dns_published(&self, servers: &[IpAddr]) {
 diff --git a/crates/engine/src/views.rs b/crates/engine/src/views.rs
 index 7218ae5c..00835e0f 100644
 --- a/crates/engine/src/views.rs
@@ -2515,6 +3007,21 @@ index 956c6077..fde70644 100644
 +        rig.engine.shutdown().await;
 +    }
 +}
+diff --git a/crates/engine/tests/e2e/find_process.rs b/crates/engine/tests/e2e/find_process.rs
+index 248f7c11..96ac3bb4 100644
+--- a/crates/engine/tests/e2e/find_process.rs
++++ b/crates/engine/tests/e2e/find_process.rs
+@@ -64,6 +64,10 @@ impl Platform for Owners {
+         self.native.is_local_ip(ip)
+     }
+ 
++    fn local_ip_kind(&self, ip: IpAddr) -> concord_platform::LocalIp {
++        self.native.local_ip_kind(ip)
++    }
++
+     fn set_excluded_interfaces(&self, names: Vec<String>) {
+         self.native.set_excluded_interfaces(names);
+     }
 diff --git a/crates/engine/tests/e2e/inbounds.rs b/crates/engine/tests/e2e/inbounds.rs
 index 631a49ab..60dcceca 100644
 --- a/crates/engine/tests/e2e/inbounds.rs
@@ -2703,17 +3210,707 @@ index 5c7a981e..2d4c2818 100644
                  ipv6: true,
                  mesh: None,
              }),
+diff --git a/crates/mesh/src/service_start.rs b/crates/mesh/src/service_start.rs
+index 5d3f12d4..0a42d195 100644
+--- a/crates/mesh/src/service_start.rs
++++ b/crates/mesh/src/service_start.rs
+@@ -102,6 +102,10 @@ impl TailscaleSpec {
+         &self.token.identity.config
+     }
+ 
++    pub fn routable_ips(&self) -> Vec<concord_common::cidr::IpCidr> {
++        self.mesh_config().routable_ips()
++    }
++
+     pub(crate) fn state_dir(&self) -> &Path {
+         &self.token.state_dir
+     }
+diff --git a/crates/mesh/src/slot.rs b/crates/mesh/src/slot.rs
+index fb9e5b28..076b0d74 100644
+--- a/crates/mesh/src/slot.rs
++++ b/crates/mesh/src/slot.rs
+@@ -376,6 +376,7 @@ impl SlotState {
+             return StepOutcome::rejected();
+         }
+         let persist = self.tailnet.plan_update(digest, links);
++        let revoked = self.sync_inbound();
+         let snapshot = self.tailnet.snapshot();
+         let confirmed = self.maybe_confirm();
+         let effect = if confirmed || snapshot.state() == MeshState::NeedsLogin {
+@@ -383,7 +384,9 @@ impl SlotState {
+         } else {
+             SlotEffect::Republish
+         };
+-        StepOutcome::plain(ApplyResult::Applied, effect).with_persist(persist)
++        StepOutcome::plain(ApplyResult::Applied, effect)
++            .with_persist(persist)
++            .with_revoked(revoked)
+     }
+ 
+     fn apply_configure_stopped(&mut self, lease: &AtomicBool) -> StepOutcome {
+diff --git a/crates/mesh/src/slot_inbound.rs b/crates/mesh/src/slot_inbound.rs
+index 301004a9..27f41ad2 100644
+--- a/crates/mesh/src/slot_inbound.rs
++++ b/crates/mesh/src/slot_inbound.rs
+@@ -4,8 +4,9 @@
+ use std::sync::{Arc, Weak};
+ 
+ use concord_common::FlowHandler;
+-use concord_common::mesh::InboundPorts;
+-use concord_proxy::stack::Retired;
++use concord_common::cidr::IpCidr;
++use concord_common::mesh::{InboundPorts, MeshState};
++use concord_proxy::stack::{Retired, RoutePolicy};
+ 
+ use super::{SlotPhase, SlotState, TailnetSlot, TunnelState};
+ use crate::tunnel::Tunnel;
+@@ -14,10 +15,12 @@ use crate::tunnel::Tunnel;
+ #[path = "slot_inbound_tests.rs"]
+ mod tests;
+ 
+-/// A port table and the handler that takes what it admits.
++/// A port table, advertised subnet routes, and the handler that takes what they admit.
+ #[derive(Clone)]
+ pub struct Inbound {
+     pub ports: InboundPorts,
++    pub routes: Vec<IpCidr>,
++    pub blocked: Vec<IpCidr>,
+     pub handler: Arc<dyn FlowHandler>,
+ }
+ 
+@@ -28,13 +31,39 @@ pub(super) struct Admission {
+ 
+ struct Committed {
+     ports: InboundPorts,
++    routes: Vec<IpCidr>,
++    blocked: Vec<IpCidr>,
+     /// Weak: the handler's runtime holds this slot through its outbound.
+     handler: Weak<dyn FlowHandler>,
+ }
+ 
++fn intersect_cidr(a: IpCidr, b: IpCidr) -> Option<IpCidr> {
++    // Exit approval and subnet approval are separate permissions. Neither implies the other.
++    if a.is_ipv4() != b.is_ipv4() || (a.prefix == 0) != (b.prefix == 0) {
++        return None;
++    }
++    let (wider, narrower) = if a.prefix <= b.prefix { (a, b) } else { (b, a) };
++    wider.contains(narrower.addr).then_some(narrower)
++}
++
++fn intersect_routes(configured: &[IpCidr], approved: &[IpCidr]) -> Vec<IpCidr> {
++    let mut out = Vec::new();
++    for &conf in configured {
++        for &appr in approved {
++            if let Some(net) = intersect_cidr(conf, appr)
++                && !out.contains(&net)
++            {
++                out.push(net);
++            }
++        }
++    }
++    out
++}
++
+ impl Admission {
+-    /// Puts the committed ports on the tunnel's stack, or with `open` unset takes them off it.
+-    fn admit(&self, tunnel: &Tunnel, open: bool) -> Retired {
++    /// Puts the committed ports and control-approved routes on the tunnel's stack, or with `open`
++    /// unset takes them off it.
++    fn admit(&self, tunnel: &Tunnel, approved: &[IpCidr], open: bool) -> Retired {
+         let Some(committed) = &self.committed else {
+             return Retired::default();
+         };
+@@ -43,7 +72,19 @@ impl Admission {
+         };
+         let none = InboundPorts::default();
+         let ports = if open { &committed.ports } else { &none };
+-        tunnel.stack.admit_inbound(ports, &handler)
++        let effective = if open {
++            intersect_routes(&committed.routes, approved)
++        } else {
++            Vec::new()
++        };
++        let policy = RoutePolicy {
++            approved: &effective,
++            blocked: if open { &committed.blocked } else { &[] },
++            platform: Some(tunnel.platform()),
++        };
++        tunnel
++            .stack
++            .admit_inbound_with_routes(ports, policy, &handler)
+     }
+ }
+ 
+@@ -58,9 +99,28 @@ impl SlotState {
+         }
+     }
+ 
++    fn approved_routes(&self) -> Vec<IpCidr> {
++        let snap = self.tailnet.snapshot();
++        if snap.state() == MeshState::Running {
++            snap.digest.approved_routes.clone()
++        } else {
++            Vec::new()
++        }
++    }
++
+     pub(super) fn detach_ready(&self) -> Retired {
+         match self.ready() {
+-            Some(tunnel) => self.inbound.admit(tunnel, false),
++            Some(tunnel) => self.inbound.admit(tunnel, &[], false),
++            None => Retired::default(),
++        }
++    }
++
++    pub(super) fn sync_inbound(&self) -> Retired {
++        match self.ready() {
++            Some(tunnel) => {
++                let approved = self.approved_routes();
++                self.inbound.admit(tunnel, &approved, true)
++            }
+             None => Retired::default(),
+         }
+     }
+@@ -72,10 +132,11 @@ impl SlotState {
+         if let Some(old) = before
+             && now.is_none_or(|now| !Arc::ptr_eq(now, &old))
+         {
+-            retired.merge(self.inbound.admit(&old, false));
++            retired.merge(self.inbound.admit(&old, &[], false));
+         }
+         if let Some(now) = now {
+-            retired.merge(self.inbound.admit(now, true));
++            let approved = self.approved_routes();
++            retired.merge(self.inbound.admit(now, &approved, true));
+         }
+         retired
+     }
+@@ -87,6 +148,8 @@ impl SlotState {
+         };
+         self.inbound.committed = next.map(|next| Committed {
+             ports: next.ports,
++            routes: next.routes,
++            blocked: next.blocked,
+             handler: Arc::downgrade(&next.handler),
+         });
+         retired.merge(self.tunnel_moved(None));
+diff --git a/crates/mesh/src/slot_inbound_tests.rs b/crates/mesh/src/slot_inbound_tests.rs
+index afc483de..399be896 100644
+--- a/crates/mesh/src/slot_inbound_tests.rs
++++ b/crates/mesh/src/slot_inbound_tests.rs
+@@ -176,3 +176,67 @@ async fn a_stack_that_replaces_the_ready_one_takes_its_entries() {
+     rig.tunnel_to(0, TunnelUpdate::Ready(next));
+     assert_eq!((rig.probe.opened(), rig.probe.open()), (2, 1));
+ }
++
++#[test]
++fn exit_approval_cannot_create_or_keep_a_local_subnet_grant() {
++    for (default, lan) in [("0.0.0.0/0", "192.168.1.0/24"), ("::/0", "fd01::/64")] {
++        let exit = concord_common::cidr::IpCidr::parse(default).unwrap();
++        let subnet = concord_common::cidr::IpCidr::parse(lan).unwrap();
++        assert!(super::intersect_routes(&[exit], &[subnet]).is_empty());
++        assert_eq!(
++            super::intersect_routes(&[exit, subnet], &[exit]),
++            vec![exit]
++        );
++        assert_eq!(
++            super::intersect_routes(&[exit], &[subnet, exit]),
++            vec![exit]
++        );
++    }
++}
++
++#[tokio::test]
++async fn control_route_revocation_retires_only_the_revoked_routes_immediately() {
++    use concord_common::cidr::IpCidr;
++    use serde_json::json;
++
++    let rig = Rig::starting();
++    let lan_a = IpCidr::parse("192.168.1.0/24").unwrap();
++    let lan_b = IpCidr::parse("10.0.0.0/24").unwrap();
++    let mut inbound = rig.probe.inbound(&[53]);
++    inbound.routes = vec![lan_a, lan_b];
++    rig.slot.set_inbound(Some(inbound));
++    rig.ready(0);
++    assert_eq!((rig.probe.opened(), rig.probe.open()), (1, 1));
++
++    let digest_with = |approved: &[&str]| {
++        crate::testing::digest(
++            &json!({
++                "state": "Running",
++                "self": {"id": "s", "name": "router", "dns_name": "router.tail.example", "addrs": ["100.64.0.1"]},
++                "approved_routes": approved,
++            })
++            .to_string(),
++        )
++    };
++
++    let _ = rig.slot.apply(SlotEvent::Digest {
++        generation: 1,
++        digest: digest_with(&["192.168.1.0/24", "10.0.0.0/24"]),
++        links: &[],
++    });
++    assert_eq!((rig.probe.opened(), rig.probe.open()), (5, 5));
++
++    let _ = rig.slot.apply(SlotEvent::Digest {
++        generation: 1,
++        digest: digest_with(&["10.0.0.0/24"]),
++        links: &[],
++    });
++    assert_eq!((rig.probe.opened(), rig.probe.open()), (5, 3));
++
++    let _ = rig.slot.apply(SlotEvent::Digest {
++        generation: 1,
++        digest: digest_with(&[]),
++        links: &[],
++    });
++    assert_eq!((rig.probe.opened(), rig.probe.open()), (5, 1));
++}
+diff --git a/crates/mesh/src/tailnet/mod.rs b/crates/mesh/src/tailnet/mod.rs
+index 329ffb48..1be39ee5 100644
+--- a/crates/mesh/src/tailnet/mod.rs
++++ b/crates/mesh/src/tailnet/mod.rs
+@@ -27,6 +27,7 @@ pub(crate) fn node_config(ts: &TailscaleMesh, state_dir: &Path, home: Arc<HomeDi
+         state_dir: state_dir.to_path_buf(),
+         ephemeral: ts.ephemeral,
+         accept_routes: ts.accept_routes,
++        advertise_routes: ts.routable_ips(),
+         exit_node: ts.exit_node.clone(),
+         exit_node_allow_lan_access: ts.exit_node_allow_lan_access,
+     }
+@@ -55,6 +56,7 @@ mod tests {
+ 
+     #[test]
+     fn every_profile_option_of_the_node_reaches_its_config() {
++        let lan = concord_common::cidr::IpCidr::parse("192.168.1.0/24").unwrap();
+         let ts = TailscaleMesh {
+             hostname: "laptop".into(),
+             auth_key: "tskey-auth-k".into(),
+@@ -62,6 +64,8 @@ mod tests {
+             state_dir: "as-written".into(),
+             ephemeral: true,
+             accept_routes: true,
++            advertise_routes: vec![lan],
++            advertise_exit_node: true,
+             exit_node: "auto:any".into(),
+             exit_node_allow_lan_access: true,
+             ..TailscaleMesh::default()
+@@ -74,6 +78,14 @@ mod tests {
+         assert_eq!(config.control_url, "https://hs.test");
+         assert_eq!(config.state_dir, dir);
+         assert!(config.ephemeral && config.accept_routes && config.exit_node_allow_lan_access);
++        assert_eq!(
++            config.advertise_routes,
++            vec![
++                lan,
++                concord_common::cidr::IpCidr::parse("0.0.0.0/0").unwrap(),
++                concord_common::cidr::IpCidr::parse("::/0").unwrap(),
++            ]
++        );
+         assert_eq!(config.exit_node, "auto:any");
+     }
+ 
+diff --git a/crates/mesh/src/tailnet/node.rs b/crates/mesh/src/tailnet/node.rs
+index 77e527b3..377e7f80 100644
+--- a/crates/mesh/src/tailnet/node.rs
++++ b/crates/mesh/src/tailnet/node.rs
+@@ -311,6 +311,7 @@ mod tests {
+             state_dir: std::env::temp_dir().join("concord-mesh-unused"),
+             ephemeral: true,
+             accept_routes: false,
++            advertise_routes: Vec::new(),
+             exit_node: String::new(),
+             exit_node_allow_lan_access: false,
+         };
 diff --git a/crates/mesh/src/testing.rs b/crates/mesh/src/testing.rs
-index 54a672cc..998741ee 100644
+index 54a672cc..89c3e32d 100644
 --- a/crates/mesh/src/testing.rs
 +++ b/crates/mesh/src/testing.rs
-@@ -158,6 +158,7 @@ pub(crate) fn test_env() -> DialEnv {
+@@ -38,6 +38,9 @@ pub(crate) fn digest(json: &str) -> Arc<Digest> {
+         tailnet: text(&value["tailnet"]),
+         own: value.get("self").map(peer),
+         peers: list(&value["peers"], peer),
++        approved_routes: list(&value["approved_routes"], |item| {
++            concord_common::cidr::IpCidr::parse(&text(item)).unwrap()
++        }),
+         exit_node: text(&value["exit_node"]),
+         exit_wanted: value["exit_wanted"] == true,
+         dns: DigestDns {
+@@ -158,6 +161,7 @@ pub(crate) fn test_env() -> DialEnv {
          events: Arc::new(QuietEvents),
          sock_opts: SockOpts::default(),
          tcp_concurrent: false,
 +        proxy_tcp_ipv6_prefer: false,
          ipv6: true,
          mesh: None,
+     }
+diff --git a/crates/mesh/src/testing/unit.rs b/crates/mesh/src/testing/unit.rs
+index f146c6ca..b34e0817 100644
+--- a/crates/mesh/src/testing/unit.rs
++++ b/crates/mesh/src/testing/unit.rs
+@@ -124,6 +124,8 @@ impl AdmissionProbe {
+                 udp: udp.iter().copied().collect(),
+                 ..Default::default()
+             },
++            routes: Vec::new(),
++            blocked: Vec::new(),
+             handler: self.clone(),
+         }
+     }
+diff --git a/crates/mesh/src/tests/tailnet.rs b/crates/mesh/src/tests/tailnet.rs
+index e705aa73..41bc481f 100644
+--- a/crates/mesh/src/tests/tailnet.rs
++++ b/crates/mesh/src/tests/tailnet.rs
+@@ -1,13 +1,17 @@
+ //! Meshes that run the node a build ships, against a control server and a relay on loopback.
+ 
++use std::collections::HashMap;
+ use std::io;
+-use std::net::IpAddr;
+-use std::sync::Arc;
++use std::net::{IpAddr, SocketAddr};
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
++use concord_common::cidr::IpCidr;
+ use concord_common::mesh::{
+     InboundPorts, MeshClaims, MeshControl, MeshLogin, MeshState, PEERAPI_PORT,
+ };
++use concord_common::packet::{UdpTarget, recv_packet, send_slice};
++use concord_common::sync::lock;
+ use concord_common::{
+     Address, BoxStream, DialCx, DialEnv, FlowHandler, FlowMeta, Initiator, Outbound, SockOpts,
+     UdpAssoc, UdpFlow, UdpPayload, UdpReply,
+@@ -19,6 +23,7 @@ use hickory_proto::rr::RecordType;
+ use serde_json::{Value, json};
+ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+ use tokio::time::{Instant, timeout};
++use tokio_util::sync::CancellationToken;
+ 
+ use crate::slot::Inbound;
+ use crate::testing::{Tracked, host_at, test_env, test_platform};
+@@ -76,6 +81,18 @@ struct Side {
+ impl Side {
+     /// Every login here gets `address`, and an ID above `ids`.
+     async fn join(relay: &FakeRelay, hostname: &str, ids: i64, address: &str) -> Self {
++        Self::join_with(relay, hostname, ids, address, false, &[], Arc::new(CorpDns)).await
++    }
++
++    async fn join_with(
++        relay: &FakeRelay,
++        hostname: &str,
++        ids: i64,
++        address: &str,
++        accept_routes: bool,
++        routes: &[&str],
++        ports_to: Arc<dyn FlowHandler>,
++    ) -> Self {
+         let control = FakeControl::start(&[KEY]).await;
+         control.set_derp_map(relay.derp_map(REGION));
+         control.set_dns(json!({
+@@ -83,17 +100,21 @@ impl Side {
+             "Routes": { "corp.example.": [{ "Addr": format!("100.64.0.2:{CORP_DNS_PORT}") }] },
+         }));
+         control.add_device("", "", ids, "before");
+-        for field in ["Addresses", "AllowedIPs"] {
+-            control.set_own_field(field, json!([format!("{address}/32")]));
+-        }
++        control.set_own_field("Addresses", json!([format!("{address}/32")]));
++        let mut allowed = vec![format!("{address}/32")];
++        allowed.extend(routes.iter().map(|route| (*route).to_string()));
++        control.set_own_field("AllowedIPs", json!(allowed));
+         let home = tempfile::tempdir().unwrap();
+         let tracked = Tracked::new();
+         let mesh = Mesh::new(test_platform(), tracked.tasks.clone(), None);
++        let parsed_routes: Vec<IpCidr> = routes.iter().map(|r| r.parse().unwrap()).collect();
+         let config = TailscaleMesh {
+             hostname: hostname.into(),
+             auth_key: KEY.into(),
+             control_url: control.url().into(),
+             ephemeral: true,
++            accept_routes,
++            advertise_routes: parsed_routes.clone(),
+             ..TailscaleMesh::default()
+         };
+         let state_dir = home.path().join("ts");
+@@ -111,12 +132,13 @@ impl Side {
+             udp: [CORP_DNS_PORT].into(),
+             ..InboundPorts::default()
+         };
+-        let ports_to: Arc<dyn FlowHandler> = Arc::new(CorpDns);
+         let candidate = Candidate {
+             spec,
+             target: CommitTarget::Running,
+             inbound: Inbound {
+                 ports,
++                routes: parsed_routes,
++                blocked: Vec::new(),
+                 handler: ports_to.clone(),
+             },
+         };
+@@ -210,6 +232,12 @@ impl Side {
+ }
+ 
+ fn peer(device: &Device, address: IpAddr) -> Value {
++    peer_with_routes(device, address, &[])
++}
++
++fn peer_with_routes(device: &Device, address: IpAddr, routes: &[&str]) -> Value {
++    let mut allowed = vec![format!("{address}/32")];
++    allowed.extend(routes.iter().map(|route| (*route).to_string()));
+     json!({
+         "ID": device.node_id,
+         "StableID": device.stable_id,
+@@ -219,7 +247,8 @@ fn peer(device: &Device, address: IpAddr) -> Value {
+         "Machine": device.machine_key,
+         "DiscoKey": device.disco_key,
+         "Addresses": [format!("{address}/32")],
+-        "AllowedIPs": [format!("{address}/32")],
++        "AllowedIPs": allowed,
++        "PrimaryRoutes": routes,
+         "HomeDERP": REGION,
+         "Online": true,
+         "MachineAuthorized": true,
+@@ -289,3 +318,225 @@ async fn two_meshes_reach_each_other_and_again_as_other_nodes() {
+         ended.expect("every task of the node to end");
+     }
+ }
++
++#[derive(Clone, Default)]
++struct RouteEcho(Arc<RouteEchoInner>);
++
++#[derive(Default)]
++struct RouteEchoInner {
++    tcp_scopes: Mutex<HashMap<SocketAddr, CancellationToken>>,
++    udp_replies: Mutex<HashMap<SocketAddr, Arc<dyn UdpReply>>>,
++    closed_assocs: Mutex<usize>,
++}
++
++struct RouteAssoc(Arc<RouteEchoInner>);
++
++impl FlowHandler for RouteEcho {
++    fn handle_tcp(&self, _: FlowMeta, _: BoxStream) {}
++
++    fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {}
++
++    fn handle_tcp_fixed(&self, meta: FlowMeta, mut stream: BoxStream, scope: CancellationToken) {
++        let Address::Socket(dst) = meta.dst else {
++            return;
++        };
++        lock(&self.0.tcp_scopes).insert(dst, scope.clone());
++        tokio::spawn(async move {
++            if stream.write_all(b"ok").await.is_err() {
++                return;
++            }
++            let mut buf = [0u8; 32];
++            loop {
++                let read = tokio::select! {
++                    () = scope.cancelled() => break,
++                    res = stream.read(&mut buf) => res,
++                };
++                match read {
++                    Ok(0) | Err(_) => break,
++                    Ok(n) => {
++                        if stream.write_all(&buf[..n]).await.is_err() {
++                            break;
++                        }
++                    }
++                }
++            }
++        });
++    }
++
++    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn UdpAssoc>> {
++        Some(Arc::new(RouteAssoc(self.0.clone())))
++    }
++}
++
++impl UdpAssoc for RouteAssoc {
++    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
++        if let Address::Socket(dst) = &flow.dst {
++            lock(&self.0.udp_replies).insert(*dst, reply.clone());
++        }
++        let (data, from, reply) = (payload.as_slice().to_vec(), flow.dst.clone(), reply.clone());
++        tokio::spawn(async move {
++            let _ = reply.write_back(&data, &from).await;
++        });
++    }
++
++    fn close(&self) {
++        *lock(&self.0.closed_assocs) += 1;
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn revoking_route_approval_cuts_its_sessions_and_spares_approved_ones() {
++    let relay = FakeRelay::start().await;
++    let echo = RouteEcho::default();
++    let routes = ["10.9.0.0/24", "10.10.0.0/24"];
++    let a = Side::join_with(
++        &relay,
++        "client",
++        100,
++        "100.64.0.1",
++        true,
++        &[],
++        Arc::new(CorpDns),
++    )
++    .await;
++    let b = Side::join_with(
++        &relay,
++        "router",
++        200,
++        "100.64.0.2",
++        false,
++        &routes,
++        Arc::new(echo.clone()),
++    )
++    .await;
++    let (a_ip, b_ip) = (a.own_address().await, b.own_address().await);
++    a.control
++        .set_peers(json!([peer_with_routes(&b.device().await, b_ip, &routes)]));
++    a.control.refresh();
++    b.control.set_peers(json!([peer(&a.device().await, a_ip)]));
++    b.control.refresh();
++    a.ping(b_ip).await;
++    timeout(PATIENCE, async {
++        while a
++            .mesh
++            .status()
++            .await
++            .peers
++            .iter()
++            .all(|p| p.routes.is_empty())
++        {
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    })
++    .await
++    .unwrap();
++
++    let revoked_sock: SocketAddr = "10.9.0.50:8080".parse().unwrap();
++    let kept_sock: SocketAddr = "10.10.0.50:8080".parse().unwrap();
++    let revoked_dst = Address::Socket(revoked_sock);
++    let kept_dst = Address::Socket(kept_sock);
++    let cx = DialCx::new(&a.env, Initiator::Direct, None);
++
++    let mut tcp_revoked = timeout(VISIT, a.outbound.connect(&cx, &revoked_dst))
++        .await
++        .unwrap()
++        .unwrap();
++    let mut tcp_kept = timeout(VISIT, a.outbound.connect(&cx, &kept_dst))
++        .await
++        .unwrap()
++        .unwrap();
++    let mut greet = [0u8; 2];
++    timeout(VISIT, tcp_revoked.read_exact(&mut greet))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(&greet, b"ok");
++    timeout(VISIT, tcp_kept.read_exact(&mut greet))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(&greet, b"ok");
++
++    let (udp_revoked, _) = timeout(
++        VISIT,
++        a.outbound
++            .associate_target(&cx, UdpTarget::from(&revoked_dst)),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    send_slice(&*udp_revoked, b"u1", &revoked_dst)
++        .await
++        .unwrap();
++    let (pkt, _) = timeout(VISIT, recv_packet(&*udp_revoked))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(pkt.as_slice(), b"u1");
++
++    let (udp_kept, _) = timeout(
++        VISIT,
++        a.outbound.associate_target(&cx, UdpTarget::from(&kept_dst)),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    send_slice(&*udp_kept, b"u2", &kept_dst).await.unwrap();
++    let (pkt, _) = timeout(VISIT, recv_packet(&*udp_kept))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(pkt.as_slice(), b"u2");
++
++    let revoked_scope = lock(&echo.0.tcp_scopes)
++        .get(&revoked_sock)
++        .cloned()
++        .unwrap();
++    let kept_scope = lock(&echo.0.tcp_scopes).get(&kept_sock).cloned().unwrap();
++    let revoked_reply = lock(&echo.0.udp_replies)
++        .get(&revoked_sock)
++        .cloned()
++        .unwrap();
++    let kept_reply = lock(&echo.0.udp_replies).get(&kept_sock).cloned().unwrap();
++
++    b.control
++        .set_own_field("AllowedIPs", json!(["100.64.0.2/32", "10.10.0.0/24"]));
++    b.control.refresh();
++
++    timeout(VISIT, revoked_scope.cancelled())
++        .await
++        .expect("revoked TCP scope cancelled immediately");
++    assert!(!kept_scope.is_cancelled());
++    assert_eq!(
++        revoked_reply
++            .write_back(b"late", &revoked_dst)
++            .await
++            .unwrap_err()
++            .kind(),
++        io::ErrorKind::NotConnected
++    );
++    assert!(*lock(&echo.0.closed_assocs) >= 1);
++
++    tcp_kept.write_all(b"still").await.unwrap();
++    let mut back = [0u8; 5];
++    timeout(VISIT, tcp_kept.read_exact(&mut back))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(&back, b"still");
++
++    kept_reply.write_back(b"push", &kept_dst).await.unwrap();
++    let (pkt, _) = timeout(VISIT, recv_packet(&*udp_kept))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(pkt.as_slice(), b"push");
++    assert!(a.visit(b_ip).await.unwrap().contains(GREETING));
++
++    for side in [&a, &b] {
++        side.mesh.halt();
++        side.tracked.tracker.close();
++        let ended = timeout(PATIENCE, side.tracked.tracker.wait()).await;
++        ended.expect("every task of the node to end");
++    }
++}
+diff --git a/crates/mesh/src/tunnel.rs b/crates/mesh/src/tunnel.rs
+index 79aaa0d0..b59229ff 100644
+--- a/crates/mesh/src/tunnel.rs
++++ b/crates/mesh/src/tunnel.rs
+@@ -206,6 +206,10 @@ impl Tunnel {
+         &self.addrs
+     }
+ 
++    pub(super) fn platform(&self) -> &Arc<dyn Platform> {
++        &self.bridge.platform
++    }
++
+     pub(super) fn bridge(&self) -> &Bridge {
+         &self.bridge
      }
 diff --git a/crates/net/src/loopback.rs b/crates/net/src/loopback.rs
 index 73c0f398..66da6b62 100644
@@ -2833,6 +4030,380 @@ index 195b684c..feb42c02 100644
          ipv6,
          mesh: None,
      }
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index e0451abf..7cf654e1 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -74,7 +74,7 @@ pub use mem::{
+ pub use native::NativePlatform;
+ #[cfg(windows)]
+ pub use netinfo::NetworkChanges;
+-pub use netinfo::{HostGateway, default_interface, interface_addrs, interface_by_name};
++pub use netinfo::{HostGateway, LocalIp, default_interface, interface_addrs, interface_by_name};
+ #[cfg(not(any(target_os = "linux", target_os = "android")))]
+ pub use nosplice::SplicePipe;
+ pub use observer::SocketObserver;
+@@ -175,6 +175,16 @@ pub trait Platform: Send + Sync + 'static {
+         false
+     }
+ 
++    /// How `ip` stands among this machine's own interface addresses.
++    fn local_ip_kind(&self, _ip: IpAddr) -> LocalIp {
++        LocalIp::External
++    }
++
++    /// Final address check for a newly opened routed flow, outside the packet loop.
++    fn fresh_local_ip_kind(&self, ip: IpAddr) -> LocalIp {
++        self.local_ip_kind(ip)
++    }
++
+     /// Address prefixes of the device's own non-excluded interfaces.
+     fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+         Vec::new()
+diff --git a/crates/platform/src/native.rs b/crates/platform/src/native.rs
+index e9f5dcde..8b65025a 100644
+--- a/crates/platform/src/native.rs
++++ b/crates/platform/src/native.rs
+@@ -87,6 +87,18 @@ impl Platform for NativePlatform {
+         self.tables().is_local_ip(ip)
+     }
+ 
++    fn local_ip_kind(&self, ip: IpAddr) -> crate::LocalIp {
++        self.tables().local_ip_kind(ip)
++    }
++
++    fn fresh_local_ip_kind(&self, ip: IpAddr) -> crate::LocalIp {
++        let kind = netinfo::Tables::read(&sync::read(&self.excluded)).local_ip_kind(ip);
++        if kind != self.local_ip_kind(ip) {
++            self.tables.invalidate();
++        }
++        kind
++    }
++
+     fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+         self.tables().local_prefixes()
+     }
+diff --git a/crates/platform/src/netinfo/mod.rs b/crates/platform/src/netinfo/mod.rs
+index b50d2628..e1ec7537 100644
+--- a/crates/platform/src/netinfo/mod.rs
++++ b/crates/platform/src/netinfo/mod.rs
+@@ -34,7 +34,7 @@ use crate::InterfaceInfo;
+ pub use changes::NetworkChanges;
+ #[cfg(unix)]
+ pub(crate) use resolv::parse_resolv_conf;
+-pub use tables::{Cache, Tables};
++pub use tables::{Cache, LocalIp, Tables};
+ 
+ /// Every address on the host's interfaces, as Go's `net.InterfaceAddrs`.
+ #[cfg(unix)]
+diff --git a/crates/platform/src/netinfo/tables.rs b/crates/platform/src/netinfo/tables.rs
+index c091960f..eb4f105d 100644
+--- a/crates/platform/src/netinfo/tables.rs
++++ b/crates/platform/src/netinfo/tables.rs
+@@ -12,9 +12,45 @@ use crate::InterfaceInfo;
+ /// changes no monitor reports.
+ const MAX_AGE: Duration = Duration::from_secs(20);
+ 
+-/// One reading of the interfaces and the default route. A dial answers from it: reading
+-/// them live dumps the kernel's interface, address and route tables on every connection.
++/// How a routed peer may reach a destination on this host.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LocalIp {
++    External,
++    Lan,
++    Blocked,
++}
++
++fn is_wan_name(name: &str) -> bool {
++    name == "wan"
++        || name.starts_with("wan.")
++        || name.starts_with("wan-")
++        || name.starts_with("pppoe-")
++        || name.starts_with("wwan")
++        || name
++            .strip_prefix("wan")
++            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
++}
++
++fn is_private_lan(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(v4) => v4.is_private(),
++        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
++    }
++}
++
++/// All default interfaces matter for inbound access, not just the preferred outbound one.
++#[cfg(any(linux_host, test))]
++fn uplinks(v4: &str, v6: &str) -> Vec<String> {
++    use super::route_proc::{parse_route_v4, parse_route_v6};
++    parse_route_v4(v4)
++        .into_iter()
++        .chain(parse_route_v6(v6))
++        .map(|route| route.name)
++        .collect()
++}
++
+ pub struct Tables {
++    uplinks: Vec<String>,
+     subnets: Vec<Subnet>,
+     interfaces: Vec<InterfaceInfo>,
+     local: Vec<IpAddr>,
+@@ -53,7 +89,15 @@ impl Tables {
+                 })
+             })
+             .collect();
++        #[cfg(linux_host)]
++        let uplinks = uplinks(
++            &std::fs::read_to_string("/proc/net/route").unwrap_or_default(),
++            &std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
++        );
++        #[cfg(not(linux_host))]
++        let uplinks = Vec::new();
+         Self {
++            uplinks,
+             subnets,
+             interfaces,
+             local,
+@@ -66,6 +110,7 @@ impl Tables {
+     pub fn read(excluded: &[String]) -> Self {
+         let adapters = super::win::adapters();
+         Self {
++            uplinks: Vec::new(),
+             subnets: super::win::subnets(&adapters),
+             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
+             local: super::win::local_addrs(),
+@@ -98,6 +143,69 @@ impl Tables {
+         self.local.contains(&ip)
+     }
+ 
++    pub fn local_ip_kind(&self, ip: IpAddr) -> LocalIp {
++        let ip = ip.to_canonical();
++        // An empty snapshot includes getifaddrs failures. Never treat it as proof of a remote host.
++        if self.local.is_empty() {
++            return LocalIp::Blocked;
++        }
++        if !self.local.contains(&ip) {
++            return LocalIp::External;
++        }
++        if ip.is_loopback()
++            || self.interfaces.iter().any(|info| {
++                self.excluded.iter().any(|ex| ex == info.name.as_ref()) && info.addrs.contains(&ip)
++            })
++        {
++            return LocalIp::Blocked;
++        }
++        let active: Vec<&Subnet> = self
++            .subnets
++            .iter()
++            .filter(|s| s.addr == ip && !self.excluded.contains(&s.name))
++            .collect();
++        if active.is_empty() || active.iter().any(|s| is_wan_name(&s.name)) {
++            return LocalIp::Blocked;
++        }
++        let default_name = self.default.as_ref().map(|info| info.name.as_ref());
++        let on_default = default_name.is_some_and(|def| {
++            active.iter().any(|s| s.name == def)
++                || self
++                    .interfaces
++                    .iter()
++                    .any(|info| info.name.as_ref() == def && info.addrs.contains(&ip))
++        });
++        // Never infer LAN from a missing default route or a second, lower-priority WAN.
++        let named_lan = active.iter().all(|s| {
++            matches!(s.name.as_str(), "br-lan" | "lan")
++                || s.name.starts_with("br-lan.")
++                || s.name.starts_with("lan.")
++        });
++        if active.iter().any(|s| self.uplinks.contains(&s.name)) && !on_default {
++            return LocalIp::Blocked;
++        }
++        // OpenWrt policy routing can omit a WAN from /proc/net/route. Unknown local
++        // interfaces fail closed; forwarding to other machines does not require a LAN name.
++        if !on_default {
++            return if named_lan || (default_name.is_some() && !cfg!(linux_host)) {
++                LocalIp::Lan
++            } else {
++                LocalIp::Blocked
++            };
++        }
++        let has_separate_lan = self.subnets.iter().any(|s| {
++            !s.addr.is_loopback()
++                && !self.excluded.contains(&s.name)
++                && !is_wan_name(&s.name)
++                && Some(s.name.as_str()) != default_name
++        });
++        if !named_lan || has_separate_lan || !is_private_lan(ip) {
++            LocalIp::Blocked
++        } else {
++            LocalIp::Lan
++        }
++    }
++
+     pub fn local_prefixes(&self) -> Vec<(IpAddr, u8)> {
+         self.subnets
+             .iter()
+@@ -170,6 +278,7 @@ mod tests {
+ 
+     fn sample(excluded: &[&str]) -> Tables {
+         Tables {
++            uplinks: Vec::new(),
+             subnets: vec![Subnet {
+                 name: "eth0".into(),
+                 addr: "192.168.1.5".parse().unwrap(),
+@@ -182,6 +291,30 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn secondary_and_ipv6_only_uplinks_are_not_lan() {
++        let mut t = sample(&[]);
++        let ip = "192.168.1.5".parse().unwrap();
++        for (v4, v6) in [
++            (
++                "Iface Destination Gateway Flags RefCnt Use Metric Mask\neth0 00000000 00000000 0001 0 0 200 00000000",
++                "",
++            ),
++            (
++                "",
++                "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00000003 eth0",
++            ),
++        ] {
++            t.uplinks = uplinks(v4, v6);
++            assert_eq!(t.local_ip_kind(ip), LocalIp::Blocked);
++        }
++        t.uplinks.clear();
++        t.default = None;
++        assert_eq!(t.local_ip_kind(ip), LocalIp::Blocked);
++        t.local.clear();
++        assert_eq!(t.local_ip_kind(ip), LocalIp::Blocked);
++    }
++
+     #[test]
+     fn a_destination_off_every_subnet_takes_the_default_interface() {
+         let tables = sample(&[]);
+@@ -245,4 +378,122 @@ mod tests {
+         counted(&cache, &reads, start + MAX_AGE, 1);
+         assert_eq!(reads.get(), 4);
+     }
++
++    #[test]
++    fn local_ip_kind_distinguishes_lan_wan_tun_and_single_arm() {
++        let router = Tables {
++            uplinks: Vec::new(),
++            subnets: vec![
++                Subnet {
++                    name: "br-lan".into(),
++                    addr: "192.168.1.1".parse().unwrap(),
++                    prefix: 24,
++                },
++                Subnet {
++                    name: "br-lan".into(),
++                    addr: "2001:db8:1::1".parse().unwrap(),
++                    prefix: 64,
++                },
++                Subnet {
++                    name: "eth1".into(),
++                    addr: "192.168.100.2".parse().unwrap(),
++                    prefix: 24,
++                },
++                Subnet {
++                    name: "pppoe-wan2".into(),
++                    addr: "10.99.0.2".parse().unwrap(),
++                    prefix: 32,
++                },
++                Subnet {
++                    name: "nikki".into(),
++                    addr: "198.18.0.1".parse().unwrap(),
++                    prefix: 30,
++                },
++            ],
++            interfaces: vec![
++                InterfaceInfo {
++                    name: "br-lan".into(),
++                    index: 2,
++                    addrs: vec![
++                        "192.168.1.1".parse().unwrap(),
++                        "2001:db8:1::1".parse().unwrap(),
++                    ],
++                },
++                info("eth1", 3, "192.168.100.2"),
++                info("pppoe-wan2", 4, "10.99.0.2"),
++                info("nikki", 5, "198.18.0.1"),
++                info("down0", 6, "192.168.50.1"),
++            ],
++            local: vec![
++                "127.0.0.1".parse().unwrap(),
++                "192.168.1.1".parse().unwrap(),
++                "2001:db8:1::1".parse().unwrap(),
++                "192.168.100.2".parse().unwrap(),
++                "10.99.0.2".parse().unwrap(),
++                "198.18.0.1".parse().unwrap(),
++                "192.168.50.1".parse().unwrap(),
++            ],
++            default: Some(info("eth1", 3, "192.168.100.2")),
++            excluded: vec!["nikki".into()],
++        };
++        assert_eq!(
++            router.local_ip_kind("192.168.1.50".parse().unwrap()),
++            LocalIp::External
++        );
++        assert_eq!(
++            router.local_ip_kind("192.168.1.1".parse().unwrap()),
++            LocalIp::Lan
++        );
++        assert_eq!(
++            router.local_ip_kind("2001:db8:1::1".parse().unwrap()),
++            LocalIp::Lan
++        );
++        for blocked in [
++            "192.168.100.2",
++            "10.99.0.2",
++            "198.18.0.1",
++            "192.168.50.1",
++            "127.0.0.1",
++        ] {
++            assert_eq!(
++                router.local_ip_kind(blocked.parse().unwrap()),
++                LocalIp::Blocked,
++                "{blocked}"
++            );
++        }
++
++        let single_arm = Tables {
++            uplinks: Vec::new(),
++            subnets: vec![Subnet {
++                name: "br-lan".into(),
++                addr: "192.168.1.2".parse().unwrap(),
++                prefix: 24,
++            }],
++            interfaces: vec![info("br-lan", 2, "192.168.1.2")],
++            local: vec!["192.168.1.2".parse().unwrap()],
++            default: Some(info("br-lan", 2, "192.168.1.2")),
++            excluded: Vec::new(),
++        };
++        assert_eq!(
++            single_arm.local_ip_kind("192.168.1.2".parse().unwrap()),
++            LocalIp::Lan
++        );
++
++        let public_vps = Tables {
++            uplinks: Vec::new(),
++            subnets: vec![Subnet {
++                name: "eth0".into(),
++                addr: "203.0.113.5".parse().unwrap(),
++                prefix: 24,
++            }],
++            interfaces: vec![info("eth0", 2, "203.0.113.5")],
++            local: vec!["203.0.113.5".parse().unwrap()],
++            default: Some(info("eth0", 2, "203.0.113.5")),
++            excluded: Vec::new(),
++        };
++        assert_eq!(
++            public_vps.local_ip_kind("203.0.113.5".parse().unwrap()),
++            LocalIp::Blocked
++        );
++    }
+ }
 diff --git a/crates/platform/tests/tokio_scheduler.rs b/crates/platform/tests/tokio_scheduler.rs
 index b6b46a8c..f8d9b634 100644
 --- a/crates/platform/tests/tokio_scheduler.rs
@@ -2998,6 +4569,40 @@ index 271ade3b..6572a7e7 100644
      #[tokio::test]
      async fn close_and_send_never_drop_confirmed_packet_or_confirm_after_close() {
          use std::sync::atomic::AtomicUsize;
+diff --git a/crates/proxy/src/gost_relay/tests.rs b/crates/proxy/src/gost_relay/tests.rs
+index 9d8089df..f2ac8433 100644
+--- a/crates/proxy/src/gost_relay/tests.rs
++++ b/crates/proxy/src/gost_relay/tests.rs
+@@ -361,9 +361,26 @@ async fn gost_relay_runs_over_websocket_with_smux_inside() {
+                 "{head}"
+             );
+             assert!(head.contains(host), "{head}");
+-            io.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+-                .await
+-                .unwrap();
++            let key = head
++                .lines()
++                .find_map(|line| {
++                    let (name, value) = line.split_once(':')?;
++                    name.eq_ignore_ascii_case("sec-websocket-key")
++                        .then(|| value.trim())
++                })
++                .expect("Sec-WebSocket-Key");
++            let accept = {
++                use base64::Engine as _;
++                use sha1::{Digest as _, Sha1};
++                let mut hash = Sha1::new();
++                hash.update(key.as_bytes());
++                hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
++                base64::engine::general_purpose::STANDARD.encode(hash.finalize())
++            };
++            let upgrade = format!(
++                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
++            );
++            io.write_all(upgrade.as_bytes()).await.unwrap();
+             let mut got = Vec::new();
+             while got.len() < want.len() {
+                 got.extend(read_message(&mut io).await);
 diff --git a/crates/proxy/src/lazy.rs b/crates/proxy/src/lazy.rs
 index 90160c38..b10d0f7a 100644
 --- a/crates/proxy/src/lazy.rs
@@ -3275,6 +4880,982 @@ index b1b8d614..3f6088a9 100644
      let second = node.offer(&cx).await.unwrap();
      wait_task_finished(&second.tasks[1]).await;
      assert!(
+diff --git a/crates/proxy/src/stack.rs b/crates/proxy/src/stack.rs
+index 81d16750..f4cc41dc 100644
+--- a/crates/proxy/src/stack.rs
++++ b/crates/proxy/src/stack.rs
+@@ -17,7 +17,7 @@ use direct::{Direct, RxSource};
+ pub use direct::{DirectRx, DirectTx, RxReturn, StackSend};
+ use egress::TxState;
+ pub use egress::{OUTBOUND_QUEUE, StackRecv, TAILSCALE_MTU};
+-pub use inbound::Retired;
++pub use inbound::{Retired, RoutePolicy};
+ pub use session::{SessionTunnel, StackSession};
+ use std::collections::{HashMap, VecDeque};
+ use std::future::poll_fn;
+@@ -160,10 +160,11 @@ impl Inner {
+     }
+ 
+     fn dispatch<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
++        let own = [self.v4, self.v6];
++        let for_own = own.contains(&Some(view.dst));
+         match view.kind {
+             L4Kind::Tcp => {
+                 let (listeners, inbound) = (&self.listeners, &self.inbound);
+-                let own = [self.v4, self.v6];
+                 let out = &mut self.tx;
+                 self.tcp.input_gathered(
+                     view.src,
+@@ -171,7 +172,7 @@ impl Inner {
+                     view.l4,
+                     out,
+                     |remote, local| {
+-                        if listeners.contains_key(&local.port()) {
++                        if for_own && listeners.contains_key(&local.port()) {
+                             Admit::Accept(u32::from(local.port()))
+                         } else {
+                             let admitted = inbound.syn(local, remote.ip(), own);
+@@ -186,24 +187,23 @@ impl Inner {
+                     return;
+                 };
+                 let from = SocketAddr::new(view.src, udp.src_port);
+-                let Some(slot) = self.udp.get_mut(&udp.dst_port) else {
+-                    let to = SocketAddr::new(view.dst, udp.dst_port);
+-                    let own = [self.v4, self.v6];
+-                    self.inbound.datagram(from, to, udp.payload, own);
+-                    return;
+-                };
+-                if slot.queued_bytes < UDP_RECEIVE_CAPACITY {
+-                    slot.queued_bytes += datagram_cost(udp.payload);
+-                    slot.queue.push_back((from, udp.payload.to_vec()));
+-                    if let Some(waker) = slot.waker.take() {
+-                        waker.wake();
++                if for_own && let Some(slot) = self.udp.get_mut(&udp.dst_port) {
++                    if slot.queued_bytes < UDP_RECEIVE_CAPACITY {
++                        slot.queued_bytes += datagram_cost(udp.payload);
++                        slot.queue.push_back((from, udp.payload.to_vec()));
++                        if let Some(waker) = slot.waker.take() {
++                            waker.wake();
++                        }
+                     }
++                    return;
+                 }
++                let to = SocketAddr::new(view.dst, udp.dst_port);
++                self.inbound.datagram(from, to, udp.payload, own);
+             }
+-            L4Kind::Icmp if [self.v4, self.v6].contains(&Some(view.dst)) => {
++            L4Kind::Icmp if for_own || self.inbound.allows_route(view.dst, view.src, own) => {
+                 self.tcp.flush(gather);
+                 let out = &mut self.tx;
+-                if !self.tcp.icmp_error(view, out) {
++                if !self.tcp.icmp_error(view, out) && for_own {
+                     // Pings of the stack's own address, as the peer's `ping` expects.
+                     out.send(&mut |buf| build_echo_reply(buf, view));
+                 }
+@@ -218,7 +218,7 @@ impl Inner {
+         while let Some(accepted) = self.tcp.take_accepted() {
+             if inbound::is_tag(accepted.tag) {
+                 let (local, remote) = (accepted.local, accepted.remote);
+-                if !self.inbound.established(accepted) {
++                if !self.inbound.established(accepted, [self.v4, self.v6]) {
+                     self.tcp.abort(local, remote, out);
+                 }
+                 continue;
+diff --git a/crates/proxy/src/stack/inbound.rs b/crates/proxy/src/stack/inbound.rs
+index 3a2a64eb..605114c6 100644
+--- a/crates/proxy/src/stack/inbound.rs
++++ b/crates/proxy/src/stack/inbound.rs
+@@ -1,5 +1,5 @@
+-//! What a stack takes in for the device itself: connections and datagrams peers send to the
+-//! stack's own addresses, on the ports it was told to admit.
++//! What a stack takes in for the device itself or for subnets it advertises: connections and
++//! datagrams peers send to the stack's own addresses on admitted ports, or to advertised routes.
+ 
+ use std::collections::HashMap;
+ use std::io;
+@@ -7,13 +7,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::sync::{Arc, Weak};
+ use std::task::{Context, Poll};
+ 
+-use concord_common::mesh::InboundPorts;
++use concord_common::cidr::IpCidr;
++use concord_common::mesh::{InboundPorts, assigned_by_tailscale};
+ use concord_common::waiters::Ticket;
+ use concord_common::{
+     Address, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, UdpAssoc, UdpFlow,
+     UdpPayload, UdpReply,
+ };
+ use concord_netstack::{Accepted, Admit, NetStream};
++use concord_platform::{LocalIp, Platform};
+ use tokio_util::sync::CancellationToken;
+ 
+ use super::{Inner, Stack};
+@@ -22,6 +24,14 @@ use crate::util::lock;
+ /// Set in every admitted connection's tag; a listener's tag is its port, which never reaches it.
+ const TAG: u32 = 1 << 31;
+ 
++/// Subnets a stack forwards for, addresses it never forwards to, and the host's own address view.
++#[derive(Clone, Default)]
++pub struct RoutePolicy<'a> {
++    pub approved: &'a [IpCidr],
++    pub blocked: &'a [IpCidr],
++    pub platform: Option<&'a Arc<dyn Platform>>,
++}
++
+ struct TcpEntry {
+     /// This entry's alone: a port admitted again gets another, so a handshake begun under the
+     /// entry that was removed finds nothing.
+@@ -30,16 +40,41 @@ struct TcpEntry {
+     handler: Arc<dyn FlowHandler>,
+ }
+ 
++struct UdpEntry {
++    assoc: Arc<dyn UdpAssoc>,
++    scope: CancellationToken,
++}
++
++impl UdpEntry {
++    fn new(assoc: Arc<dyn UdpAssoc>) -> Self {
++        Self {
++            assoc,
++            scope: CancellationToken::new(),
++        }
++    }
++}
++
++// When a new exclusion intersects an admission, retire the old tag and association.
++fn newly_blocked(net: IpCidr, old: &[IpCidr], next: &[IpCidr]) -> bool {
++    next.iter()
++        .any(|b| !old.contains(b) && (net.contains(b.addr) || b.contains(net.addr)))
++}
++
+ pub(super) enum Arrival {
+     Tcp {
++        local: bool,
+         handler: Arc<dyn FlowHandler>,
+         scope: CancellationToken,
+         stream: NetStream,
++        dst: Address,
+     },
+     Udp {
++        local: bool,
+         assoc: Arc<dyn UdpAssoc>,
++        scope: CancellationToken,
+         peer: SocketAddr,
+         node: SocketAddr,
++        dst: Address,
+         payload: Vec<u8>,
+     },
+ }
+@@ -47,45 +82,143 @@ pub(super) enum Arrival {
+ #[derive(Default)]
+ pub(super) struct Admitted {
+     tcp: HashMap<u16, TcpEntry>,
+-    udp: HashMap<u16, Arc<dyn UdpAssoc>>,
++    udp: HashMap<u16, UdpEntry>,
++    routes: Vec<IpCidr>,
++    blocked: Vec<IpCidr>,
++    platform: Option<Arc<dyn Platform>>,
++    route_tcp: HashMap<IpCidr, TcpEntry>,
++    route_udp: HashMap<IpCidr, UdpEntry>,
++    local_tcp: HashMap<(IpCidr, u16), TcpEntry>,
++    local_udp: HashMap<(IpCidr, u16), UdpEntry>,
+     next_tag: u32,
+     pub(super) stopped: bool,
+     arrivals: Vec<Arrival>,
+ }
+ 
++#[derive(Clone, Copy)]
++enum RouteTarget {
++    External(IpCidr),
++    LocalLan(IpCidr),
++}
++
+ fn addressed_here(dst: IpAddr, src: IpAddr, own: [Option<IpAddr>; 2]) -> bool {
+     own.contains(&Some(dst)) && !own.contains(&Some(src))
+ }
+ 
++fn matching_route(
++    dst: IpAddr,
++    src: IpAddr,
++    own: [Option<IpAddr>; 2],
++    routes: &[IpCidr],
++    blocked: &[IpCidr],
++) -> Option<(IpAddr, IpCidr)> {
++    if routes.is_empty() || own.contains(&Some(dst)) || own.contains(&Some(src)) {
++        return None;
++    }
++    if matches!(dst, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
++        return None;
++    }
++    let plain = dst.to_canonical();
++    if plain.is_loopback() || plain.is_unspecified() || plain.is_multicast() {
++        return None;
++    }
++    let link_local = match plain {
++        IpAddr::V4(ip) => ip.is_link_local(),
++        IpAddr::V6(ip) => ip.is_unicast_link_local(),
++    };
++    if link_local || assigned_by_tailscale(plain) || blocked.iter().any(|net| net.contains(plain)) {
++        return None;
++    }
++    let net = routes
++        .iter()
++        .copied()
++        .filter(|net| net.contains(plain))
++        .max_by_key(|net| net.prefix)?;
++    Some((plain, net))
++}
++
+ impl Admitted {
++    fn classify_route(
++        &self,
++        dst: IpAddr,
++        src: IpAddr,
++        own: [Option<IpAddr>; 2],
++    ) -> Option<RouteTarget> {
++        let (plain, net) = matching_route(dst, src, own, &self.routes, &self.blocked)?;
++        let kind = self
++            .platform
++            .as_ref()
++            .map_or(LocalIp::External, |platform| platform.local_ip_kind(plain));
++        match kind {
++            LocalIp::External => Some(RouteTarget::External(net)),
++            LocalIp::Lan if net.prefix > 0 => Some(RouteTarget::LocalLan(net)),
++            LocalIp::Lan | LocalIp::Blocked => None,
++        }
++    }
++
++    pub(super) fn allows_route(&self, dst: IpAddr, src: IpAddr, own: [Option<IpAddr>; 2]) -> bool {
++        self.classify_route(dst, src, own).is_some()
++    }
++
++    fn tcp_entry(
++        &self,
++        local: SocketAddr,
++        src: IpAddr,
++        own: [Option<IpAddr>; 2],
++    ) -> Option<(&TcpEntry, bool, Address)> {
++        if addressed_here(local.ip(), src, own) {
++            return Some((self.tcp.get(&local.port())?, false, loopback_of(local)));
++        }
++        let (entry, lan) = match self.classify_route(local.ip(), src, own)? {
++            RouteTarget::External(net) => (self.route_tcp.get(&net)?, false),
++            RouteTarget::LocalLan(net) => (self.local_tcp.get(&(net, local.port()))?, true),
++        };
++        Some((entry, lan, Address::Socket(local)))
++    }
++
+     pub(super) fn syn(
+         &self,
+         local: SocketAddr,
+         src: IpAddr,
+         own: [Option<IpAddr>; 2],
+     ) -> Option<Admit> {
+-        let entry = self.tcp.get(&local.port())?;
+-        addressed_here(local.ip(), src, own).then_some(Admit::Accept(entry.tag))
++        Some(Admit::Accept(self.tcp_entry(local, src, own)?.0.tag))
+     }
+ 
+-    /// Queues an established connection for its handler. `false` when the entry it was admitted
+-    /// under is gone, which leaves the connection to the caller to reset.
+-    pub(super) fn established(&mut self, accepted: Accepted) -> bool {
+-        let Some(entry) = self
+-            .tcp
+-            .get(&accepted.local.port())
+-            .filter(|entry| entry.tag == accepted.tag)
++    pub(super) fn established(&mut self, accepted: Accepted, own: [Option<IpAddr>; 2]) -> bool {
++        // The destination may have become a local address during the handshake.
++        let Some((entry, local, dst)) = self.tcp_entry(accepted.local, accepted.remote.ip(), own)
+         else {
+             return false;
+         };
++        if entry.tag != accepted.tag {
++            return false;
++        }
+         self.arrivals.push(Arrival::Tcp {
++            local,
+             handler: entry.handler.clone(),
+             scope: entry.scope.child_token(),
+             stream: accepted.stream,
++            dst,
+         });
+         true
+     }
+ 
++    fn udp_entry(
++        &self,
++        node: SocketAddr,
++        src: IpAddr,
++        own: [Option<IpAddr>; 2],
++    ) -> Option<(&UdpEntry, bool)> {
++        if addressed_here(node.ip(), src, own) {
++            return Some((self.udp.get(&node.port())?, false));
++        }
++        match self.classify_route(node.ip(), src, own)? {
++            RouteTarget::External(net) => Some((self.route_udp.get(&net)?, false)),
++            RouteTarget::LocalLan(net) => Some((self.local_udp.get(&(net, node.port()))?, true)),
++        }
++    }
++
+     pub(super) fn datagram(
+         &mut self,
+         peer: SocketAddr,
+@@ -93,16 +226,21 @@ impl Admitted {
+         payload: &[u8],
+         own: [Option<IpAddr>; 2],
+     ) {
+-        let Some(assoc) = self.udp.get(&node.port()) else {
++        let Some((entry, local)) = self.udp_entry(node, peer.ip(), own) else {
+             return;
+         };
+-        if !addressed_here(node.ip(), peer.ip(), own) {
+-            return;
+-        }
++        let dst = if addressed_here(node.ip(), peer.ip(), own) {
++            loopback_of(node)
++        } else {
++            Address::Socket(node)
++        };
+         self.arrivals.push(Arrival::Udp {
+-            assoc: assoc.clone(),
++            local,
++            assoc: entry.assoc.clone(),
++            scope: entry.scope.clone(),
+             peer,
+             node,
++            dst,
+             payload: payload.to_vec(),
+         });
+     }
+@@ -117,12 +255,135 @@ impl Admitted {
+ 
+     pub(super) fn stop(&mut self) -> (Retired, Vec<Arrival>) {
+         self.stopped = true;
+-        let retired = Retired {
+-            scopes: self.tcp.drain().map(|(_, entry)| entry.scope).collect(),
+-            assocs: self.udp.drain().map(|(_, assoc)| assoc).collect(),
+-        };
++        self.routes.clear();
++        self.blocked.clear();
++        self.platform = None;
++        let mut retired = Retired::default();
++        retired
++            .scopes
++            .extend(self.tcp.drain().map(|(_, entry)| entry.scope));
++        retired
++            .scopes
++            .extend(self.route_tcp.drain().map(|(_, entry)| entry.scope));
++        retired
++            .scopes
++            .extend(self.local_tcp.drain().map(|(_, entry)| entry.scope));
++        for (_, entry) in self
++            .udp
++            .drain()
++            .map(|(_, e)| ((), e))
++            .chain(self.route_udp.drain().map(|(_, e)| ((), e)))
++            .chain(self.local_udp.drain().map(|(_, e)| ((), e)))
++        {
++            retired.scopes.push(entry.scope);
++            retired.assocs.push(entry.assoc);
++        }
+         (retired, self.take_arrivals())
+     }
++
++    fn next_entry(&mut self, handler: &Arc<dyn FlowHandler>) -> TcpEntry {
++        self.next_tag = self.next_tag.wrapping_add(1) & !TAG;
++        TcpEntry {
++            tag: TAG | self.next_tag,
++            scope: CancellationToken::new(),
++            handler: handler.clone(),
++        }
++    }
++
++    fn reconcile_ports(
++        &mut self,
++        ports: &InboundPorts,
++        handler: &Arc<dyn FlowHandler>,
++        made: Vec<(u16, Arc<dyn UdpAssoc>)>,
++        retired: &mut Retired,
++    ) {
++        self.tcp.retain(|port, entry| {
++            let keep = ports.tcp.contains(port);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++            }
++            keep
++        });
++        self.udp.retain(|port, entry| {
++            let keep = ports.udp.contains(port);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++                retired.assocs.push(entry.assoc.clone());
++            }
++            keep
++        });
++        for &port in &ports.tcp {
++            if !self.tcp.contains_key(&port) {
++                let entry = self.next_entry(handler);
++                self.tcp.insert(port, entry);
++            }
++        }
++        self.udp
++            .extend(made.into_iter().map(|(p, a)| (p, UdpEntry::new(a))));
++    }
++
++    fn reconcile_routes(
++        &mut self,
++        ports: &InboundPorts,
++        unique_routes: Vec<IpCidr>,
++        rotate: &[IpCidr],
++        handler: &Arc<dyn FlowHandler>,
++        made_routes: Vec<(IpCidr, Arc<dyn UdpAssoc>)>,
++        made_local: Vec<((IpCidr, u16), Arc<dyn UdpAssoc>)>,
++        retired: &mut Retired,
++    ) {
++        self.route_tcp.retain(|net, entry| {
++            let keep = unique_routes.contains(net) && !rotate.contains(net);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++            }
++            keep
++        });
++        self.route_udp.retain(|net, entry| {
++            let keep = unique_routes.contains(net) && !rotate.contains(net);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++                retired.assocs.push(entry.assoc.clone());
++            }
++            keep
++        });
++        let keep_local =
++            |net: &IpCidr| net.prefix > 0 && unique_routes.contains(net) && !rotate.contains(net);
++        self.local_tcp.retain(|(net, port), entry| {
++            let keep = keep_local(net) && ports.tcp.contains(port);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++            }
++            keep
++        });
++        self.local_udp.retain(|(net, port), entry| {
++            let keep = keep_local(net) && ports.udp.contains(port);
++            if !keep {
++                retired.scopes.push(entry.scope.clone());
++                retired.assocs.push(entry.assoc.clone());
++            }
++            keep
++        });
++        for &net in &unique_routes {
++            if !self.route_tcp.contains_key(&net) {
++                let entry = self.next_entry(handler);
++                self.route_tcp.insert(net, entry);
++            }
++            if net.prefix > 0 {
++                for &port in &ports.tcp {
++                    if !self.local_tcp.contains_key(&(net, port)) {
++                        let entry = self.next_entry(handler);
++                        self.local_tcp.insert((net, port), entry);
++                    }
++                }
++            }
++        }
++        self.route_udp
++            .extend(made_routes.into_iter().map(|(n, a)| (n, UdpEntry::new(a))));
++        self.local_udp
++            .extend(made_local.into_iter().map(|(k, a)| (k, UdpEntry::new(a))));
++        self.routes = unique_routes;
++    }
+ }
+ 
+ pub(super) fn is_tag(tag: u32) -> bool {
+@@ -162,16 +423,63 @@ impl Stack {
+     /// removed port had admitted ends when the returned [`Retired`] drops. Calls for one stack
+     /// must not overlap.
+     pub fn admit_inbound(&self, ports: &InboundPorts, handler: &Arc<dyn FlowHandler>) -> Retired {
+-        let missing: Vec<u16> = {
++        self.admit_inbound_with_routes(ports, RoutePolicy::default(), handler)
++    }
++
++    /// As [`admit_inbound`](Self::admit_inbound), also forwarding connections and datagrams
++    /// addressed to approved `policy` routes via `handler` while enforcing host-address isolation.
++    pub fn admit_inbound_with_routes(
++        &self,
++        ports: &InboundPorts,
++        policy: RoutePolicy<'_>,
++        handler: &Arc<dyn FlowHandler>,
++    ) -> Retired {
++        let mut unique_routes = Vec::with_capacity(policy.approved.len());
++        for &net in policy.approved {
++            if !unique_routes.contains(&net) {
++                unique_routes.push(net);
++            }
++        }
++        let (missing, missing_routes, missing_local, rotate) = {
+             let inner = lock(&self.inner);
+-            let udp = &inner.inbound.udp;
+-            let new = ports.udp.iter().filter(|port| !udp.contains_key(port));
+-            new.copied().collect()
++            let admitted = &inner.inbound;
++            let rotate: Vec<_> = unique_routes
++                .iter()
++                .copied()
++                .filter(|net| newly_blocked(*net, &admitted.blocked, policy.blocked))
++                .collect();
++            let new: Vec<u16> = ports
++                .udp
++                .iter()
++                .filter(|port| !admitted.udp.contains_key(port))
++                .copied()
++                .collect();
++            let new_routes: Vec<IpCidr> = unique_routes
++                .iter()
++                .filter(|net| rotate.contains(net) || !admitted.route_udp.contains_key(net))
++                .copied()
++                .collect();
++            let new_local: Vec<(IpCidr, u16)> = unique_routes
++                .iter()
++                .copied()
++                .filter(|net| net.prefix > 0)
++                .flat_map(|net| ports.udp.iter().copied().map(move |port| (net, port)))
++                .filter(|pair| rotate.contains(&pair.0) || !admitted.local_udp.contains_key(pair))
++                .collect();
++            (new, new_routes, new_local, rotate)
+         };
+         let made: Vec<_> = missing
+             .into_iter()
+             .filter_map(|port| Some((port, handler.open_udp_assoc_fixed()?)))
+             .collect();
++        let made_routes: Vec<_> = missing_routes
++            .into_iter()
++            .filter_map(|net| Some((net, handler.open_udp_assoc_fixed()?)))
++            .collect();
++        let made_local: Vec<_> = missing_local
++            .into_iter()
++            .filter_map(|pair| Some((pair, handler.open_udp_assoc_fixed()?)))
++            .collect();
+         let mut retired = Retired::default();
+         let mut inner = lock(&self.inner);
+         let admitted = &mut inner.inbound;
+@@ -179,35 +487,26 @@ impl Stack {
+             retired
+                 .assocs
+                 .extend(made.into_iter().map(|(_, assoc)| assoc));
++            retired
++                .assocs
++                .extend(made_routes.into_iter().map(|(_, assoc)| assoc));
++            retired
++                .assocs
++                .extend(made_local.into_iter().map(|(_, assoc)| assoc));
+             return retired;
+         }
+-        admitted.tcp.retain(|port, entry| {
+-            let keep = ports.tcp.contains(port);
+-            if !keep {
+-                retired.scopes.push(entry.scope.clone());
+-            }
+-            keep
+-        });
+-        admitted.udp.retain(|port, assoc| {
+-            let keep = ports.udp.contains(port);
+-            if !keep {
+-                retired.assocs.push(assoc.clone());
+-            }
+-            keep
+-        });
+-        for port in &ports.tcp {
+-            if admitted.tcp.contains_key(port) {
+-                continue;
+-            }
+-            admitted.next_tag = admitted.next_tag.wrapping_add(1) & !TAG;
+-            let entry = TcpEntry {
+-                tag: TAG | admitted.next_tag,
+-                scope: CancellationToken::new(),
+-                handler: handler.clone(),
+-            };
+-            admitted.tcp.insert(*port, entry);
+-        }
+-        admitted.udp.extend(made);
++        admitted.blocked = policy.blocked.to_vec();
++        admitted.platform = policy.platform.cloned();
++        admitted.reconcile_ports(ports, handler, made, &mut retired);
++        admitted.reconcile_routes(
++            ports,
++            unique_routes,
++            &rotate,
++            handler,
++            made_routes,
++            made_local,
++            &mut retired,
++        );
+         retired
+     }
+ }
+@@ -251,35 +550,50 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
+     for arrival in arrivals {
+         match arrival {
+             Arrival::Tcp {
++                local,
+                 handler,
+                 scope,
+                 stream,
++                dst,
+             } => {
++                let mut inbound = InboundInfo::new(InboundKind::Tailscale);
++                if local && let Address::Socket(addr) = &dst {
++                    inbound.addr = Some(*addr);
++                }
+                 let meta = FlowMeta {
+                     network: Network::Tcp,
+-                    inbound: InboundInfo::new(InboundKind::Tailscale),
++                    inbound,
+                     src: stream.peer_addr(),
+-                    dst: loopback_of(stream.local_addr()),
++                    dst,
+                     dscp: 0,
+                 };
+                 handler.handle_tcp_fixed(meta, Box::new(stream), scope);
+             }
+             Arrival::Udp {
++                local,
+                 assoc,
++                scope,
+                 peer,
+                 node,
++                dst,
+                 payload,
+             } => {
+                 let reply: Arc<dyn UdpReply> = Arc::new(Reply {
++                    assoc: Arc::downgrade(&assoc),
+                     stack: Arc::downgrade(stack),
++                    scope,
+                     node,
+                     peer,
+                 });
++                let mut inbound = InboundInfo::new(InboundKind::Tailscale);
++                if local {
++                    inbound.addr = Some(node);
++                }
+                 let flow = UdpFlow {
+-                    inbound: &InboundInfo::new(InboundKind::Tailscale),
++                    inbound: &inbound,
+                     src: peer,
+                     conn: 0,
+-                    dst: loopback_of(node),
++                    dst,
+                     dscp: 0,
+                 };
+                 assoc.handle(flow, UdpPayload::Borrowed(&payload), &reply);
+@@ -291,7 +605,9 @@ pub(super) fn deliver(stack: &Arc<Stack>, arrivals: Vec<Arrival>) {
+ /// Answers a peer from the address and port it sent to, whatever address the answer came from
+ /// on this device.
+ struct Reply {
++    assoc: Weak<dyn UdpAssoc>,
+     stack: Weak<Stack>,
++    scope: CancellationToken,
+     node: SocketAddr,
+     peer: SocketAddr,
+ }
+@@ -304,10 +620,32 @@ impl UdpReply for Reply {
+         payload: &[u8],
+         _from: &Address,
+     ) -> Poll<io::Result<()>> {
++        if self.scope.is_cancelled() {
++            return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
++        }
+         let Some(stack) = self.stack.upgrade() else {
+             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
+         };
+-        stack.poll_send_udp(cx, ticket, payload, |_| Ok(self.node), self.peer)
++        stack.poll_send_udp(
++            cx,
++            ticket,
++            payload,
++            |inner| {
++                // Validate identity under the same lock as enqueue, even before Retired drops.
++                let current =
++                    inner
++                        .inbound
++                        .udp_entry(self.node, self.peer.ip(), [inner.v4, inner.v6]);
++                if self.scope.is_cancelled()
++                    || !current
++                        .is_some_and(|(entry, _)| self.assoc.ptr_eq(&Arc::downgrade(&entry.assoc)))
++                {
++                    return Err(io::ErrorKind::NotConnected.into());
++                }
++                Ok(self.node)
++            },
++            self.peer,
++        )
+     }
+ }
+ 
+diff --git a/crates/proxy/src/stack/inbound/tests.rs b/crates/proxy/src/stack/inbound/tests.rs
+index 3a0ffa24..534d389f 100644
+--- a/crates/proxy/src/stack/inbound/tests.rs
++++ b/crates/proxy/src/stack/inbound/tests.rs
+@@ -472,11 +472,18 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
+         None,
+         &crate::testing::test_tasks(),
+     );
++    let rig = Rig::new();
++    drop(wired.stack.admit_inbound(&ports(&[], &[53]), &rig.handler));
++    let inner = crate::util::lock(&wired.stack.inner);
++    let entry = &inner.inbound.udp[&53];
+     let reply = super::Reply {
++        assoc: Arc::downgrade(&entry.assoc),
+         stack: Arc::downgrade(&wired.stack),
++        scope: entry.scope.clone(),
+         node: "10.9.0.1:53".parse().unwrap(),
+         peer: "10.9.0.2:4000".parse().unwrap(),
+     };
++    drop(inner);
+     let from = Address::new("10.9.0.1", 53);
+     let noop = &mut Context::from_waker(std::task::Waker::noop());
+     let full = (0..4096).any(|_| {
+@@ -498,3 +505,243 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
+     drop((write, waker));
+     assert_eq!(Arc::strong_count(&waiter), 1);
+ }
++
++#[tokio::test]
++async fn advertised_routes_forward_lan_hosts_and_isolate_router_local_addresses() {
++    use std::sync::Mutex;
++
++    use async_trait::async_trait;
++    use concord_common::cidr::IpCidr;
++    use concord_common::{FlowKey, ProcessInfo, RawSocket};
++    use concord_platform::{LocalIp, Platform, Protection};
++    use tokio::io::AsyncWriteExt;
++
++    #[derive(Default)]
++    struct DynamicHost {
++        lan: Mutex<Vec<IpAddr>>,
++        blocked: Mutex<Vec<IpAddr>>,
++    }
++
++    #[async_trait]
++    impl Platform for DynamicHost {
++        fn protect(&self, _socket: RawSocket) -> Protection {
++            Protection::Protected
++        }
++
++        async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
++            None
++        }
++
++        fn local_ip_kind(&self, ip: IpAddr) -> LocalIp {
++            if crate::util::lock(&self.blocked).contains(&ip) {
++                LocalIp::Blocked
++            } else if crate::util::lock(&self.lan).contains(&ip) {
++                LocalIp::Lan
++            } else {
++                LocalIp::External
++            }
++        }
++    }
++
++    let host = Arc::new(DynamicHost {
++        lan: Mutex::new(vec![
++            "192.168.1.1".parse().unwrap(),
++            "2001:db8:1::1".parse().unwrap(),
++        ]),
++        blocked: Mutex::new(vec!["203.0.113.5".parse().unwrap()]),
++    });
++    let platform: Arc<dyn Platform> = host.clone();
++    let mut rig = Rig::new();
++    let lan_v4 = IpCidr::parse("192.168.1.0/24").unwrap();
++    let lan_v6 = IpCidr::parse("2001:db8:1::/64").unwrap();
++    let tun_v4 = IpCidr::parse("198.18.0.1/30").unwrap();
++    fn policy<'a>(
++        approved: &'a [IpCidr],
++        blocked: &'a [IpCidr],
++        platform: &'a Arc<dyn Platform>,
++    ) -> super::RoutePolicy<'a> {
++        super::RoutePolicy {
++            approved,
++            blocked,
++            platform: Some(platform),
++        }
++    }
++    drop(rig.stack.admit_inbound_with_routes(
++        &ports(&[80], &[53]),
++        policy(&[lan_v4, lan_v6], &[tun_v4], &platform),
++        &rig.handler,
++    ));
++
++    let _own_ok = rig.connect(at(PEER_V4, 40000), at(NODE_V4, 80));
++    rig.exchange().await;
++    let (meta_own, _s_own, _scope_own) = rig.delivered_tcp().await.unwrap();
++    assert_eq!(meta_own.dst, loopback_v4(80));
++    assert!(
++        connects(&mut rig, at(PEER_V4, 40001), at(NODE_V4, 22))
++            .await
++            .is_none()
++    );
++
++    let router_http: SocketAddr = "192.168.1.1:80".parse().unwrap();
++    let router_v6_http: SocketAddr = "[2001:db8:1::1]:80".parse().unwrap();
++    let nas_any: SocketAddr = "192.168.1.50:8080".parse().unwrap();
++    for (idx, target) in [router_http, nas_any].into_iter().enumerate() {
++        let mut peer_stream = rig.connect(at(PEER_V4, 41000 + idx as u16), target);
++        rig.exchange().await;
++        let (meta, mut host_stream, scope) = rig.delivered_tcp().await.unwrap();
++        assert_eq!(meta.dst, Address::Socket(target));
++        assert_eq!(meta.inbound.addr, (target == router_http).then_some(target));
++        assert!(!scope.is_cancelled());
++        peer_stream.write_all(b"hello lan").await.unwrap();
++        rig.exchange().await;
++        let mut got = [0u8; 9];
++        host_stream.read_exact(&mut got).await.unwrap();
++        assert_eq!(&got, b"hello lan");
++    }
++    assert!(
++        connects(&mut rig, at(PEER_V6, 41010), router_v6_http)
++            .await
++            .is_some()
++    );
++    assert!(
++        connects(
++            &mut rig,
++            at(PEER_V4, 41020),
++            "192.168.1.1:22".parse().unwrap()
++        )
++        .await
++        .is_none()
++    );
++    rig.exchange().await;
++
++    *crate::util::lock(&host.lan) = vec!["192.168.1.2".parse().unwrap()];
++    assert!(
++        connects(
++            &mut rig,
++            at(PEER_V4, 41030),
++            "192.168.1.1:22".parse().unwrap()
++        )
++        .await
++        .is_some()
++    );
++    assert!(
++        connects(
++            &mut rig,
++            at(PEER_V4, 41031),
++            "192.168.1.2:22".parse().unwrap()
++        )
++        .await
++        .is_none()
++    );
++    assert!(
++        connects(
++            &mut rig,
++            at(PEER_V4, 41032),
++            "192.168.1.2:80".parse().unwrap()
++        )
++        .await
++        .is_some()
++    );
++    *crate::util::lock(&host.lan) = vec!["192.168.1.1".parse().unwrap()];
++    rig.exchange().await;
++
++    let lan_dns: SocketAddr = "192.168.1.1:53".parse().unwrap();
++    rig.datagram(at(PEER_V4, 42000), lan_dns, b"dns-q");
++    let (src, dst, payload, reply) = rig.delivered_udp().await.unwrap();
++    assert_eq!(
++        (src, dst.clone(), payload.as_slice()),
++        (at(PEER_V4, 42000), Address::Socket(lan_dns), &b"dns-q"[..])
++    );
++    reply.write_back(b"dns-a", &dst).await.unwrap();
++    let mut udp_pkt = None;
++    for _ in 0..8 {
++        let sent = rig.sent(Duration::from_secs(1)).await;
++        udp_pkt = sent.into_iter().find(|raw| {
++            matches!(
++                parse_packet(raw),
++                Ok(Parsed::Packet(view)) if view.kind == concord_netstack::wire::L4Kind::Udp
++            )
++        });
++        if udp_pkt.is_some() {
++            break;
++        }
++    }
++    let raw_udp = udp_pkt.expect("a UDP reply packet");
++    let Parsed::Packet(udp_view) = parse_packet(&raw_udp).unwrap() else {
++        unreachable!();
++    };
++    let udp = parse_udp(&udp_view).unwrap();
++    assert_eq!(at(udp_view.src, udp.src_port), lan_dns);
++    assert_eq!(at(udp_view.dst, udp.dst_port), at(PEER_V4, 42000));
++    assert_eq!(udp.payload, b"dns-a");
++
++    let _live_nas = rig.connect(at(PEER_V4, 42500), nas_any);
++    rig.exchange().await;
++    let (_, _host_nas, scope_nas) = rig.delivered_tcp().await.unwrap();
++    let _live_router = rig.connect(at(PEER_V4, 42501), router_http);
++    rig.exchange().await;
++    let (_, _host_router, scope_router) = rig.delivered_tcp().await.unwrap();
++    assert!(!scope_nas.is_cancelled() && !scope_router.is_cancelled());
++
++    let all_v4 = IpCidr::parse("0.0.0.0/0").unwrap();
++    drop(rig.stack.admit_inbound_with_routes(
++        &ports(&[80], &[]),
++        policy(&[lan_v4, all_v4], &[tun_v4], &platform),
++        &rig.handler,
++    ));
++    assert!(!scope_nas.is_cancelled() && !scope_router.is_cancelled());
++    for forbidden in [
++        "127.0.0.1:80",
++        "100.64.0.99:80",
++        "169.254.1.1:80",
++        "198.18.0.1:80",
++        "203.0.113.5:80",
++    ] {
++        let addr: SocketAddr = forbidden.parse().unwrap();
++        assert!(
++            connects(&mut rig, at(PEER_V4, 43000), addr).await.is_none(),
++            "forbidden destination {forbidden} must not be routed"
++        );
++    }
++
++    // A newly excluded target invalidates previously opened TCP and UDP handles.
++    let dns: SocketAddr = "192.168.1.50:53".parse().unwrap();
++    rig.datagram(at(PEER_V4, 42999), dns, b"query");
++    let (_, destination, _, stale) = rig.delivered_udp().await.unwrap();
++    let retired = rig.stack.admit_inbound_with_routes(
++        &ports(&[80], &[]),
++        policy(
++            &[lan_v4, all_v4],
++            &[tun_v4, IpCidr::host(nas_any.ip())],
++            &platform,
++        ),
++        &rig.handler,
++    );
++    // Deliberately hold Retired so cancellation alone cannot make this pass.
++    assert!(stale.write_back(b"late", &destination).await.is_err());
++    drop(retired);
++    assert!(scope_nas.is_cancelled());
++    assert!(
++        connects(&mut rig, at(PEER_V4, 43001), nas_any)
++            .await
++            .is_none()
++    );
++    assert!(!_scope_own.is_cancelled());
++    drop(rig.stack.admit_inbound_with_routes(
++        &ports(&[80], &[]),
++        policy(&[all_v4], &[tun_v4], &platform),
++        &rig.handler,
++    ));
++    assert!(reply.write_back(b"late", &dst).await.is_err());
++    assert!(scope_nas.is_cancelled() && scope_router.is_cancelled());
++    assert!(
++        connects(&mut rig, at(PEER_V4, 43100), router_http)
++            .await
++            .is_none()
++    );
++    assert!(
++        connects(&mut rig, at(PEER_V4, 43101), "8.8.8.8:443".parse().unwrap())
++            .await
++            .is_some()
++    );
++}
 diff --git a/crates/proxy/src/testing.rs b/crates/proxy/src/testing.rs
 index 1162c93a..f036a86f 100644
 --- a/crates/proxy/src/testing.rs
@@ -3828,6 +6409,503 @@ index a096eef2..1e91eccc 100644
          advance_hop(period).await;
          assert_eq!(
              gone0.try_recv(),
+diff --git a/crates/tailscale/src/control/feed.rs b/crates/tailscale/src/control/feed.rs
+index b34f9611..801d3e2a 100644
+--- a/crates/tailscale/src/control/feed.rs
++++ b/crates/tailscale/src/control/feed.rs
+@@ -17,6 +17,7 @@ use super::connect::{self, Session};
+ use super::map::{Updates, send_report, sleep_for};
+ use super::pings::{self, Pings};
+ use crate::types::{LocalReport, NodeError};
++use crate::wire::Prefix;
+ use crate::wire::hostinfo::{Hostinfo, NetInfo, PEERAPI_DNS_PROXY, PEERAPI4, PEERAPI6, Service};
+ use crate::wire::map::MapResponse;
+ 
+@@ -219,6 +220,13 @@ pub(super) fn hostinfo(reach: &Reach) -> Hostinfo {
+         backend_log_id: "0".repeat(64),
+         os: os().into(),
+         hostname: reach.config.hostname.clone(),
++        routable_ips: reach
++            .config
++            .advertise_routes
++            .iter()
++            .copied()
++            .map(Prefix::from)
++            .collect(),
+         userspace: Some(true),
+         net_info: Some(NetInfo {
+             mapping_varies_by_dest_ip: report.mapping_varies,
+diff --git a/crates/tailscale/src/control/netmap.rs b/crates/tailscale/src/control/netmap.rs
+index df07864f..7358e977 100644
+--- a/crates/tailscale/src/control/netmap.rs
++++ b/crates/tailscale/src/control/netmap.rs
+@@ -144,7 +144,7 @@ pub(crate) fn build(
+         .collect();
+     let map = Netmap {
+         key: key.clone(),
+-        own: own(&tailnet.own),
++        own: own(&tailnet.own, &config.advertise_routes),
+         peers: peers.collect(),
+         exit: chosen.map(|node| NodeId(node.id)),
+         rules: filter,
+@@ -202,18 +202,61 @@ pub(super) fn network_profile(tailnet: &Tailnet) -> Value {
+     })
+ }
+ 
+-fn own(node: &Node) -> Own {
++fn own(node: &Node, advertised: &[concord_common::cidr::IpCidr]) -> Own {
+     let services = node.cap_map.get(SERVICE_HOST).into_iter().flatten();
+     let services = services
+         .filter_map(|value| BTreeMap::<String, Vec<IpAddr>>::deserialize(value).ok())
+         .flat_map(|hosted| hosted.into_values().flatten())
+         .map(rules::host);
++    let advertised: Vec<Prefix> = advertised
++        .iter()
++        .copied()
++        .filter_map(|cidr| normal(Prefix::from(cidr)))
++        .collect();
++    let mut approved_prefixes: Vec<Prefix> = node
++        .allowed_ips
++        .iter()
++        .flatten()
++        .copied()
++        .filter(|net| !node.addresses.contains(net))
++        .filter_map(normal)
++        .flat_map(|approved| {
++            advertised
++                .iter()
++                .filter_map(move |&offered| intersect_prefix(approved, offered))
++        })
++        .collect();
++    approved_prefixes.sort();
++    approved_prefixes.dedup();
++    let approved_routes = approved_prefixes
++        .iter()
++        .filter_map(|net| concord_common::cidr::IpCidr::new(net.addr, net.bits))
++        .collect();
++    let mut local: Vec<Prefix> = node
++        .addresses
++        .iter()
++        .copied()
++        .chain(services)
++        .chain(approved_prefixes)
++        .collect();
++    local.sort();
++    local.dedup();
+     Own {
+         addrs: single_addrs(node).collect(),
+-        local: node.addresses.iter().copied().chain(services).collect(),
++        local,
++        approved_routes,
+     }
+ }
+ 
++fn intersect_prefix(a: Prefix, b: Prefix) -> Option<Prefix> {
++    // Exit approval and subnet approval are separate permissions. Neither implies the other.
++    if a.addr.is_ipv4() != b.addr.is_ipv4() || (a.bits == 0) != (b.bits == 0) {
++        return None;
++    }
++    let (wider, narrower) = if a.bits <= b.bits { (a, b) } else { (b, a) };
++    wider.contains(narrower.addr).then_some(narrower)
++}
++
+ /// `net` unmapped, or `None` if it has bits set past its length.
+ fn normal(net: Prefix) -> Option<Prefix> {
+     let addr = net.addr.to_canonical();
+@@ -402,6 +445,7 @@ pub(crate) fn digest(tailnet: &Tailnet, built: Option<&Built>, state: BackendSta
+     Digest {
+         state,
+         tailnet: tailnet.domain.clone(),
++        approved_routes: built.map.own.approved_routes.clone(),
+         exit_node: exit.map_or_else(String::new, |peer| peer.stable_id.to_string()),
+         exit_wanted: built.exit_wanted,
+         own,
+@@ -545,6 +589,7 @@ mod tests {
+             state_dir: PathBuf::new(),
+             ephemeral: false,
+             accept_routes,
++            advertise_routes: Vec::new(),
+             exit_node: exit_node.into(),
+             exit_node_allow_lan_access: false,
+         }
+@@ -799,7 +844,45 @@ mod tests {
+             texts(&built.map.own.local),
+             ["100.64.0.100/32", "100.100.0.1/32"]
+         );
++
++        // Advertised routes become local only as far as the control server's AllowedIPs approves them.
++        tailnet.own.allowed_ips = Some(
++            [
++                "100.64.0.100/32",
++                "192.168.1.0/24",
++                "10.20.0.0/16",
++                "172.16.0.0/12",
++            ]
++            .into_iter()
++            .map(|text| text.parse().unwrap())
++            .collect(),
++        );
++        let mut with_routes = config;
++        with_routes.advertise_routes = vec![
++            "192.168.1.0/24".parse().unwrap(),
++            "10.20.30.0/24".parse().unwrap(),
++            "192.168.99.0/24".parse().unwrap(),
++        ];
++        let built = build(&tailnet, &with_routes, &key, &refused, &last, now());
++        assert_eq!(
++            built.map.own.addrs,
++            ["100.64.0.100".parse::<IpAddr>().unwrap()]
++        );
++        assert_eq!(
++            texts(&built.map.own.local),
++            [
++                "10.20.30.0/24",
++                "100.64.0.100/32",
++                "100.100.0.1/32",
++                "192.168.1.0/24",
++            ]
++        );
+         assert_eq!(built.map.own.addrs.len(), 1);
++        let default: Prefix = "0.0.0.0/0".parse().unwrap();
++        let lan: Prefix = "192.168.1.0/24".parse().unwrap();
++        assert!(intersect_prefix(default, lan).is_none());
++        assert!(intersect_prefix(lan, default).is_none());
++        assert_eq!(intersect_prefix(default, default), Some(default));
+         let shown = digest(&tailnet, Some(&built), BackendState::Running);
+         assert_eq!(shown.peers.len(), 1);
+     }
+diff --git a/crates/tailscale/src/data/filter.rs b/crates/tailscale/src/data/filter.rs
+index 53d8bf91..06e61d39 100644
+--- a/crates/tailscale/src/data/filter.rs
++++ b/crates/tailscale/src/data/filter.rs
+@@ -60,8 +60,12 @@ impl Filter {
+         Self::default()
+     }
+ 
+-    /// Keeps the flows: a new key or new rules do not break an exchange under way.
++    /// Keeps the flows whose local side stays ours: a new key or new rules do not break an
++    /// exchange under way, while a revoked route forgets what used it.
+     pub(crate) fn install(&mut self, own: &Own, rules: &[Rule], peer_api: PeerApiPorts) {
++        let stays = |flow: &Flow| own.local.iter().any(|net| net.contains(flow.dst.ip()));
++        self.flows.retain(stays);
++        self.jailed_flows.retain(stays);
+         self.policy = Some(Policy {
+             addrs: own.addrs.clone(),
+             local: own.local.clone(),
+@@ -91,6 +95,14 @@ impl Filter {
+         if let Some(why) = refused_destination(parsed.dst) {
+             return Verdict::Drop(why);
+         }
++        // A queued reply can outlive the control map under which it was created.
++        if self
++            .policy
++            .as_ref()
++            .is_none_or(|policy| !policy.local.iter().any(|net| net.contains(parsed.src)))
++        {
++            return Verdict::Drop("source is not this node");
++        }
+         if matches!(parsed.protocol, UDP | SCTP) && !later {
+             let flows = if jailed {
+                 &mut self.jailed_flows
+@@ -205,7 +217,16 @@ fn allows_port(rules: &[Rule], parsed: &Parsed<'_>) -> bool {
+ }
+ 
+ fn refused_destination(dst: IpAddr) -> Option<&'static str> {
++    if matches!(dst, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
++        return Some("IPv4-mapped destination");
++    }
+     let plain = dst.to_canonical();
++    if plain.is_loopback() {
++        return Some("loopback destination");
++    }
++    if plain.is_unspecified() {
++        return Some("unspecified destination");
++    }
+     if plain.is_multicast() {
+         return Some("multicast destination");
+     }
+@@ -312,6 +333,25 @@ impl Flows {
+         self.slots.clear();
+         self.newest = 0;
+     }
++
++    fn retain(&mut self, mut keep: impl FnMut(&Flow) -> bool) {
++        if self.slots.iter().all(|slot| keep(&slot.flow)) {
++            return;
++        }
++        let mut kept = Vec::with_capacity(self.slots.len());
++        let mut at = self.slots[self.newest].newer;
++        for _ in 0..self.slots.len() {
++            let slot = &self.slots[at];
++            if keep(&slot.flow) {
++                kept.push(slot.flow);
++            }
++            at = slot.newer;
++        }
++        self.clear();
++        for flow in kept {
++            self.insert(flow);
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -349,6 +389,7 @@ mod tests {
+         Own {
+             addrs: vec![ME.parse().unwrap(), "fd7a::1".parse().unwrap()],
+             local: vec![net("100.64.0.1/32"), net("fd7a::1/128")],
++            ..Own::default()
+         }
+     }
+ 
+@@ -402,8 +443,8 @@ mod tests {
+     #[test]
+     fn multicast_and_link_local_destinations_are_refused() {
+         let own = Own {
+-            addrs: Vec::new(),
+             local: vec![net("0.0.0.0/0")],
++            ..Own::default()
+         };
+         let mut filter = Filter::new();
+         filter.install(&own, &[open()], PeerApiPorts::default());
+@@ -418,6 +459,33 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn revoking_an_approved_route_evicts_its_flows_and_opens_no_new_ones() {
++        let mut with_both = own();
++        with_both.local.push(net("192.168.1.0/24"));
++        with_both.local.push(net("10.0.0.0/24"));
++        let mut filter = Filter::new();
++        filter.install(&with_both, &[], PeerApiPorts::default());
++
++        let lan_out = udp("192.168.1.50:53", "100.64.0.2:40000");
++        let lan_in = udp("100.64.0.2:40000", "192.168.1.50:53");
++        let keep_out = udp("10.0.0.50:53", "100.64.0.2:40001");
++        let keep_in = udp("100.64.0.2:40001", "10.0.0.50:53");
++        assert_eq!(filter.outbound(&lan_out, false), PASS);
++        assert_eq!(filter.outbound(&keep_out, false), PASS);
++        assert_eq!(filter.inbound(&lan_in, false), PASS);
++        assert_eq!(filter.inbound(&keep_in, false), PASS);
++
++        let mut revoked = own();
++        revoked.local.push(net("10.0.0.0/24"));
++        filter.install(&revoked, &[], PeerApiPorts::default());
++
++        assert!(dropped(filter.outbound(&lan_out, false)));
++        assert!(dropped(filter.inbound(&lan_in, false)));
++        assert_eq!(filter.outbound(&keep_out, false), PASS);
++        assert_eq!(filter.inbound(&keep_in, false), PASS);
++    }
++
+     #[test]
+     fn an_echo_request_passes_to_a_host_with_any_port_open() {
+         let mut filter = filter(&[rule("100.64.0.2/32", "100.64.0.1/32", 22, 22)]);
+diff --git a/crates/tailscale/src/data/masquerade.rs b/crates/tailscale/src/data/masquerade.rs
+index 88629349..d8a2c053 100644
+--- a/crates/tailscale/src/data/masquerade.rs
++++ b/crates/tailscale/src/data/masquerade.rs
+@@ -161,7 +161,7 @@ mod tests {
+     fn table() -> Masquerade {
+         Masquerade::new(&Own {
+             addrs: vec![V4[0].parse().unwrap(), V6[0].parse().unwrap()],
+-            local: Vec::new(),
++            ..Own::default()
+         })
+     }
+ 
+diff --git a/crates/tailscale/src/data/task.rs b/crates/tailscale/src/data/task.rs
+index 2a4bb035..9d6771d3 100644
+--- a/crates/tailscale/src/data/task.rs
++++ b/crates/tailscale/src/data/task.rs
+@@ -190,7 +190,17 @@ impl Wire {
+         self.filter.install(&map.own, &map.rules, self.peer_api);
+         let (peers, routes) = (&self.peers, &self.routes);
+         tunnel.retain_queued(|id, packet| {
+-            let target = Parsed::parse(packet).ok().and_then(|p| routes.to(p.dst));
++            let target = Parsed::parse(packet)
++                .ok()
++                // Queued packets have already passed through per-peer source translation.
++                .filter(|p| {
++                    map.own.local.iter().any(|net| net.contains(p.src))
++                        || peers.get(&id).is_some_and(|peer| match p.src {
++                            IpAddr::V4(ip) => peer.masquerade_v4 == Some(ip),
++                            IpAddr::V6(ip) => peer.masquerade_v6 == Some(ip),
++                        })
++                })
++                .and_then(|p| routes.to(p.dst));
+             target.is_some() && target == peers.get(&id).map(|peer| peer.id)
+         });
+     }
+diff --git a/crates/tailscale/src/digest.rs b/crates/tailscale/src/digest.rs
+index d4a86453..96d08800 100644
+--- a/crates/tailscale/src/digest.rs
++++ b/crates/tailscale/src/digest.rs
+@@ -1,5 +1,6 @@
+ use std::net::IpAddr;
+ 
++use concord_common::cidr::IpCidr;
+ use time::OffsetDateTime;
+ 
+ use crate::types::BackendState;
+@@ -10,6 +11,7 @@ pub struct Digest {
+     pub tailnet: String,
+     pub own: Option<DigestPeer>,
+     pub peers: Vec<DigestPeer>,
++    pub approved_routes: Vec<IpCidr>,
+     pub exit_node: String,
+     pub exit_wanted: bool,
+     pub dns: DigestDns,
+diff --git a/crates/tailscale/src/magic/mod.rs b/crates/tailscale/src/magic/mod.rs
+index 1e474389..b98fbf47 100644
+--- a/crates/tailscale/src/magic/mod.rs
++++ b/crates/tailscale/src/magic/mod.rs
+@@ -640,10 +640,7 @@ pub(crate) mod tests {
+     pub(crate) fn map(peers: Vec<Peer>) -> Netmap {
+         Netmap {
+             key: NodeKeyPair::random(),
+-            own: Own {
+-                addrs: Vec::new(),
+-                local: Vec::new(),
+-            },
++            own: Own::default(),
+             peers: peers.into_iter().map(Arc::new).collect(),
+             exit: None,
+             rules: Vec::new(),
+diff --git a/crates/tailscale/src/state/profile.rs b/crates/tailscale/src/state/profile.rs
+index 65f1bd73..3b6030fb 100644
+--- a/crates/tailscale/src/state/profile.rs
++++ b/crates/tailscale/src/state/profile.rs
+@@ -391,6 +391,14 @@ fn new_prefs(config: &NodeConfig) -> Object {
+     if !config.hostname.is_empty() {
+         prefs.insert("Hostname".into(), config.hostname.clone().into());
+     }
++    if !config.advertise_routes.is_empty() {
++        let routes: Vec<String> = config
++            .advertise_routes
++            .iter()
++            .map(ToString::to_string)
++            .collect();
++        prefs.insert("AdvertiseRoutes".into(), routes.into());
++    }
+     if let Some(auto) = config.exit_node.strip_prefix("auto:")
+         && !auto.is_empty()
+     {
+@@ -493,6 +501,7 @@ pub(super) mod tests {
+             state_dir: "tailscale".into(),
+             ephemeral: false,
+             accept_routes: true,
++            advertise_routes: Vec::new(),
+             exit_node: String::new(),
+             exit_node_allow_lan_access: false,
+         }
+diff --git a/crates/tailscale/src/tests/mod.rs b/crates/tailscale/src/tests/mod.rs
+index c63feb31..c68fe338 100644
+--- a/crates/tailscale/src/tests/mod.rs
++++ b/crates/tailscale/src/tests/mod.rs
+@@ -109,6 +109,7 @@ struct Machine {
+     auth_key: String,
+     ephemeral: bool,
+     accept_routes: bool,
++    advertise_routes: Vec<concord_common::cidr::IpCidr>,
+     exit_node: String,
+ }
+ 
+@@ -122,6 +123,7 @@ impl Machine {
+             auth_key: String::new(),
+             ephemeral: false,
+             accept_routes: false,
++            advertise_routes: Vec::new(),
+             exit_node: String::new(),
+         }
+     }
+@@ -140,6 +142,7 @@ impl Machine {
+             state_dir: STATE_DIR.into(),
+             ephemeral: self.ephemeral,
+             accept_routes: self.accept_routes,
++            advertise_routes: self.advertise_routes.clone(),
+             exit_node: self.exit_node.clone(),
+             exit_node_allow_lan_access: false,
+         }
+diff --git a/crates/tailscale/src/tests/network.rs b/crates/tailscale/src/tests/network.rs
+index 04887c61..da1ea2a7 100644
+--- a/crates/tailscale/src/tests/network.rs
++++ b/crates/tailscale/src/tests/network.rs
+@@ -212,9 +212,17 @@ async fn a_name_no_route_covers_does_not_exist() {
+ #[tokio::test]
+ async fn a_withdrawn_route_stops_at_once() {
+     let net = Net::start().await;
+-    let (mut alice, bob) = (net.machine("alice"), net.machine("bob"));
++    let (mut alice, mut bob) = (net.machine("alice"), net.machine("bob"));
+     alice.accept_routes = true;
+-    let (mut a, b) = net.connect(&alice, &bob).await;
++    // Keep Bob authorized to send from the subnet while Alice withdraws his route.
++    bob.advertise_routes
++        .push(concord_common::cidr::IpCidr::parse(SUBNET).unwrap());
++    net.control.set_own_field("AllowedIPs", json!([SUBNET]));
++    let (mut a, mut b) = net.connect(&alice, &bob).await;
++    b.until("subnet approval", |view| {
++        !view.digest.approved_routes.is_empty()
++    })
++    .await;
+ 
+     let devices = [net.device(&a.id()), net.device(&b.id())];
+     let plain = peer(&devices[1]);
+diff --git a/crates/tailscale/src/types.rs b/crates/tailscale/src/types.rs
+index d8023209..78896ca6 100644
+--- a/crates/tailscale/src/types.rs
++++ b/crates/tailscale/src/types.rs
+@@ -7,6 +7,7 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
++use concord_common::cidr::IpCidr;
+ use concord_common::mesh::{MeshLogin, MeshPing};
+ use concord_common::{BoxStream, IpVersion, PacketSession};
+ use concord_platform::HomeDir;
+@@ -54,6 +55,7 @@ pub struct NodeConfig {
+     pub state_dir: PathBuf,
+     pub ephemeral: bool,
+     pub accept_routes: bool,
++    pub advertise_routes: Vec<IpCidr>,
+     pub exit_node: String,
+     pub exit_node_allow_lan_access: bool,
+ }
+@@ -188,6 +190,7 @@ pub(crate) enum Transport {
+ pub(crate) struct Own {
+     pub(crate) addrs: Vec<IpAddr>,
+     pub(crate) local: Vec<Prefix>,
++    pub(crate) approved_routes: Vec<IpCidr>,
+ }
+ 
+ #[derive(Clone, Debug)]
+diff --git a/crates/tailscale/src/wire/hostinfo.rs b/crates/tailscale/src/wire/hostinfo.rs
+index 8941c553..121f67ba 100644
+--- a/crates/tailscale/src/wire/hostinfo.rs
++++ b/crates/tailscale/src/wire/hostinfo.rs
+@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
+ 
+ use serde::{Deserialize, Serialize};
+ 
+-use super::nullable;
++use super::{Prefix, nullable};
+ 
+ pub(crate) const PEERAPI4: &str = "peerapi4";
+ pub(crate) const PEERAPI6: &str = "peerapi6";
+@@ -21,6 +21,12 @@ pub(crate) struct Hostinfo {
+     pub(crate) os: String,
+     #[serde(skip_serializing_if = "String::is_empty")]
+     pub(crate) hostname: String,
++    #[serde(
++        rename = "RoutableIPs",
++        deserialize_with = "nullable::or_default",
++        skip_serializing_if = "Vec::is_empty"
++    )]
++    pub(crate) routable_ips: Vec<Prefix>,
+     #[serde(
+         deserialize_with = "nullable::or_default",
+         skip_serializing_if = "Vec::is_empty"
 diff --git a/crates/tls/src/record/halves.rs b/crates/tls/src/record/halves.rs
 index bdbc008c..dd13c187 100644
 --- a/crates/tls/src/record/halves.rs
@@ -4770,6 +7848,60 @@ index 9a559ac6..55ef066c 100644
              _reserved: reserved,
          }
      }
+diff --git a/crates/tunnel/src/fixed.rs b/crates/tunnel/src/fixed.rs
+index 86ed5d49..743a17f7 100644
+--- a/crates/tunnel/src/fixed.rs
++++ b/crates/tunnel/src/fixed.rs
+@@ -46,6 +46,22 @@ async fn admit(inner: &Inner, mut meta: FlowMeta) -> Option<Admitted> {
+     let Address::Socket(target) = meta.dst else {
+         return None;
+     };
++    // One uncached check per new routed socket. The packet loop keeps its cached view.
++    if meta.inbound.kind == concord_common::InboundKind::Tailscale && !target.ip().is_loopback() {
++        let platform = runtime.platform.clone();
++        let expected = if meta.inbound.addr == Some(target) {
++            concord_platform::LocalIp::Lan
++        } else {
++            concord_platform::LocalIp::External
++        };
++        let current =
++            tokio::task::spawn_blocking(move || platform.fresh_local_ip_kind(target.ip()))
++                .await
++                .ok()?;
++        if current != expected {
++            return None;
++        }
++    }
+     meta.inbound.special = Some(Arc::new(Special {
+         proxy: Some(Arc::from("DIRECT")),
+         rules: None,
+@@ -102,7 +118,10 @@ pub(crate) async fn tcp(
+     let set_up = async {
+         let admitted = admit(&inner, meta).await?;
+         let env = admitted.runtime.outbounds.env();
+-        let opts = SockOpts::default();
++        let opts = SockOpts {
++            routing_mark: env.sock_opts.routing_mark,
++            ..SockOpts::default()
++        };
+         let dial = timeout(
+             DIAL_TIMEOUT,
+             env.sockets.connect_stream(admitted.target, &opts),
+@@ -270,9 +289,11 @@ impl UdpTask {
+ /// Connected, so the kernel hands over only what the target itself answers.
+ async fn connect_udp(admitted: &Admitted) -> io::Result<UdpSocket> {
+     let env = admitted.runtime.outbounds.env();
+-    let socket = env
+-        .sockets
+-        .bind_udp(admitted.target.ip(), &SockOpts::default())?;
++    let opts = SockOpts {
++        routing_mark: env.sock_opts.routing_mark,
++        ..SockOpts::default()
++    };
++    let socket = env.sockets.bind_udp(admitted.target.ip(), &opts)?;
+     socket.connect(admitted.target).await?;
+     Ok(socket)
+ }
 diff --git a/crates/tunnel/src/sniff/dispatcher.rs b/crates/tunnel/src/sniff/dispatcher.rs
 index b5b67394..5b900f69 100644
 --- a/crates/tunnel/src/sniff/dispatcher.rs
@@ -5372,8 +8504,46 @@ index 3ecc47e1..e2e21c1c 100644
          src: source(),
          conn: 0,
          dst: Address::Socket("9.9.9.9:53".parse().unwrap()),
+diff --git a/docs/compatibility.md b/docs/compatibility.md
+index 34e28429..83793e69 100644
+--- a/docs/compatibility.md
++++ b/docs/compatibility.md
+@@ -616,7 +616,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+   local socket, for TCP and UDP alike, and UDP through `DIRECT` as another proxy's `dialer-proxy` is sent from the
+   device; in both cases, route the target to `TAILSCALE` with a rule or set `dialer-proxy: TAILSCALE` on the node. A WireGuard outbound whose peers
+   mix tailnet and non-tailnet endpoints is rejected when built. Outbound ICMP ping and non-TCP/UDP protocols into the
+-  tailnet, inbound tailnet connections other than to listed ports (below), subnet or exit-node advertisement, ACL tags, SSH, Taildrop, `system_interface`,
++  tailnet, inbound tailnet connections other than to listed ports (below) or approved `advertise-routes` /
++  `advertise-exit-node` prefixes, ACL tags, SSH, Taildrop, `system_interface`,
+   relay/DERP serving and certificates are not supported.
+ - **Tailscale inbound ports:** tailnet peers reach nothing on the device by default. `mesh.tailscale.inbound` lists the
+   ports of the node's own tailnet addresses that lead to the same port of the device's loopback, TCP and UDP
+@@ -632,13 +633,19 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
+   ```
+ 
+   A peer's connection to the node's IPv4 address is relayed to `127.0.0.1` and one to its IPv6 address to `::1`, as
+-  `DIRECT`, without rules, `mode`, `hosts`, sniffing or MITM. Only the node's own addresses are served, never a subnet
+-  route, and the tailnet's ACL still decides which peers get that far. A service sees the connection coming from
+-  loopback. A port outside 1–65535, a port listed twice and TCP port 1 (the node's PeerAPI) reject the profile, and so
++  `DIRECT`, without rules, `mode`, `hosts`, sniffing or MITM, and the tailnet's ACL still decides which peers get that
++  far. A service sees such a connection coming from loopback. A port outside 1–65535, a port listed twice and TCP port 1 (the node's PeerAPI) reject the profile, and so
+   does a port that the profile's own listeners, `dns.listen` or `external-controller` hold. Removing a port, stopping
+   the node and `mesh.logout` close what is open through it; after a `mesh.logout` that failed, the ports stay closed
+   until the next apply. A core that a host drives ignores this key, with a warning, and takes the ports from
+-  `tailscaleInbound: {tcp, udp}` on each `config.apply`: an apply without the field opens none. mihomo has no
++  `tailscaleInbound: {tcp, udp}` on each `config.apply`: an apply without the field opens none. `advertise-routes` and
++  `advertise-exit-node` offer subnets or default exit routes (`0.0.0.0/0` and `::/0`) to the control server and forward
++  peer TCP and UDP traffic only for prefixes currently approved in the node's `AllowedIPs`; revoking approval in the
++  control server immediately drops further packets and closes active sessions for the revoked prefix without disturbing
++  other approved routes. Forwarded traffic reaches other hosts on the subnet on any ACL-permitted port, while this
++  device's own LAN interface addresses are reachable only inside an explicitly advertised non-default subnet on ports
++  listed in `inbound`, and the device's WAN, loopback and Concord TUN addresses (and all local interface addresses when
++  only exit-node default routes apply) are refused. mihomo has no
+   equivalent; sing-box forwards every port and passes the connections through its router.
+ - **EasyTier:** `type: easytier` nodes take mihomo's options and join the network with easytier-core, the engine mihomo
+   embeds, which is part of every Concord build. A node starts on first use, is restarted with mihomo's backoff when it
 diff --git a/docs/config.yaml b/docs/config.yaml
-index c916e31e..6e2b653b 100644
+index c916e31e..965d94ff 100644
 --- a/docs/config.yaml
 +++ b/docs/config.yaml
 @@ -78,6 +78,10 @@ unified-delay: false
@@ -5398,36 +8568,21 @@ index c916e31e..6e2b653b 100644
  
  # --- Dashboard: used by `concord run`; an app that embeds Concord has its own way in ---
  
-diff --git a/schema/api.json b/schema/api.json
-index d4ed265e..39682ae4 100644
---- a/schema/api.json
-+++ b/schema/api.json
-@@ -2571,7 +2571,10 @@
-       "type": "object",
-       "properties": {
-         "enable": {
--          "type": "boolean"
-+          "type": [
-+            "boolean",
-+            "null"
-+          ]
-         },
-         "device": {
-           "type": [
-@@ -2585,10 +2588,7 @@
-             "null"
-           ]
-         }
--      },
--      "required": [
--        "enable"
--      ]
-+      }
-     },
-     "FindProcessMode": {
-       "type": "string",
+@@ -609,6 +613,12 @@ mesh:
+     ephemeral: false
+     # Reach the subnets other devices share.
+     accept-routes: false
++    # Subnets this device shares with the tailnet once approved in the control server.
++    advertise-routes: []
++    #advertise-routes:
++    #  - 192.168.1.0/24
++    # Offer this device as an exit node (`0.0.0.0/0` and `::/0`) once approved.
++    advertise-exit-node: false
+     # Device whose Internet access to use: its name or address, or `auto:any`. Empty uses none, and
+     # keeps `TAILSCALE` out of the GLOBAL added where you define none.
+     exit-node: ""
 diff --git a/schema/config-schema.json b/schema/config-schema.json
-index 5df614b6..dde99485 100644
+index 5df614b6..10b7305e 100644
 --- a/schema/config-schema.json
 +++ b/schema/config-schema.json
 @@ -13,6 +13,7 @@
@@ -5454,6 +8609,15 @@ index 5df614b6..dde99485 100644
        "geodata-loader",
        "geosite-matcher"
      ],
+@@ -412,6 +413,8 @@
+       "state-dir",
+       "ephemeral",
+       "accept-routes",
++      "advertise-routes",
++      "advertise-exit-node",
+       "exit-node",
+       "exit-node-allow-lan-access",
+       "dialer-proxy",
 diff --git a/tools/bench/src/stream.rs b/tools/bench/src/stream.rs
 index 963920e7..ebc71a3d 100644
 --- a/tools/bench/src/stream.rs
