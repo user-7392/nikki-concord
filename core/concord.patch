@@ -3520,6 +3520,131 @@ index 77e527b3..377e7f80 100644
              exit_node: String::new(),
              exit_node_allow_lan_access: false,
          };
+diff --git a/crates/inbound/src/tproxy_udp.rs b/crates/inbound/src/tproxy_udp.rs
+index 1c123415..70757e65 100644
+--- a/crates/inbound/src/tproxy_udp.rs
++++ b/crates/inbound/src/tproxy_udp.rs
+@@ -41,6 +41,8 @@ fn retire(
+ }
+
+ struct Table {
++    // Keep the inbound identity stable when a reply socket bound to the destination reads back.
++    listener_addr: Option<SocketAddr>,
+     slot: Arc<Slot>,
+     transparent: Arc<dyn Transparent>,
+     fd_pressure: Arc<FdPressure>,
+@@ -51,6 +53,7 @@ struct Table {
+
+ impl Table {
+     fn new(
++        listener_addr: Option<SocketAddr>,
+         slot: Arc<Slot>,
+         transparent: Arc<dyn Transparent>,
+         fd_pressure: Arc<FdPressure>,
+@@ -58,6 +61,7 @@ impl Table {
+         tasks: Tasks,
+     ) -> Self {
+         Self {
++            listener_addr,
+             slot,
+             transparent,
+             fd_pressure,
+@@ -86,15 +90,11 @@ impl Table {
+         Ok(held)
+     }
+
+-    fn deliver(
+-        self: &Arc<Self>,
+-        local: Option<SocketAddr>,
+-        key: Pair,
+-        packet: PacketBuf,
+-        dscp: u8,
+-    ) {
++    fn deliver(self: &Arc<Self>, key: Pair, packet: PacketBuf, dscp: u8) {
+         let live = self.slot.load();
+-        let inbound = live.udp.inbound(InboundKind::TProxy, local, None);
++        let inbound = live
++            .udp
++            .inbound(InboundKind::TProxy, self.listener_addr, None);
+         let flow = UdpFlow {
+             inbound: &inbound,
+             src: key.1,
+@@ -233,7 +233,6 @@ impl UdpReply for Reply {
+ }
+
+ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<Foreign>) {
+-    let local = held.socket.local_addr().ok();
+     let mut delay = Duration::ZERO;
+     loop {
+         let mut packet = PacketBuf::take();
+@@ -246,7 +245,7 @@ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<F
+             Ok(len) => {
+                 delay = Duration::ZERO;
+                 packet.advance(len);
+-                table.deliver(local, key, packet, 0);
++                table.deliver(key, packet, 0);
+             }
+             Err(_) => {
+                 delay = next_backoff(delay);
+@@ -270,8 +269,8 @@ pub(crate) async fn run(
+     cancel: CancellationToken,
+     tasks: Tasks,
+ ) {
+-    let local = socket.local_addr().ok();
+     let table = Arc::new(Table::new(
++        socket.local_addr().ok(),
+         slot,
+         transparent,
+         fd_pressure,
+@@ -299,7 +298,7 @@ pub(crate) async fn run(
+                 Ok(datagram) => {
+                     packet.advance(datagram.len);
+                     let key = (unmap_addr(datagram.dst), unmap_addr(datagram.src));
+-                    table.deliver(local, key, packet, datagram.dscp);
++                    table.deliver(key, packet, datagram.dscp);
+                     delay = Duration::ZERO;
+                 }
+                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+@@ -339,6 +338,7 @@ mod tests {
+     use concord_common::{BoxStream, FlowHandler, FlowMeta};
+
+     struct Delivered {
++        inbound_addr: Option<SocketAddr>,
+         src: SocketAddr,
+         dst: Address,
+         payload: Vec<u8>,
+@@ -357,6 +357,7 @@ mod tests {
+             _reply: &Arc<dyn UdpReply>,
+         ) {
+             lock(&self.delivered).push(Delivered {
++                inbound_addr: flow.inbound.addr,
+                 src: flow.src,
+                 dst: flow.dst,
+                 payload: payload.as_slice().to_vec(),
+@@ -454,6 +455,7 @@ mod tests {
+             bound_addrs: Mutex::new(Vec::new()),
+         });
+         let mut table = Table::new(
++            Some("127.0.0.1:7892".parse().unwrap()),
+             slot,
+             transparent.clone(),
+             Arc::new(FdPressure::new()),
+@@ -657,6 +659,7 @@ mod tests {
+         {
+             let delivered = lock(&handler.delivered);
+             let first = delivered.first().unwrap();
++            assert_eq!(first.inbound_addr, table.listener_addr);
+             assert_eq!(first.src, client);
+             assert_eq!(first.dst, Address::from(d1));
+             assert_eq!(first.payload, b"from-client");
+@@ -793,6 +796,7 @@ mod tests {
+     async fn a_listeners_reply_sockets_are_capped() {
+         let (test, transparent, _) = test_table(1);
+         let table = Table::new(
++            test.listener_addr,
+             test.slot.clone(),
+             transparent,
+             test.fd_pressure.clone(),
 diff --git a/crates/mesh/src/testing.rs b/crates/mesh/src/testing.rs
 index 54a672cc..89c3e32d 100644
 --- a/crates/mesh/src/testing.rs
